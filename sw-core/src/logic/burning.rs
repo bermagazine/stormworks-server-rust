@@ -1,0 +1,197 @@
+//! The fires of a vehicle's bodies as its logic keeps them
+//! ([`crate::fire`]): each body's fire set, what it goes by, which door
+//! object is which door, and which joint halves are each other's.
+
+use crate::hash::HashMap;
+use std::sync::Arc;
+
+use super::Logic;
+use crate::damage::Changed;
+use crate::drive::BodyFrame;
+use crate::fire::{Around, BodyFire, Geometry, Place, Tank, Water};
+use crate::fluid::Volume;
+
+/// Whose a door object is, for whether it is open (`D+122`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// A custom frame's: the seal's `open` (its place in the seals).
+    Seal(u32),
+    /// A door that is one component: its tick's (`[comp+752]+122`).
+    Component(u32),
+    /// A turret ring's: nothing sets it, it stays shut.
+    Shut,
+}
+
+/// The fires of a vehicle.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fires {
+    geometry: Vec<Arc<Geometry>>,
+    bodies: Vec<BodyFire>,
+    doors: Vec<Vec<Door>>,
+    /// Each joint half's other half, by body and component.
+    partners: HashMap<(u32, u32), (u32, u32)>,
+}
+
+/// What a tick of a vehicle's fires did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FireTick {
+    /// Components that burning gave the damage 1, for `onVehicleDamaged`.
+    pub changed: Vec<Changed>,
+    /// Bodies whose fire went out in this tick: the peer's request 91.
+    pub out: Vec<u32>,
+}
+
+impl Fires {
+    /// The joint halves of the vehicle (`crate::joint::pairs`).
+    pub(super) fn set_partners(&mut self, pairs: &[crate::joint::Pair]) {
+        for p in pairs {
+            let (a, b) = ((p.a.0 as u32, p.a.1 as u32), (p.b.0 as u32, p.b.1 as u32));
+            self.partners.insert(a, b);
+            self.partners.insert(b, a);
+        }
+    }
+
+    /// What the layout knows of the bodies' hulls and doors.
+    pub(super) fn fit(&mut self, layout: &crate::state::Layout) {
+        self.geometry = layout.fire.clone();
+        self.bodies = self.geometry.iter().map(|g| BodyFire::new(g.volumes())).collect();
+        self.doors = layout
+            .door_objects
+            .iter()
+            .enumerate()
+            .map(|(b, objects)| {
+                objects
+                    .iter()
+                    .enumerate()
+                    .map(|(d, object)| match object.door {
+                        Some(c) => Door::Component(c as u32),
+                        None if object.custom => layout
+                            .door_seals
+                            .iter()
+                            .position(|s| s.body == b as u32 && s.index == d as u32)
+                            .map_or(Door::Shut, |s| Door::Seal(s as u32)),
+                        None => Door::Shut,
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+
+    /// Whether some body burns, or did in the last tick.
+    pub fn any(&self) -> bool {
+        self.bodies.iter().any(|b| !b.is_quiet())
+    }
+
+    /// The fire set of a body.
+    pub fn body(&self, body: u32) -> Option<&BodyFire> {
+        self.bodies.get(body as usize)
+    }
+}
+
+impl Logic {
+    /// The fires of the vehicle's bodies.
+    pub fn fires(&self) -> &Fires {
+        &self.fires
+    }
+
+    /// A spot of a body set alight (`sub_1403B01A0`): `at` is in the
+    /// body's grid, metres (its position from the centre of mass plus the
+    /// body's offset `body+1824`).
+    pub fn ignite(&mut self, body: u32, at: [f32; 3]) {
+        let cell = crate::damage::voxel(at);
+        let (Some(geometry), Some(fire)) = (self.fires.geometry.get(body as usize), self.fires.bodies.get_mut(body as usize)) else { return };
+        fire.ignite(geometry, cell);
+    }
+
+    /// Whether a cell within one of the spot `at` (the body's grid,
+    /// metres) burns (`sub_1403A53C0`).
+    pub fn fire_near(&self, body: u32, at: [f32; 3]) -> bool {
+        self.fires.bodies.get(body as usize).is_some_and(|f| f.near(crate::damage::voxel(at)))
+    }
+
+    /// A body's fire put out (`sub_1403B9040`).
+    pub fn extinguish(&mut self, body: u32) {
+        if let Some(fire) = self.fires.bodies.get_mut(body as usize) {
+            fire.clear();
+        }
+    }
+
+    /// Every body's fire put out (a workbench, a teleport).
+    pub fn extinguish_all(&mut self) {
+        for fire in &mut self.fires.bodies {
+            fire.clear();
+        }
+    }
+
+    /// One tick of the fires of the bodies (`sub_1403A29E0` in each
+    /// body's tick, the damage of what burns after it, the water's test
+    /// after it, `sub_1403CBF60`), then the joint halves the fire reached
+    /// set alight (the vehicles' tick, `sub_140458460`). `frames` are the
+    /// bodies' places (their centres the origins of their grids); a body
+    /// without one does not tick; `centres` are where their centres of
+    /// mass are in their grids, the rigid bodies' places. `sea` gives the
+    /// water about a body.
+    pub fn fire_tick(&mut self, frames: &[BodyFrame], centres: &[[f32; 3]], vehicle_damage: bool, sea: &mut dyn FnMut(u32, &BodyFrame) -> Box<dyn Water>) -> FireTick {
+        let mut done = FireTick::default();
+        if !self.fires.any() {
+            return done;
+        }
+        let mut alight = Vec::new();
+        for b in 0..self.fires.bodies.len() {
+            let Some(frame) = frames.get(b) else { continue };
+            let body = b as u32;
+            if self.fires.bodies[b].is_quiet() {
+                continue;
+            }
+            let geometry = self.fires.geometry[b].clone();
+            let doors = self.fires.doors.get(b).cloned().unwrap_or_default();
+            let (seals, moving, damage, partners) = (&self.misc.seals, &self.moving, &self.damage, &self.fires.partners);
+            let open = |object: u32| match doors.get(object as usize) {
+                Some(Door::Seal(s)) => seals.get(*s as usize).is_some_and(|s| s.open),
+                Some(Door::Component(c)) => moving.doors.iter().any(|d| d.body == body && d.component == *c && d.open_to_water()),
+                _ => false,
+            };
+            let component_at = |cell: [i32; 3]| damage.component_at(body, cell);
+            let partner = |component: u32| partners.get(&(body, component)).copied();
+            let centre = centres.get(b).copied().unwrap_or_default().map(f64::from);
+            let around = Around { body, height: frame.world(centre)[1], vehicle_damage, open: &open, component_at: &component_at, partner: &partner };
+            let mut volumes: Vec<&mut Volume> = self.drive.fluids.compartments.iter_mut().filter(|c| c.body == body).map(|c| &mut c.v).collect();
+            let burnt = self.fires.bodies[b].tick(&geometry, &around, &mut volumes);
+            drop(volumes);
+            if burnt.out {
+                done.out.push(body);
+            }
+            // What burns and has no damage gets 1 (`sub_1403AAAE0`), told
+            // to the addons with this body's index and that component's
+            // voxel.
+            for (on, component) in burnt.burning {
+                if self.damage.value(on, component) == 0 {
+                    self.damage.set(on, component, 1);
+                    let voxel = self.damage.place(on, component).unwrap_or_default();
+                    done.changed.push(Changed { body, component, voxel, amount: 1 });
+                }
+            }
+            alight.extend(burnt.alight);
+            // The water (`sub_1403CBF60`).
+            let water = sea(body, frame);
+            let tanks: Vec<Tank<'_>> = self
+                .drive
+                .fluids
+                .compartments
+                .iter()
+                .filter(|c| c.body == body)
+                .map(|c| {
+                    let (low, high) = crate::fluid::net::compartment_heights(frame, c.low, c.high);
+                    Tank { volume: &c.v, low, high }
+                })
+                .collect();
+            self.fires.bodies[b].drown(frame, water.as_ref(), &tanks);
+        }
+        for (body, component) in alight {
+            if let (Some(geometry), Some(fire)) = (self.fires.geometry.get(body as usize), self.fires.bodies.get_mut(body as usize)) {
+                fire.ignite_component(geometry, component);
+            }
+        }
+        done
+    }
+}

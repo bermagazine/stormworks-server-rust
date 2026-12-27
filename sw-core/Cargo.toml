@@ -1,0 +1,19 @@
+[package]
+name = "sw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Rigid bodies, collisions and joints, in double precision like the
+# original's (which is Bullet built with doubles).
+rapier3d-f64 = "0.36"
+# The Lua of a microprocessor's script blocks, shut in.
+sw-script = { path = "../sw-script" }
+# The original's own physics library, as a second backend of `space`
+# (`space::backend`): for holding the two against the original's
+# recordings. Off by default; sw-server's tests turn it on.
+sw-bullet = { workspace = true, optional = true }
+
+[features]
+bullet = ["dep:sw-bullet"]

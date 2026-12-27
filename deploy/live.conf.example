@@ -1,0 +1,30 @@
+# What the live server runs with: copy to /opt/stormworks-rs/server/live.conf.
+# Read by deploy/live.sh at every start; after a change:
+#     systemctl restart stormworks-rs
+# (only with nobody on the server: `tail -1 /opt/stormworks-rs/server/server.log`).
+
+# The server's arguments (`sw-server --help` explains each).
+SW_ARGS=(
+    --world /opt/stormworks-rs/replay/world.jsonl
+    # --spawn-at x,y,z      # another place for players to appear at
+    # Not the original's, each for a reason:
+    --fast-contacts 0.25    # fast missiles meet instead of passing through each other
+    --live-video            # far vehicles and their camera pictures do not lag
+    --scripts-near 100      # a vehicle's Lua goes only to players within 100 m
+    --lua-guard             # a microcontroller script gets 50 ms a call
+    # The same results as one thread, faster:
+    --logic-threads 4       # vehicles' logic side by side
+)
+
+# 1: also log what every non-routine packet contained (about 150 MB a day
+# with players); 0: off.
+SW_DEBUG=0
+
+# Steam's send-rate floor, bytes a second.
+export SW_SEND_RATE_MIN=2097152
+
+# Old logs kept in logs/ (the newest two unpacked); recordings of what
+# clients sent kept unpacked; days a packed recording is kept.
+SW_KEEP_LOGS=30
+SW_KEEP_RECORDS=10
+SW_RECORD_DAYS=30

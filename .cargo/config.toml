@@ -1,0 +1,16 @@
+# Static Linux builds from any host (including Windows without a C toolchain):
+#
+#   rustup target add x86_64-unknown-linux-musl
+#   cargo build --release --target x86_64-unknown-linux-musl
+#
+# The musl target ships its own C runtime, and rust-lld comes with rustc, so no
+# external linker or libc is needed. The result is a fully static executable.
+# It cannot carry the Steam backend, which needs a dynamically linked build.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+# Native Linux builds (the ones with `--features steam`): look for shared
+# libraries next to the executable, so libsteam_api.so can simply sit beside
+# sw-server.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]

@@ -1,0 +1,12 @@
+[package]
+name = "sw-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# The game's own language for scripts in microprocessors is Lua 5.3; this
+# builds the reference interpreter from source, so the host needs nothing
+# installed. `send` lets a script live in a server that is moved between
+# threads.
+mlua = { version = "0.10", features = ["lua53", "vendored", "send"] }

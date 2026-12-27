@@ -1,0 +1,12 @@
+[package]
+name = "sw-bullet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bullet 2.87 in double precision, set up as the original game server sets it up, behind a small C ABI"
+links = "swbullet"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1.1"

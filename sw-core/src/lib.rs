@@ -1,0 +1,73 @@
+//! What the server has to know and work out about vehicles to run them.
+//!
+//! A game client shows vehicles and does not simulate them: whatever is to
+//! move one - gravity, the ground, water, wheels - has to happen on the
+//! server (`reference/notes/physics_overview.md` is the map of what the
+//! original does). This crate is where that is built, from the data
+//! upwards:
+//!
+//! * [`xml`] - reading the game's documents;
+//! * [`definition`] - the game's component definitions: mass and voxels;
+//! * [`blueprint`] - a vehicle's bodies and where their components are;
+//! * [`mass`] - a body's mass, centre of mass and solid cells;
+//! * [`binary`] - the form a vehicle comes in from a workbench, and its
+//!   translation into the form clients are given;
+//! * [`logic`] - a vehicle's buttons, links and lamps, and [`chip`] - the
+//!   microprocessors among them, with what runs inside one;
+//! * [`state`] - a vehicle's state as clients are sent it, and [`item`] -
+//!   the equipment its holders start with.
+
+//!
+//! and the simulation itself: [`hull`] (a vehicle's weight, shape and
+//! volume), [`buoyancy`] (how much of that volume is under water),
+//! [`joint`] (the pivots and pistons that join a vehicle's bodies),
+//! [`ground`] (the collision meshes of the game's tiles) and [`space`]
+//! (the world all of it moves in).
+
+pub mod binary;
+pub mod blueprint;
+pub mod buoyancy;
+pub mod chip;
+pub mod classes;
+pub mod clouds;
+pub mod cut;
+pub mod custom_door;
+pub mod damage;
+pub mod definition;
+pub mod door;
+pub mod explosion;
+pub mod fire;
+pub mod drive;
+pub mod fish;
+pub mod flight;
+pub mod fluid;
+pub mod ground;
+pub mod hash;
+pub mod hull;
+pub mod item;
+pub mod joint;
+pub mod logic;
+pub mod mass;
+pub mod par;
+pub mod minerals;
+pub mod movable;
+pub mod prof;
+pub mod projectile;
+pub mod region;
+pub mod rope;
+pub mod shape;
+pub mod skeleton;
+pub mod skin;
+pub mod space;
+pub mod state;
+pub mod tile_scene;
+pub mod tornado;
+pub mod steam;
+pub mod nuclear;
+pub mod oil;
+pub mod rail;
+pub mod waves;
+pub mod weather;
+pub mod workers;
+pub mod world_fire;
+pub mod xml;

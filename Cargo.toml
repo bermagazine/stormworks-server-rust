@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = ["sw-bullet", "sw-core", "sw-net", "sw-proto", "sw-script", "sw-server"]
+exclude = ["sw-script/lua-src"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# zlib streams (vehicle definitions and physics travel packed).
+miniz_oxide = "0.8"
+roxmltree = "0.20"
+sw-bullet = { path = "sw-bullet" }
+sw-core = { path = "sw-core" }
+sw-net = { path = "sw-net" }
+sw-proto = { path = "sw-proto" }
+
+# Lua 5.3 with its string-hash seed fixed, so that scripts walk their
+# tables in the same order in every run (`sw-script/lua-src/Cargo.toml`).
+[patch.crates-io]
+lua-src = { path = "sw-script/lua-src" }
+
+# Release profile tuned for a simulation server: fat LTO, single codegen unit,
+# aggressive inlining. This is where a lot of the "faster than the C++ original"
+# headroom actually comes from on top of the multithreading.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# The physics library is far too slow unoptimised for the tests that drop
+# and float things; what is ours stays quick to build.
+[profile.dev.package."*"]
+opt-level = 2

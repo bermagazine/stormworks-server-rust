@@ -1,0 +1,32 @@
+[package]
+name = "sw-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Steam backend: game-server registration, Steam Networking Messages as the
+# transport, auth-ticket validation. Links against the Steamworks SDK library,
+# so it needs a glibc Linux or Windows target and a C toolchain; the default
+# build has no platform backend and stays buildable as a static musl binary.
+steam = ["dep:steamworks"]
+# Bullet 2.87, the original's own physics library, as the backend the
+# server runs on (`sw_core::space::backend`, `--physics`); needs a C++
+# compiler. The tests always have it; the server's build (deploy/build.sh)
+# asks for it.
+bullet = ["sw-core/bullet"]
+
+[dependencies]
+sw-core = { workspace = true }
+sw-net = { workspace = true }
+sw-proto = { workspace = true }
+# The Lua of addons (`script.lua` of playlists), shut in.
+sw-script = { path = "../sw-script" }
+roxmltree = { workspace = true }
+# raw-bindings: for the one SDK call the safe wrapper lacks
+# (ISteamNetworkingMessages::CloseSessionWithUser).
+steamworks = { version = "0.13.1", optional = true, features = ["raw-bindings"] }
+
+[dev-dependencies]
+# The tests run scenarios under both physics backends.
+sw-core = { workspace = true, features = ["bullet"] }

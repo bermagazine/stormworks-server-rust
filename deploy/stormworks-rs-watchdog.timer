@@ -1,0 +1,11 @@
+# /etc/systemd/system/stormworks-rs-watchdog.timer
+[Unit]
+Description=Stormworks server: look for a hung tick every two minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

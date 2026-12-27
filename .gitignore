@@ -1,0 +1,6 @@
+target/
+__pycache__/
+/reference/
+# Recordings hold players' data.
+/*.jsonl
+client-*.jsonl*

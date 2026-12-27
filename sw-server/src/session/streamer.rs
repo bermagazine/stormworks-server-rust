@@ -1,0 +1,482 @@
+//! What the vehicle manager's streamer decides, done (`crate::streamer`,
+//! `reference/notes/vehicle_streamer.md`): vehicles and objects loaded -
+//! into the physics, announced to every client with events 43 / 77 - and
+//! let go - taken off every client with events 44 / 79, out of the
+//! physics, a vehicle's logic stopped where it was and its bodies kept as
+//! the original's state file keeps them, an object kept in the tree of
+//! those not loaded - things in the space worlds moved, and what the
+//! addons are told of it.
+
+use super::*;
+use crate::streamer::{self, Pending, Record, Stage, Thing, Viewer};
+
+/// The 4x4 of a move by `d` (identity, translation `d`), as events 181
+/// and 183 carry it.
+fn offset_body(id: u32, d: [f64; 3]) -> Vec<u8> {
+    let mut m = [0.0f64; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m[12..15].copy_from_slice(&d);
+    let mut body = Vec::with_capacity(132);
+    body.extend_from_slice(&id.to_le_bytes());
+    for v in m {
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+    body
+}
+
+impl Sessions {
+    /// The peers in the game as the streamer sees them.
+    fn streamer_viewers(&self) -> Vec<Viewer> {
+        self.peers
+            .iter()
+            // In the game (`+128`): loaded; within a tick every loaded peer
+            // has its update, and a spawn made between ticks counts them too.
+            .filter(|p| p.state == PeerState::Loaded)
+            .map(|p| {
+                // Peer +64 (`sub_1404E9CE0` reads +64..+80).
+                let view = p.view_or_character().unwrap_or([0.0; 3]);
+                Viewer {
+                    peer_id: p.peer_id,
+                    character: p.character.is_some(),
+                    view,
+                    raw: p.world_at.unwrap_or(view),
+                    tile: self.tiles.as_ref().map_or((0, 0), |t| t.peer_tile(p.peer_id)),
+                }
+            })
+            .collect()
+    }
+
+    /// The vehicle records as the streamer sees them, by id (the order
+    /// they were made in), and the loaded ones among them in the order they
+    /// were loaded.
+    fn streamer_records(&self) -> (Vec<Record>, Vec<usize>) {
+        let Some(world) = &self.world else { return (Vec::new(), Vec::new()) };
+        let mut records: Vec<Record> = world
+            .records()
+            .map(|v| {
+                let stage = if world.spawned().iter().any(|s| s.id == v.id) {
+                    Stage::Active
+                } else if v.streamed.loading.is_some() {
+                    Stage::Loading
+                } else {
+                    Stage::Unloaded
+                };
+                let speed = match (stage, &self.physics) {
+                    (Stage::Active, Some(physics)) => physics.heaviest_speed(v.id),
+                    _ => [0.0; 3],
+                };
+                let at = v.pose(0).0;
+                let tile = self.tiles.as_ref().map_or_else(|| crate::tiles::tile_of(at), |t| t.vehicle_tile(v.id));
+                Record { id: v.id, stage, at, no_sleep: v.definition.no_sleep, load_d2: v.streamed.load_d2, bounds: v.world_bounds(), speed, tile }
+            })
+            .collect();
+        records.sort_by_key(|r| r.id);
+        // A container being unloaded (`S+0`) is not counted loaded.
+        let containers = world.spawned().iter().filter(|v| !v.streamed.unload_now).filter_map(|v| records.iter().position(|r| r.id == v.id)).collect();
+        (records, containers)
+    }
+
+    /// An object as the streamer sees it, at `at` (its translation
+    /// replaced) in `stage`.
+    fn thing(&self, o: &Object, at: [f64; 3], stage: Stage, peer: Option<u16>) -> Thing {
+        let mut m = o.transform;
+        m[12..15].copy_from_slice(&at);
+        let b = o.bounds.map(f64::from);
+        let w = sw_script::addon::world_box(&m, b);
+        let player = o.kind() == 1 && matches!(&o.body, sw_proto::object::Body::Character { character, .. } if character.char_type == 0);
+        Thing {
+            id: o.id as u32,
+            stage,
+            at,
+            bounds: streamer::Aabb { min: [w[0], w[1], w[2]], max: [w[3], w[4], w[5]] },
+            load_d2: self.streamer.object_d2.get(&(o.id as u32)).copied().unwrap_or(0.0),
+            player,
+            peer,
+        }
+    }
+
+    /// The object manager's objects as the streamer sees them, and those
+    /// not loaded (`+56`) and loaded (`+32`) among them, each in its order:
+    /// the recorded world's (where their last recorded physics put them),
+    /// then the loose ones, then the players' characters (the original's
+    /// order of these three is its order of making them; not kept here).
+    fn streamer_things(&self) -> (Vec<Thing>, Vec<usize>, Vec<usize>) {
+        let mut things = Vec::new();
+        if let Some(world) = &self.world {
+            for (o, at) in world.recorded_objects() {
+                things.push(self.thing(&o, at, Stage::Active, None));
+            }
+        }
+        for o in &self.loose {
+            things.push(self.thing(o, o.position(), Stage::Active, None));
+        }
+        for p in self.peers.iter().filter(|p| p.state == PeerState::Loaded) {
+            let Some(c) = &p.character else { continue };
+            let free = self.seats.seat_of(c.id as u32).is_none();
+            things.push(self.thing(c, c.position(), Stage::Active, free.then_some(p.peer_id)));
+        }
+        let loaded: Vec<usize> = (0..things.len()).collect();
+        for o in &self.streamer.away {
+            things.push(self.thing(o, o.position(), Stage::Unloaded, None));
+        }
+        let stored = (loaded.len()..things.len()).collect();
+        (things, stored, loaded)
+    }
+
+    /// A vehicle just spawned is a record only: the streamer's next pass
+    /// (0 to 60 ticks away) loads it when a player is within 1900 m or it
+    /// is keep-active (`sub_1405FF0A0` makes no container and sends no
+    /// `add_vehicle`; `vehicle_spawn.md` 3.3, 3.4).
+    pub(super) fn record_only(&mut self, vehicle_id: u32) {
+        if let Some(world) = &mut self.world {
+            world.let_go(vehicle_id);
+            // The ground where it stands read ahead, for when it is loaded.
+            let at = world.unloaded_mut().iter().find(|v| v.id == vehicle_id).map(|v| v.transform.pos);
+            if let (Some(physics), Some(at)) = (&mut self.physics, at) {
+                physics.ground_ahead(at);
+            }
+        }
+    }
+
+    /// The vehicle manager's part of the tick (`sub_1404DF200`): the
+    /// containers to unload at once (`S+0`), the pass when it is due, then
+    /// (`sub_1404E45B0`) the loads read since are finished, the batches the
+    /// pass let go are let go and those it moves are moved.
+    pub(super) fn streamer_step(&mut self, tick: u32) {
+        if self.world.is_none() {
+            return;
+        }
+        let _z = sw_core::prof::zone(sw_core::prof::Zone::Streamer);
+        self.unload_flagged();
+        let plan = if self.streamer.due() {
+            let _z = sw_core::prof::zone(sw_core::prof::Zone::StreamerPass);
+            self.streamer_pass(tick)
+        } else {
+            streamer::Plan::default()
+        };
+        {
+            let _z = sw_core::prof::zone(sw_core::prof::Zone::StreamerLoad);
+            self.finish_loads(tick);
+        }
+        for (objects, vehicles) in plan.object_unloads.into_iter().zip(plan.unloads) {
+            for id in objects {
+                self.let_object_go(id);
+            }
+            for id in vehicles {
+                self.let_vehicle_go(id, true);
+            }
+        }
+        for m in plan.moves {
+            self.move_batch(&m);
+        }
+    }
+
+    /// The top of `sub_1404DF200` (0x1404DF331 ..): every loaded container
+    /// whose unload byte `S+0` is set - a vehicle sent back to its
+    /// workbench (`sub_140602A30`) - is let go now, its state file deleted
+    /// when its record is a first spawn again or discarded (`V+212`,
+    /// `V+1`), else written.
+    fn unload_flagged(&mut self) {
+        let flagged: Vec<(u32, bool)> =
+            self.world.as_ref().map_or_else(Vec::new, |w| w.spawned().iter().filter(|v| v.streamed.unload_now).map(|v| (v.id, !(v.first_spawn || v.streamed.discard))).collect());
+        for (id, keep) in flagged {
+            self.let_vehicle_go(id, keep);
+        }
+    }
+
+    /// One pass: the loads begun (finished in this tick for a batch of
+    /// objects only, else in a later one), what goes and what moves.
+    fn streamer_pass(&mut self, tick: u32) -> streamer::Plan {
+        let viewers = self.streamer_viewers();
+        let (mut records, containers) = self.streamer_records();
+        let (mut things, mut stored, mut loaded) = self.streamer_things();
+        let plan = streamer::pass_with(&viewers, &mut records, &containers, &mut things, &mut stored, &mut loaded);
+        self.stream_fire_objects(&viewers, &records);
+        // A batch given up puts its objects at the end of the loaded list:
+        // the loose ones follow that order.
+        let order: Vec<u32> = loaded.iter().map(|&i| things[i].id).collect();
+        self.loose.sort_by_key(|o| order.iter().position(|id| *id == o.id as u32).unwrap_or(usize::MAX));
+        let Some(world) = &mut self.world else { return plan };
+        for (batch, objects) in plan.loads.iter().zip(&plan.object_loads) {
+            for load in batch {
+                let Some(v) = world.unloaded_mut().iter_mut().find(|v| v.id == load.id) else { continue };
+                // The ground it will be put on read ahead, by the next tick.
+                if let Some(physics) = &mut self.physics {
+                    physics.ground_ahead(v.transform.pos);
+                }
+                v.streamed.load_d2 = load.d2;
+                // The first pass clears the record's first-spawn flag as it
+                // starts the load; a batch that takes a vehicle in leaves
+                // it set, so its next load is a first spawn again.
+                v.streamed.loading = Some((tick, v.first_spawn, !load.direct && v.first_spawn));
+                if load.direct {
+                    v.first_spawn = false;
+                }
+            }
+            let mut pending = Pending { since: tick, vehicles: batch.iter().map(|l| l.id).collect(), objects: Vec::new() };
+            for id in objects {
+                let Some(at) = self.streamer.away.iter().position(|o| o.id as u32 == *id) else { continue };
+                pending.objects.push(self.streamer.away.remove(at));
+                if let Some(t) = things.iter().find(|t| t.id == *id) {
+                    self.streamer.object_d2.insert(*id, t.load_d2);
+                }
+            }
+            self.streamer.loading.push(pending);
+        }
+        plan
+    }
+
+    /// The batches being loaded whose vehicles are read - begun before
+    /// this tick, or with none (`sub_1404E45B0`: a batch is done when none
+    /// of its containers is still in state 2): the objects first, then each
+    /// vehicle.
+    fn finish_loads(&mut self, tick: u32) {
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.streamer.loading).into_iter().partition(|p| p.since != tick || p.vehicles.is_empty());
+        self.streamer.loading = waiting;
+        for batch in done {
+            for object in batch.objects {
+                self.finish_object_load(object);
+            }
+            for id in batch.vehicles {
+                self.finish_load(id);
+            }
+        }
+    }
+
+    /// An object loaded (`sub_1404E45B0` 0x1404E4700 ..): into the physics
+    /// and the loaded list (state 4), `onObjectLoad` queued (entry 5), and
+    /// every peer but the host told (event 77).
+    fn finish_object_load(&mut self, object: Object) {
+        let id = object.id as u32;
+        self.add_loose(object);
+        self.addon_event("onObjectLoad", vec![sw_script::addon::Arg::Int(i64::from(id))]);
+    }
+
+    /// An object let go (0x1404E6700 ..): every peer but the host told it
+    /// is gone (event 79 `remove_object`), out of the physics, back in the
+    /// tree of those not loaded (state 0) unless it is to be discarded
+    /// (`obj+5`: then it is taken out for good, `+4`), `onObjectUnload`
+    /// queued (entry 6). An object of the recorded world leaves the
+    /// recording for good and is kept where its physics last was.
+    fn let_object_go(&mut self, object_id: u32) {
+        let object = match self.loose.iter().position(|o| o.id as u32 == object_id) {
+            Some(i) => Some(self.loose.remove(i)),
+            None => self.world.as_mut().and_then(|w| {
+                let at = w.recorded_objects().into_iter().find(|(o, _)| o.id as u32 == object_id).map(|(_, at)| at)?;
+                let mut o = w.take_object(object_id, |_| true)?;
+                o.transform[12..15].copy_from_slice(&at);
+                Some(o)
+            }),
+        };
+        let Some(object) = object else { return };
+        self.tell_everyone(&Event::RemoveObject { object_id });
+        if object.is_discard {
+            self.forget_object_name(object_id);
+            self.streamer.object_d2.remove(&object_id);
+        } else {
+            self.streamer.away.push(object);
+        }
+        self.addon_event("onObjectUnload", vec![sw_script::addon::Arg::Int(i64::from(object_id))]);
+    }
+
+    /// An object made where the streamer finds it (`sub_140452B50` and its
+    /// kin: an addon's component, `spawnObject` ..): into the tree of
+    /// those not loaded; the next pass loads it when a player is within
+    /// 1900 m.
+    pub(super) fn add_away(&mut self, object: Object) {
+        self.streamer.away.push(object);
+    }
+
+    fn finish_load(&mut self, vehicle_id: u32) {
+        let Some(world) = &mut self.world else { return };
+        let Some(vehicle) = world.take_up(vehicle_id) else { return };
+        let (_, first, keep_first) = vehicle.streamed.loading.take().unwrap_or((0, vehicle.first_spawn, false));
+        // The load does what a first spawn does when it is one (`S+69`),
+        // and says so in its announcement.
+        vehicle.first_spawn = first;
+        let reloaded = vehicle.streamed.saved.is_some();
+        if let Some(physics) = &mut self.physics {
+            physics.add(vehicle);
+        }
+        vehicle.streamed.saved = None;
+        vehicle.first_spawn = keep_first;
+        let added = {
+            let _z = sw_core::prof::zone(sw_core::prof::Zone::Added);
+            vehicle.added(first)
+        };
+        let [x, y, z] = vehicle.transform.pos;
+        let name = vehicle.name.clone();
+        let text = format!(
+            "vehicle {vehicle_id} ({name:?}) loaded at ({x:.1}, {y:.1}, {z:.1}){}",
+            if reloaded { ", as it was let go" } else if first { " as spawned" } else { "" }
+        );
+        // To every peer but the host: event 43, then event 98 with the
+        // money (`sub_1404E45B0` 0x1404E6457 ..): the addons' when the
+        // server runs any (UNVERIFIED without them: the port keeps no
+        // money of its own, and nothing is sent).
+        self.tell_everyone(&added);
+        if let Some((money, research)) = self.addon_currency() {
+            self.tell_everyone(&Event::SetCurrency { dword_10: money, dword_14: research });
+        }
+        self.info(text);
+        self.addon_event("onVehicleLoad", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
+    }
+
+    /// A vehicle let go (`sub_1404E45B0`, 0x1404E6860 ..; or at once for
+    /// a container flagged `S+0`, the top of `sub_1404DF200`): every client
+    /// told it is gone (event 44) and its record of it dropped; its state
+    /// file written when `keep` (its bodies, through text), else deleted;
+    /// out of the physics; kept, without its container; `onVehicleUnload`.
+    /// It stays on the maps. A discarded one (`V+1`) is then despawned
+    /// (`onVehicleDespawn`, the record removed).
+    fn let_vehicle_go(&mut self, vehicle_id: u32, keep: bool) {
+        let Some(world) = &mut self.world else { return };
+        let pieces = if keep { self.physics.as_ref().map(|p| p.saved_pieces(vehicle_id)).unwrap_or_default() } else { Vec::new() };
+        let Some(vehicle) = world.let_go(vehicle_id) else { return };
+        vehicle.forget_everyone();
+        // Its bodies are unmade, and their message 18 records with them: a
+        // vehicle loaded again is told to everybody afresh.
+        vehicle.told = Default::default();
+        vehicle.last_poses = None;
+        vehicle.streamed.unload_now = false;
+        let discard = vehicle.streamed.discard;
+        let t = vehicle.transform;
+        let transform = Transform { pos: t.pos.map(streamer::through_text), rot: t.rot.map(streamer::through_text32) };
+        vehicle.streamed.saved = (!pieces.is_empty()).then_some(streamer::Saved { transform, pieces });
+        let name = vehicle.name.clone();
+        let [x, y, z] = t.pos;
+        // Sent back to its workbench: its record is where the workbench
+        // put it, not where its bodies were let go.
+        if let Some(home) = vehicle.streamed.home.take() {
+            vehicle.transform = home;
+        }
+        if let Some(physics) = &mut self.physics {
+            physics.remove(vehicle_id);
+        }
+        self.fresh_from_document(vehicle_id);
+        self.tell_everyone(&Event::RemoveVehicle { vehicle_id });
+        self.info(format!("vehicle {vehicle_id} ({name:?}) let go at ({x:.1}, {y:.1}, {z:.1})"));
+        self.addon_event("onVehicleUnload", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
+        if discard {
+            // Not loaded now: no second event 44.
+            self.despawn_vehicle(vehicle_id);
+        }
+    }
+
+    /// A vehicle flagged [`streamer::Kept::fresh`], let go: its logic and
+    /// state made again from its document, as a spawn makes them (the
+    /// original loads it again from `working_server/vehicles/<id>.xml`,
+    /// its state file deleted).
+    pub(super) fn fresh_from_document(&mut self, vehicle_id: u32) {
+        let (Some(world), Some(catalog)) = (self.world.as_mut(), self.catalog.as_mut()) else { return };
+        let Some(vehicle) = world.record_mut(vehicle_id).filter(|v| v.streamed.fresh) else { return };
+        vehicle.streamed.fresh = false;
+        let Some(text) = sw_proto::pack::unpack(vehicle.definition.packed()).and_then(|t| String::from_utf8(t).ok()) else { return };
+        let Ok(plan) = sw_core::blueprint::Blueprint::parse(&text) else { return };
+        let mut logic = sw_core::logic::Logic::of(&plan, catalog);
+        let layout = sw_core::state::Layout::of(&text, &plan, catalog).ok();
+        if let Some(layout) = &layout {
+            logic.fit_state(layout);
+        }
+        logic.set_centres(&vehicle.definition.centres);
+        logic.drive_mut().set_signs(self.signs);
+        if sw_core::drive::power::FREE_POWER.load(std::sync::atomic::Ordering::Relaxed) {
+            logic.set_infinite_batteries(true);
+        }
+        vehicle.state = layout.map(|layout| crate::vehicle::VehicleState::new(layout, Some(&logic)));
+        vehicle.logic = Some(logic);
+    }
+
+    /// `server.despawnVehicle(id, false)` (`sub_1405AA020`): the record is
+    /// to be discarded (`V+1`); one that is not loaded is removed at once
+    /// (`V+0`, no callback: the record removal at the end of
+    /// `sub_1404E45B0` calls none), a loaded one when it is let go.
+    pub(super) fn discard_vehicle(&mut self, vehicle_id: u32) -> bool {
+        let Some(world) = &mut self.world else { return false };
+        if let Some(v) = world.spawned_mut().iter_mut().find(|v| v.id == vehicle_id) {
+            v.streamed.discard = true;
+            return true;
+        }
+        let Some(v) = world.unloaded_mut().iter_mut().find(|v| v.id == vehicle_id) else { return false };
+        if v.streamed.loading.is_some() {
+            // Its container is being read (`V+224` set): it is loaded
+            // first, and goes when it is let go.
+            v.streamed.discard = true;
+            return true;
+        }
+        world.despawn_vehicle(vehicle_id);
+        self.seats.forget_vehicle(vehicle_id);
+        self.off_the_maps(vehicle_id);
+        self.info(format!("vehicle {vehicle_id} discarded while not loaded"));
+        true
+    }
+
+    /// A batch moved (`sub_1404E45B0` 0x1404E6E80 ..): each object by the
+    /// offset (a free-standing player's character with its peer's places),
+    /// every peer but the host told (event 182 `offset_object`); then each
+    /// vehicle, its record and bodies (speeds kept), event 181
+    /// `offset_vehicle`. UNVERIFIED: the bodies go through the state
+    /// file's six decimals here (taken out and put back in the physics);
+    /// the recorded world's objects are not moved.
+    fn move_batch(&mut self, m: &streamer::Move) {
+        let d = m.offset;
+        for &id in &m.objects {
+            let shift = |t: &mut [f64; 16]| (0..3).for_each(|k| t[12 + k] += d[k]);
+            if let Some(o) = self.loose.iter_mut().find(|o| o.id as u32 == id) {
+                shift(&mut o.transform);
+            } else if let Some(p) = self.peers.iter_mut().find(|p| p.character.as_ref().is_some_and(|c| c.id as u32 == id)) {
+                let c = p.character.as_mut().expect("found");
+                shift(&mut c.transform);
+                let at = c.position();
+                for place in [&mut p.world_at, &mut p.view].into_iter().flatten() {
+                    (0..3).for_each(|k| place[k] += d[k]);
+                }
+                if let Some(physics) = &mut self.physics {
+                    physics.teleport_character(id, at);
+                }
+            } else {
+                continue;
+            }
+            self.tell_everyone_item(&PoolItem { type_id: 182, body: offset_body(id, d) });
+        }
+        for &id in &m.vehicles {
+            let pieces = self.physics.as_ref().map(|p| p.saved_pieces(id)).unwrap_or_default();
+            let Some(vehicle) = self.world.as_mut().and_then(|w| w.spawned_mut().iter_mut().find(|v| v.id == id)) else { continue };
+            let was = vehicle.transform;
+            vehicle.streamed.saved = (!pieces.is_empty()).then_some(streamer::Saved { transform: was, pieces });
+            (0..3).for_each(|k| vehicle.transform.pos[k] += d[k]);
+            vehicle.circles = None;
+            vehicle.poses.clear();
+            if let Some(physics) = &mut self.physics {
+                physics.remove(id);
+                physics.add(vehicle);
+            }
+            vehicle.streamed.saved = None;
+            self.tell_everyone_item(&PoolItem { type_id: 181, body: offset_body(id, d) });
+        }
+    }
+
+    /// For tests: the streamer's pass now and its loads finished, as the
+    /// next pass and the tick after it would do (what it lets go is left).
+    #[cfg(test)]
+    pub(crate) fn stream_now(&mut self) {
+        let tick = self.network_tick;
+        let _ = self.streamer_pass(tick);
+        self.finish_loads(tick.wrapping_add(1));
+    }
+
+    /// Whether a vehicle the server spawned has its container, and whether
+    /// it is simulated (`sub_1405AA390`: `S+16 == 5`, a vehicle object with
+    /// bodies, the unload flag clear); `None` for one there is not.
+    pub(super) fn vehicle_streamed(&self, vehicle_id: u32) -> Option<(bool, bool)> {
+        let world = self.world.as_ref()?;
+        if let Some(v) = world.spawned().iter().find(|v| v.id == vehicle_id) {
+            return Some((true, !v.streamed.unload_now));
+        }
+        let v = world.unloaded().iter().find(|v| v.id == vehicle_id)?;
+        Some((v.streamed.loading.is_some(), false))
+    }
+}

@@ -1,0 +1,1478 @@
+//! What the server keeps between runs.
+//!
+//! The original writes its whole scene to `saves/<save_name>/scene.xml`,
+//! and the characters of players are in it like every other object: that is
+//! how a player finds his character as he left it after a restart. This
+//! server has no scene of its own to save - its world is a recording - so
+//! it keeps just that: the characters of the players, by Steam account, each
+//! in the form it travels in (`Object::encode`). With `--persist`, event 98
+//! also carries the shared money and research points in `world.bin`.
+//!
+//! The file is this server's own, not the original's:
+//!
+//! ```text
+//! "stormworks-rs players 1\n"
+//! u32 count
+//! count x { u64 account, u32 length, the character }
+//! ```
+//!
+//! And, when asked for (`--persist`), what the players changed in the
+//! world: the time of day and the menu's settings, the islands they own,
+//! and the vehicles they put in - [`WorldSave`], in `world.bin` next to
+//! the players' file. Its layout is in `reference/notes/save_format.md`,
+//! 4.1. It is copied out of the world on the tick thread
+//! ([`WorldSave::of`]) and written on a thread of its own ([`Saver`]).
+
+use std::path::Path;
+
+use sw_core::definition::Catalog;
+use sw_core::item::Item;
+use sw_core::logic::{ButtonState, Logic};
+use sw_script::addon::TileInventory;
+use sw_proto::{Object, PoolItem, Transform};
+
+use crate::vehicle::{Definition, FromWorkbench, Record, Vehicle, VehicleState};
+use crate::world::World;
+
+const MAGIC: &[u8] = b"stormworks-rs players 1\n";
+
+/// More than this many characters is not a file of ours.
+const MAX_CHARACTERS: usize = 100_000;
+
+/// The file as bytes.
+pub fn encode(characters: &[(u64, Object)]) -> Vec<u8> {
+    let kept: Vec<(u64, Vec<u8>)> =
+        characters.iter().filter_map(|(account, character)| Some((*account, character.encode().ok()?))).collect();
+    let mut out = MAGIC.to_vec();
+    out.extend((kept.len() as u32).to_le_bytes());
+    for (account, bytes) in kept {
+        out.extend(account.to_le_bytes());
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend(bytes);
+    }
+    out
+}
+
+/// Reads the file's bytes. An entry that is not a character as this version
+/// knows them is left out and counted, so that one bad entry does not cost
+/// everybody else theirs.
+pub fn decode(data: &[u8]) -> Result<(Vec<(u64, Object)>, usize), String> {
+    let rest = data.strip_prefix(MAGIC).ok_or("not a players file of this server")?;
+    let (count, mut rest) = rest.split_first_chunk::<4>().ok_or("cut short before the count")?;
+    let count = u32::from_le_bytes(*count) as usize;
+    if count > MAX_CHARACTERS {
+        return Err(format!("{count} characters is not a number to believe"));
+    }
+    let (mut characters, mut bad) = (Vec::new(), 0);
+    for i in 0..count {
+        let (head, after) = rest.split_first_chunk::<12>().ok_or(format!("cut short in entry {i}"))?;
+        let account = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+        let len = u32::from_le_bytes(head[8..].try_into().expect("4 bytes")) as usize;
+        if after.len() < len {
+            return Err(format!("cut short in entry {i}"));
+        }
+        match Object::decode(&after[..len]) {
+            Some(character) if characters.iter().all(|(a, _)| *a != account) => characters.push((account, character)),
+            _ => bad += 1,
+        }
+        rest = &after[len..];
+    }
+    Ok((characters, bad))
+}
+
+/// Reads the players file. No file is no characters.
+pub fn load(path: &Path) -> Result<(Vec<(u64, Object)>, usize), String> {
+    match std::fs::read(path) {
+        Ok(data) => decode(&data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), 0)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Writes the players file: next to it first, then in its place, so that a
+/// crash while writing leaves the old file.
+pub fn store(path: &Path, characters: &[(u64, Object)]) -> std::io::Result<()> {
+    write_whole(path, &encode(characters))
+}
+
+/// Writes a file so that it is either the old one or the new one, never a
+/// part of the new: next to it first (`<file>.new`), onto the disk, then
+/// renamed over it.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    let temporary = Path::new(&temporary);
+    let mut file = std::fs::File::create(temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)
+}
+
+// ---------------------------------------------------------------------
+// The world: what players changed in it (`reference/notes/save_format.md`, 4).
+// ---------------------------------------------------------------------
+
+const WORLD_MAGIC: &[u8] = b"stormworks-rs world 1\n";
+const WORLD_EXT_MAGIC: u32 = 0x5357_4631; // "SWF1", fuel-only stocks, day length, then rods.
+const WORLD_EXT_V2_MAGIC: u32 = 0x5357_4632; // "SWF2", complete tile inventories, day length, then rods.
+const WORLD_EXT_V3_MAGIC: u32 = 0x5357_4633; // "SWF3", as SWF2 with the vehicles' records before the rods.
+
+/// The events of the world a player changes and the server keeps for who
+/// joins later (`Sessions::menu`): the environment (65: the fish, the oil
+/// and mineral deposits, as `Sessions::world_to_keep` puts them in), the
+/// time of day (87), the date (88: the original's save has `day`, `month`,
+/// `year` of its clock, `sub_1401B3DA0`; the month is the season of the
+/// weather's temperature), whether it goes on (89), the weather (90), the
+/// menu's switches of the environment (93), currency/research (98), unlocked
+/// research (122), active research (125), component inventory (128), and
+/// custom menu settings (135).
+pub const KEPT_EVENTS: [u32; 11] = [65, 87, 88, 89, 90, 93, 98, 122, 125, 128, 135];
+const MENU_EVENT: u32 = 135;
+/// The menu settings' number in the file: what it was up to v1.15.27, so
+/// that saves made then still read.
+const MENU_EVENT_IN_FILE: u32 = 136;
+
+/// More than this many of anything is not a file of ours.
+const MAX_ENTRIES: usize = 1_000_000;
+
+/// What is kept of the world between runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldSave {
+    /// The time of day in ticks, and whether it stands.
+    pub time_of_day: u32,
+    pub time_stands: bool,
+    /// The kept events ([`KEPT_EVENTS`]) as the world has them now.
+    pub events: Vec<PoolItem>,
+    /// The custom menu's settings as the configuration made them when this
+    /// was saved: an admin who has changed the configuration since gets
+    /// the configuration's, not the saved ones.
+    pub config_menu: Option<Vec<u8>>,
+    /// The tiles the players own.
+    pub owned: Vec<(i32, i32)>,
+    pub vehicles: Vec<SavedVehicle>,
+    /// The state the server left each tile in when it let it go
+    /// (`crate::tiles`; the original's `working_server/tiles/*.bin`), as
+    /// event 71 carries it. Written after the vehicles: a file written
+    /// before has none.
+    pub tiles: Vec<((i32, i32), Vec<u8>)>,
+    /// Diesel and jet fuel remaining in old fuel-only saves, in that order.
+    /// New saves store the complete [`WorldSave::tile_inventory`] rows.
+    pub tile_fuel: Vec<((i32, i32), [f32; 2])>,
+    /// Complete per-tile warehouse contents: coal, uranium, diesel, jet, solid.
+    pub tile_inventory: Vec<((i32, i32), TileInventory)>,
+    /// The world's drill rods (objects of type 73, `oil.md` 3), where
+    /// they lay: the original saves each rod's record (`drill_rod_data/d`)
+    /// and its object, not what held it; the parts take hold again by
+    /// their own ticks. The rods are the final section of a new file.
+    pub rods: Vec<SavedRod>,
+    /// The settings' `day_length` (minutes): the configuration's when this
+    /// was saved, and the one the game had, as the menu (request 75) or an
+    /// addon left it. The original's save has the game's (`<game_mode_settings
+    /// day_length>`, `sub_1401B1430`) and a load takes it over the
+    /// configuration's; here, as for the menu's settings, an admin who has
+    /// changed the configuration since gets the configuration's. Written
+    /// immediately before the final drill-rods section.
+    pub day_length: Option<(u32, u32)>,
+}
+
+/// A drill rod as it is kept: its object's transform (rows, its centre
+/// last) and its length in 10 m segments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavedRod {
+    pub transform: [f64; 16],
+    pub segments: i32,
+}
+
+/// A vehicle a player put into the world.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedVehicle {
+    pub name: String,
+    /// Its `<vehicle>` document, packed, as clients are sent it.
+    pub definition: Vec<u8>,
+    pub transform: Transform,
+    /// Where each of its bodies is: the place of its centre of mass and
+    /// how it is turned.
+    pub poses: Vec<([f64; 3], [f32; 4])>,
+    pub workbench: Option<FromWorkbench>,
+    pub buttons: Vec<ButtonState>,
+    /// What each holder of equipment has: body, a cell of it, the item.
+    pub holders: Vec<(u32, [i32; 3], Item)>,
+    /// The group of vehicles one spawn made of a document, as it was
+    /// numbered when saved: vehicles saved one after the other with the
+    /// same group come back as one group again. 0 in a file written before
+    /// documents were cut: each vehicle is a group of its own.
+    pub group: u32,
+    /// Its record's flags and tags (`V+208` on_map, `+214` is_editable,
+    /// `+215` is_invulnerable, `+216` is_mission, the addon tags and
+    /// bounds), which the original saves with the record (`is_editable`,
+    /// decompile line 679003): a vehicle an addon locked is still locked
+    /// after a restart. `None` from a file written before they were kept:
+    /// it comes back as a player's fresh spawn has it.
+    pub record: Option<Record>,
+}
+
+impl SavedVehicle {
+    pub fn of(vehicle: &Vehicle) -> SavedVehicle {
+        SavedVehicle {
+            name: vehicle.name.clone(),
+            definition: vehicle.definition.packed().to_vec(),
+            transform: vehicle.transform,
+            poses: (0..vehicle.definition.bodies.len()).map(|b| vehicle.pose(b)).collect(),
+            workbench: vehicle.workbench.clone(),
+            buttons: vehicle.logic.as_ref().map_or_else(Vec::new, Logic::button_states),
+            holders: vehicle.state.as_ref().map_or_else(Vec::new, VehicleState::holders_held),
+            group: vehicle.group_id,
+            record: Some(vehicle.record.clone()),
+        }
+    }
+}
+
+impl WorldSave {
+    /// What of `world` is worth keeping. `config_menu` is the custom
+    /// menu's settings as the configuration made them; the vehicles of
+    /// `leave_out` are not kept (those put in at every start, `--spawn`).
+    /// Meant to be quick: it copies, and the writing is done elsewhere.
+    pub fn of(world: &World, time_of_day: u32, time_stands: bool, config_menu: Option<&[u8]>, leave_out: &[u32]) -> WorldSave {
+        let mut events: Vec<PoolItem> =
+            KEPT_EVENTS.iter().filter_map(|&type_id| Some(PoolItem { type_id, body: world.recorded(type_id)?.to_vec() })).collect();
+        if let Some(time) = events.iter_mut().find(|e| e.type_id == 87) {
+            time.body = time_of_day.to_le_bytes().to_vec();
+        }
+        let mut owned = world.owned_tiles();
+        owned.sort_unstable();
+        owned.dedup();
+        WorldSave {
+            time_of_day,
+            time_stands,
+            events,
+            config_menu: config_menu.map(<[u8]>::to_vec),
+            owned,
+            // Loaded or not, in the order they were spawned: a group's
+            // vehicles one after the other.
+            vehicles: {
+                let mut all: Vec<&crate::vehicle::Vehicle> = world.records().filter(|v| !leave_out.contains(&v.id)).collect();
+                all.sort_by_key(|v| v.id);
+                all.into_iter().map(SavedVehicle::of).collect()
+            },
+            tiles: world.tile_states().into_iter().filter(|(_, _, ours)| *ours).map(|(at, data, _)| (at, data)).collect(),
+            tile_fuel: world.tile_fuel_stocks(),
+            tile_inventory: world.tile_inventories(),
+            // The rods are the physics' and the day the session's
+            // (`Sessions::world_to_keep`).
+            rods: Vec::new(),
+            day_length: None,
+        }
+    }
+
+    /// The file as bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Out::default();
+        b.u32(self.time_of_day);
+        b.u8(u8::from(self.time_stands));
+        b.u32(self.events.len() as u32);
+        for e in &self.events {
+            b.u32(if e.type_id == MENU_EVENT { MENU_EVENT_IN_FILE } else { e.type_id });
+            b.bytes(&e.body);
+        }
+        b.option(self.config_menu.as_ref(), |b, menu| b.bytes(menu));
+        b.u32(self.owned.len() as u32);
+        for (x, y) in &self.owned {
+            b.i32(*x);
+            b.i32(*y);
+        }
+        b.u32(self.vehicles.len() as u32);
+        for v in &self.vehicles {
+            let mut one = Out::default();
+            one.vehicle(v);
+            b.bytes(&one.0);
+        }
+        b.u32(self.tiles.len() as u32);
+        for ((x, y), data) in &self.tiles {
+            b.i32(*x);
+            b.i32(*y);
+            b.bytes(data);
+        }
+        // Keep the tail self-identifying so the old untagged fuel-only and
+        // live rods/day-length(/records) tails remain unambiguous when read.
+        b.u32(WORLD_EXT_V3_MAGIC);
+        // Keep old callers that only set `tile_fuel` writable during the
+        // format transition; complete rows are authoritative when present.
+        let legacy_rows: Vec<_> = if self.tile_inventory.is_empty() {
+            self.tile_fuel.iter().map(|(tile, fuel)| (*tile, TileInventory { coal: 100, uranium: 0, diesel: fuel[0], jet: fuel[1], solid: 0 })).collect()
+        } else {
+            Vec::new()
+        };
+        let rows = if self.tile_inventory.is_empty() { &legacy_rows[..] } else { &self.tile_inventory[..] };
+        b.u32(rows.len() as u32);
+        for ((x, y), inventory) in rows {
+            b.i32(*x);
+            b.i32(*y);
+            b.u32(inventory.coal);
+            b.u32(inventory.uranium);
+            b.f32(inventory.diesel);
+            b.f32(inventory.jet);
+            b.u32(inventory.solid);
+        }
+        b.option(self.day_length, |b, (config, game)| {
+            b.u32(config);
+            b.u32(game);
+        });
+        // The vehicles' records, one for each vehicle above in its order
+        // (empty for one that keeps none).
+        b.u32(self.vehicles.len() as u32);
+        for v in &self.vehicles {
+            let mut one = Out::default();
+            if let Some(record) = &v.record {
+                one.record(record);
+            }
+            b.bytes(&one.0);
+        }
+        // Last section in world.bin by design: tools and old loaders can
+        // locate the complete rods payload at EOF.
+        b.u32(self.rods.len() as u32);
+        for rod in &self.rods {
+            for v in rod.transform {
+                b.f64(v);
+            }
+            b.i32(rod.segments);
+        }
+        let body = b.0;
+        let mut out = WORLD_MAGIC.to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(&body);
+        out.extend(crc32(&body).to_le_bytes());
+        out
+    }
+
+    /// Reads the file's bytes. A vehicle that does not read is left out
+    /// and counted; anything else wrong refuses the whole file.
+    pub fn decode(data: &[u8]) -> Result<(WorldSave, usize), String> {
+        let rest = data.strip_prefix(WORLD_MAGIC).ok_or("not a world file of this server, or of another version")?;
+        let (len, rest) = rest.split_first_chunk::<4>().ok_or("cut short before its length")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if rest.len() < len + 4 {
+            return Err(format!("cut short: {} of {} byte(s)", rest.len().saturating_sub(4), len));
+        }
+        let (body, crc) = rest[..len + 4].split_at(len);
+        if crc32(body).to_le_bytes() != crc {
+            return Err("damaged: its checksum does not match".into());
+        }
+        let mut r = In(body);
+        let time_of_day = r.u32()?;
+        let time_stands = r.u8()? != 0;
+        let mut events = Vec::new();
+        for _ in 0..r.count()? {
+            let type_id = match r.u32()? {
+                MENU_EVENT_IN_FILE => MENU_EVENT,
+                other => other,
+            };
+            events.push(PoolItem { type_id, body: r.bytes()?.to_vec() });
+        }
+        let config_menu = r.option(|r| Ok(r.bytes()?.to_vec()))?;
+        let mut owned = Vec::new();
+        for _ in 0..r.count()? {
+            owned.push((r.i32()?, r.i32()?));
+        }
+        let (mut vehicles, mut bad) = (Vec::new(), 0);
+        // Where each vehicle read was in the file, for its record.
+        let mut read_at = Vec::new();
+        for at in 0..r.count()? {
+            match In(r.bytes()?).vehicle() {
+                Ok(v) => {
+                    vehicles.push(v);
+                    read_at.push(at);
+                }
+                Err(_) => bad += 1,
+            }
+        }
+        let mut tiles = Vec::new();
+        if !r.0.is_empty() {
+            for _ in 0..r.count()? {
+                tiles.push(((r.i32()?, r.i32()?), r.bytes()?.to_vec()));
+            }
+        }
+        let (mut tile_fuel, mut tile_inventory, mut rods, mut day_length) = (Vec::new(), Vec::new(), Vec::new(), None);
+        let mut records: Option<Vec<Option<Record>>> = None;
+        if !r.0.is_empty() {
+            let first = u32::from_le_bytes(r.0.get(..4).ok_or("cut short in world extension")?.try_into().expect("4 bytes"));
+            if first == WORLD_EXT_V3_MAGIC || first == WORLD_EXT_V2_MAGIC {
+                r.u32()?;
+                for _ in 0..r.count()? {
+                    let tile = (r.i32()?, r.i32()?);
+                    let inventory = TileInventory { coal: r.u32()?, uranium: r.u32()?, diesel: r.f32()?, jet: r.f32()?, solid: r.u32()? };
+                    tile_fuel.push((tile, [inventory.diesel, inventory.jet]));
+                    tile_inventory.push((tile, inventory));
+                }
+                day_length = r.option(|r| Ok((r.u32()?, r.u32()?)))?;
+                if first == WORLD_EXT_V3_MAGIC {
+                    records = Some(read_records(&mut r)?);
+                }
+                rods = read_rods(&mut r)?;
+                if !r.0.is_empty() {
+                    return Err("trailing bytes after drill rods".into());
+                }
+            } else if first == WORLD_EXT_MAGIC {
+                r.u32()?;
+                for _ in 0..r.count()? {
+                    tile_fuel.push(((r.i32()?, r.i32()?), [r.f32()?, r.f32()?]));
+                }
+                day_length = r.option(|r| Ok((r.u32()?, r.u32()?)))?;
+                for _ in 0..r.count()? {
+                    let mut transform = [0.0; 16];
+                    for v in &mut transform {
+                        *v = r.f64()?;
+                    }
+                    rods.push(SavedRod { transform, segments: r.i32()? });
+                }
+                if !r.0.is_empty() {
+                    return Err("trailing bytes after drill rods".into());
+                }
+            } else {
+                // Compatibility with the untagged tails already written: the
+                // live format's 132-byte rods, then the day lengths (an
+                // option) and, since the anti-steal work, the vehicles'
+                // records; or Codex's 16-byte tile-fuel records. The live
+                // reading is taken when it uses every byte, else the fuel
+                // one when the size is exactly that.
+                let live = |mut old: In| -> Result<_, String> {
+                    let rods = read_rods(&mut old)?;
+                    let day_length = if old.0.is_empty() { None } else { old.option(|r| Ok((r.u32()?, r.u32()?)))? };
+                    let records = if old.0.is_empty() { None } else { Some(read_records(&mut old)?) };
+                    if !old.0.is_empty() {
+                        return Err("trailing bytes after legacy vehicle records".to_owned());
+                    }
+                    Ok((rods, day_length, records))
+                };
+                if let Ok((old_rods, old_day, old_records)) = live(In(r.0)) {
+                    (rods, day_length, records) = (old_rods, old_day, old_records);
+                } else {
+                    let mut old = r;
+                    let count = old.count()?;
+                    if Some(old.0.len()) != count.checked_mul(16) {
+                        return Err("unrecognized world extension".into());
+                    }
+                    for _ in 0..count {
+                        tile_fuel.push(((old.i32()?, old.i32()?), [old.f32()?, old.f32()?]));
+                    }
+                }
+            }
+        }
+        if let Some(records) = records {
+            for (v, at) in vehicles.iter_mut().zip(&read_at) {
+                v.record = records.get(*at).cloned().flatten();
+            }
+        }
+        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length }, bad))
+    }
+
+    /// Puts what was kept into a world set up from the recording, before
+    /// the server starts: the events of the world, the tiles the players
+    /// own and the vehicles, spawned anew (with new ids) where they stood
+    /// and at rest. `menu_now` is the custom menu's settings as this run's
+    /// configuration makes them.
+    pub fn restore(&self, world: &mut World, mut catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>) -> Restored {
+        let mut done = Restored::default();
+        for event in &self.events {
+            if !KEPT_EVENTS.contains(&event.type_id) {
+                continue;
+            }
+            if event.type_id == MENU_EVENT && self.config_menu.as_deref() != menu_now {
+                done.notes.push("the custom menu's settings are the configuration's: it was changed since the save".into());
+                continue;
+            }
+            world.replace_or_add_recorded(event.clone());
+        }
+        world.replace_recorded(PoolItem { type_id: 87, body: self.time_of_day.to_le_bytes().to_vec() });
+        // The world's settings are the configuration's by now (`main`).
+        if let Some((config, game)) = self.day_length {
+            if world.day_length() == Some(config) {
+                world.set_day_length(game);
+            } else {
+                done.notes.push("the day's length is the configuration's: it was changed since the save".into());
+            }
+        }
+        if !self.owned.is_empty() {
+            world.set_owned(&self.owned.iter().copied().collect());
+        }
+        for ((x, y), data) in &self.tiles {
+            world.set_tile_state(*x, *y, data.clone());
+        }
+        if self.tile_inventory.is_empty() {
+            world.set_tile_fuel_stocks(&self.tile_fuel);
+        } else {
+            world.set_tile_inventories(&self.tile_inventory);
+        }
+        // The vehicles of one spawn, saved one after the other, come back
+        // as one group: (definitions, what of the save each is).
+        let mut group: Vec<(Definition, &SavedVehicle)> = Vec::new();
+        for (at, saved) in self.vehicles.iter().enumerate() {
+            let text = sw_proto::pack::unpack(&saved.definition).and_then(|t| String::from_utf8(t).ok());
+            // A vehicle saved before documents were cut may be several now.
+            match text.map(|t| Definition::cut(&t, catalog.as_deref_mut())) {
+                Some(Ok(definitions)) => group.extend(definitions.into_iter().map(|d| (d, saved))),
+                Some(Err(reason)) => done.notes.push(format!("vehicle {:?} left out: {reason}", saved.name)),
+                None => done.notes.push(format!("vehicle {:?} left out: its document does not unpack", saved.name)),
+            }
+            let next = self.vehicles.get(at + 1);
+            if saved.group != 0 && next.is_some_and(|n| n.group == saved.group) {
+                continue;
+            }
+            if !group.is_empty() {
+                restore_group(world, std::mem::take(&mut group), &mut done);
+            }
+        }
+        done
+    }
+}
+
+/// Spawns the vehicles of one saved spawn again, as one group, each with
+/// what was saved of it.
+fn restore_group(world: &mut World, group: Vec<(Definition, &SavedVehicle)>, done: &mut Restored) {
+    let name = group[0].1.name.clone();
+    let transform = group[0].1.transform;
+    let saved_all: Vec<&SavedVehicle> = group.iter().map(|(_, s)| *s).collect();
+    let ids = world.spawn_group(&name, group.into_iter().map(|(d, _)| d).collect(), transform);
+    for (id, saved) in ids.into_iter().zip(saved_all.iter().copied()) {
+        if let Some(from) = &saved.workbench {
+            world.set_workbench(id, from.clone());
+        }
+        let shared = saved_all.iter().filter(|s| std::ptr::eq(**s, saved)).count() > 1;
+        let vehicle = world.spawned_mut().iter_mut().rev().find(|v| v.id == id).expect("just spawned");
+        // Its record as it was: an addon's lock (`setVehicleEditable`)
+        // holds across a restart, as the original's saved `is_editable`.
+        if let Some(record) = &saved.record {
+            vehicle.record = record.clone();
+        }
+        // sub_1404562F0 receives the saved record's is_first_spawn flag:
+        // a restored vehicle does not get its ambient reseeded at load.
+        vehicle.first_spawn = false;
+        let mut lost = 0;
+        if shared {
+            // A vehicle saved whole that is cut now: what was saved of its
+            // buttons and holders is of the whole.
+            lost = saved.buttons.len() + saved.holders.len();
+        } else {
+            if let Some(logic) = &mut vehicle.logic {
+                lost += saved.buttons.iter().filter(|b| !logic.set_button_state(b)).count();
+            } else {
+                lost += saved.buttons.len();
+            }
+            if let Some(state) = &mut vehicle.state {
+                lost += saved.holders.iter().filter(|(body, cell, item)| !state.set_held(*body, *cell, *item)).count();
+            } else {
+                lost += saved.holders.len();
+            }
+        }
+        if lost > 0 {
+            done.notes.push(format!("vehicle {id} ({:?}): {lost} button(s) or holder(s) are no longer where they were and start as new", saved.name));
+        }
+        done.vehicles.push(id);
+    }
+}
+
+/// What [`WorldSave::restore`] did.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Restored {
+    /// The ids of the vehicles that came back.
+    pub vehicles: Vec<u32>,
+    /// What did not come back, and other things worth a line in the log.
+    pub notes: Vec<String>,
+}
+
+/// Reads the world file. `Ok(None)` when there is none; with it, how many
+/// vehicles in it did not read.
+pub fn load_world(path: &Path) -> Result<Option<(WorldSave, usize)>, String> {
+    match std::fs::read(path) {
+        Ok(data) => WorldSave::decode(&data).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// How one writing of the world went.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Written {
+    pub vehicles: usize,
+    pub bytes: usize,
+    /// Milliseconds spent making the bytes and writing them.
+    pub encode_ms: f64,
+    pub write_ms: f64,
+}
+
+/// Writes the world file on a thread of its own, so that the tick loop
+/// only pays for taking the copy ([`WorldSave::of`]).
+pub struct Saver {
+    path: std::path::PathBuf,
+    running: Option<std::thread::JoinHandle<Result<Written, String>>>,
+}
+
+impl Saver {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Saver {
+        Saver { path: path.into(), running: None }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Starts writing `save`. `false`, and nothing done, while the last
+    /// writing is still going on.
+    pub fn start(&mut self, save: WorldSave) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let path = self.path.clone();
+        self.running = Some(std::thread::spawn(move || write_world(&path, &save)));
+        true
+    }
+
+    /// How the last writing went, once it is done.
+    pub fn finished(&mut self) -> Option<Result<Written, String>> {
+        if !self.running.as_ref()?.is_finished() {
+            return None;
+        }
+        self.wait()
+    }
+
+    /// Waits for the writing that is going on, if any.
+    pub fn wait(&mut self) -> Option<Result<Written, String>> {
+        let handle = self.running.take()?;
+        Some(handle.join().unwrap_or_else(|_| Err("the writing thread failed".into())))
+    }
+}
+
+/// Writes the world file in its place, whole or not at all.
+pub fn write_world(path: &Path, save: &WorldSave) -> Result<Written, String> {
+    let started = std::time::Instant::now();
+    let bytes = save.encode();
+    let encoded = started.elapsed();
+    write_whole(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Written {
+        vehicles: save.vehicles.len(),
+        bytes: bytes.len(),
+        encode_ms: encoded.as_secs_f64() * 1000.0,
+        write_ms: (started.elapsed() - encoded).as_secs_f64() * 1000.0,
+    })
+}
+
+/// A file that does not read is moved aside (`<file>.bad`), so that the
+/// next save does not write over what may still be of use. Where it went.
+pub fn put_aside(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".bad");
+    let aside = std::path::PathBuf::from(aside);
+    std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// CRC-32 (IEEE), bit by bit: a file of a few megabytes takes a few
+/// milliseconds, on the saving thread.
+fn crc32(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            *v = c;
+        }
+        t
+    });
+    !data.iter().fold(!0u32, |c, &b| table[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
+}
+
+#[derive(Default)]
+struct Out(Vec<u8>);
+
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend(v);
+    }
+    fn option<T>(&mut self, v: Option<T>, write: impl FnOnce(&mut Out, T)) {
+        self.u8(u8::from(v.is_some()));
+        if let Some(v) = v {
+            write(self, v);
+        }
+    }
+    fn pose(&mut self, at: [f64; 3], rot: [f32; 4]) {
+        at.iter().for_each(|v| self.f64(*v));
+        rot.iter().for_each(|v| self.f32(*v));
+    }
+    fn record(&mut self, r: &Record) {
+        self.u8(u8::from(r.on_map) | u8::from(r.editable) << 1 | u8::from(r.invulnerable) << 2 | u8::from(r.mission) << 3);
+        self.bytes(r.tags_full.as_bytes());
+        r.bounds.iter().for_each(|v| self.f64(*v));
+        self.option(r.transponder, |b, on| b.u8(u8::from(on)));
+    }
+    fn vehicle(&mut self, v: &SavedVehicle) {
+        self.bytes(v.name.as_bytes());
+        self.bytes(&v.definition);
+        self.pose(v.transform.pos, v.transform.rot);
+        self.u32(v.poses.len() as u32);
+        v.poses.iter().for_each(|(at, rot)| self.pose(*at, *rot));
+        self.option(v.workbench.as_ref(), |b, w| {
+            b.pose(w.home.pos, w.home.rot);
+            b.option(w.stood, |b, at| at.iter().for_each(|v| b.f64(*v)));
+            b.option(w.zone_id, Out::u32);
+            b.bytes(&w.packed);
+        });
+        self.u32(v.buttons.len() as u32);
+        for b in &v.buttons {
+            self.u32(b.body);
+            self.u32(b.component);
+            self.u8(u8::from(b.on));
+            self.f32(b.key);
+            self.f32(b.lever);
+        }
+        self.u32(v.holders.len() as u32);
+        for (body, cell, item) in &v.holders {
+            self.u32(*body);
+            cell.iter().for_each(|c| self.i32(*c));
+            self.0.extend(item.bytes());
+        }
+        self.u32(v.group);
+        let (area, place) = v.workbench.as_ref().map_or((&[][..], [0.0; 3]), |w| (&w.area[..], w.place));
+        self.bytes(area);
+        place.iter().for_each(|v| self.f64(*v));
+    }
+}
+
+/// The drill rods' section: a count, then each rod's transform and segments.
+fn read_rods(r: &mut In) -> Result<Vec<SavedRod>, String> {
+    let mut rods = Vec::new();
+    for _ in 0..r.count()? {
+        let mut transform = [0.0; 16];
+        for v in &mut transform {
+            *v = r.f64()?;
+        }
+        rods.push(SavedRod { transform, segments: r.i32()? });
+    }
+    Ok(rods)
+}
+
+/// The vehicles' records: a count, then for each vehicle in the file's
+/// order its record's bytes, empty for none.
+fn read_records(r: &mut In) -> Result<Vec<Option<Record>>, String> {
+    let mut records = Vec::new();
+    for _ in 0..r.count()? {
+        let bytes = r.bytes()?;
+        records.push(if bytes.is_empty() { None } else { Some(In(bytes).record()?) });
+    }
+    Ok(records)
+}
+
+struct In<'a>(&'a [u8]);
+
+impl<'a> In<'a> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let (head, rest) = self.0.split_first_chunk::<N>().ok_or("cut short")?;
+        self.0 = rest;
+        Ok(*head)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take::<1>()?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        self.take().map(u32::from_le_bytes)
+    }
+    fn i32(&mut self) -> Result<i32, String> {
+        self.take().map(i32::from_le_bytes)
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        self.take().map(f32::from_le_bytes)
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        self.take().map(f64::from_le_bytes)
+    }
+    fn count(&mut self) -> Result<usize, String> {
+        let n = self.u32()? as usize;
+        if n > MAX_ENTRIES || n > self.0.len() {
+            return Err(format!("{n} entries is not a number to believe"));
+        }
+        Ok(n)
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], String> {
+        let n = self.u32()? as usize;
+        if n > self.0.len() {
+            return Err("cut short".into());
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+    fn option<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<Option<T>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => read(self).map(Some),
+            other => Err(format!("{other} is neither yes nor no")),
+        }
+    }
+    fn pose(&mut self) -> Result<([f64; 3], [f32; 4]), String> {
+        Ok(([self.f64()?, self.f64()?, self.f64()?], [self.f32()?, self.f32()?, self.f32()?, self.f32()?]))
+    }
+    fn record(&mut self) -> Result<Record, String> {
+        let flags = self.u8()?;
+        let tags_full = String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "tags that are not text")?;
+        let mut bounds = [0.0; 6];
+        for v in &mut bounds {
+            *v = self.f64()?;
+        }
+        let transponder = self.option(|r| Ok(r.u8()? != 0))?;
+        let (on_map, editable, invulnerable, mission) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
+        Ok(Record { on_map, editable, invulnerable, mission, tags_full, bounds, transponder })
+    }
+    fn vehicle(&mut self) -> Result<SavedVehicle, String> {
+        let name = String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "a name that is not text")?;
+        let definition = self.bytes()?.to_vec();
+        let (pos, rot) = self.pose()?;
+        let mut poses = Vec::new();
+        for _ in 0..self.count()? {
+            poses.push(self.pose()?);
+        }
+        let workbench = self.option(|r| {
+            let (pos, rot) = r.pose()?;
+            let stood = r.option(|r| Ok([r.f64()?, r.f64()?, r.f64()?]))?;
+            let zone_id = r.option(In::u32)?;
+            Ok(FromWorkbench { home: Transform { pos, rot }, stood, zone_id, area: Vec::new(), place: [0.0; 3], packed: r.bytes()?.to_vec() })
+        })?;
+        let mut buttons = Vec::new();
+        for _ in 0..self.count()? {
+            buttons.push(ButtonState { body: self.u32()?, component: self.u32()?, on: self.u8()? != 0, key: self.f32()?, lever: self.f32()? });
+        }
+        let mut holders = Vec::new();
+        for _ in 0..self.count()? {
+            let (body, cell) = (self.u32()?, [self.i32()?, self.i32()?, self.i32()?]);
+            let item = Item::read(&self.take::<{ sw_core::item::ITEM_LEN }>()?).ok_or("an item that does not read")?;
+            holders.push((body, cell, item));
+        }
+        // Written since documents are cut; a file of before has none.
+        let group = if self.0.is_empty() { 0 } else { self.u32()? };
+        // Written since the workbench's area is kept: its name and place.
+        // A vehicle saved after group ids but before 672fed6 has no tail.
+        let mut workbench = workbench;
+        if !self.0.is_empty() {
+            if self.0.len() < 28 {
+                return Err("cut short in workbench area and place".into());
+            }
+            let area = self.bytes()?.to_vec();
+            let place = [self.f64()?, self.f64()?, self.f64()?];
+            if let Some(w) = workbench.as_mut() {
+                (w.area, w.place) = (area, place);
+            }
+        }
+        if !self.0.is_empty() {
+            return Err("more than a vehicle".into());
+        }
+        Ok(SavedVehicle { name, definition, transform: Transform { pos, rot }, poses, workbench, buttons, holders, group, record: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn character(id: i32, account: u64, name: &[u8]) -> Object {
+        Object::new_player(id, 3, account, name, [1.0, 2.0, 3.0], true)
+    }
+
+    #[test]
+    fn characters_come_back_as_they_were_saved() {
+        let saved = vec![(42, character(3133, 42, b"alice")), (43, character(3140, 43, b"bob"))];
+        let data = encode(&saved);
+        assert!(data.starts_with(b"stormworks-rs players 1\n"));
+        assert_eq!(decode(&data), Ok((saved.clone(), 0)));
+        assert_eq!(decode(&encode(&[])), Ok((Vec::new(), 0)));
+
+        let path = std::env::temp_dir().join(format!("sw-players-{}.bin", std::process::id()));
+        assert_eq!(load(&path), Ok((Vec::new(), 0)), "no file, no characters");
+        store(&path, &saved).unwrap();
+        store(&path, &saved[..1]).unwrap();
+        assert_eq!(load(&path), Ok((saved[..1].to_vec(), 0)), "the second writing took the place of the first");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_and_a_bad_entry_left_out() {
+        let saved = vec![(42, character(3133, 42, b"alice")), (43, character(3140, 43, b"bob"))];
+        let data = encode(&saved);
+        assert_eq!(decode(b"something else"), Err("not a players file of this server".into()));
+        assert_eq!(decode(&data[..MAGIC.len() + 2]), Err("cut short before the count".into()));
+        assert_eq!(decode(&data[..data.len() - 1]), Err("cut short in entry 1".into()));
+        let mut many = data.clone();
+        many[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode(&many).unwrap_err().contains("not a number to believe"));
+        // An entry that is no character, and one for an account already
+        // read, are left out; the rest is kept.
+        let mut odd = MAGIC.to_vec();
+        odd.extend(3u32.to_le_bytes());
+        odd.extend(7u64.to_le_bytes());
+        odd.extend(2u32.to_le_bytes());
+        odd.extend([1, 2]);
+        for (account, c) in [&saved[0], &saved[0]] {
+            let bytes = c.encode().unwrap();
+            odd.extend(account.to_le_bytes());
+            odd.extend((bytes.len() as u32).to_le_bytes());
+            odd.extend(bytes);
+        }
+        assert_eq!(decode(&odd), Ok((saved[..1].to_vec(), 2)));
+    }
+
+    use sw_core::definition::{ComponentDefinition, LogicNode, Voxel};
+    use sw_proto::Event;
+
+    fn catalog() -> Catalog {
+        let cell = |position| Voxel { position, flags: 1, shape: 0 };
+        let node = |is_output| LogicNode { is_output, kind: 0, position: [0, 0, 0] };
+        let mut catalog = Catalog::empty();
+        catalog.insert("01_block", ComponentDefinition { class: 0, mass: 1.0, voxels: vec![cell([0, 0, 0])], ..Default::default() });
+        catalog.insert("button_push", ComponentDefinition { class: 8, mass: 1.0, voxels: vec![cell([0, 0, 0])], nodes: vec![node(true)], ..Default::default() });
+        catalog.insert("indicator", ComponentDefinition { class: 21, mass: 1.0, voxels: vec![cell([0, 0, 0])], nodes: vec![node(false)], ..Default::default() });
+        let holder = ComponentDefinition { class: 32, mass: 1.0, voxels: vec![cell([0, 0, 0]), cell([0, 1, 0])], inventory_default_item: 10, ..Default::default() };
+        catalog.insert("inventory_equipment_fire_extinguisher", holder);
+        catalog
+    }
+
+    /// A button linked to a lamp, a block and a holder of equipment.
+    const PANEL: &str = "<vehicle><bodies><body><components>\
+        <c d=\"01_block\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp/></o></c>\
+        <c d=\"button_push\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"2\" y=\"1\"/></o></c>\
+        <c d=\"indicator\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"5\" y=\"1\"/></o></c>\
+        <c d=\"inventory_equipment_fire_extinguisher\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"1\"/></o></c>\
+        </components></body></bodies><logic_node_links><logic_node_link>\
+        <voxel_pos_0 x=\"2\" y=\"1\"/><voxel_pos_1 x=\"5\" y=\"1\"/></logic_node_link></logic_node_links></vehicle>";
+
+    /// The recorded sample with an island the players do not own yet, a
+    /// weather and a creative menu.
+    fn base() -> World {
+        let mut world = crate::world::tests::sample_with_contents();
+        let tile = Event::InitTile { x: 3, y: 4, name: b"data/tiles/t.xml".to_vec(), flag: false };
+        crate::world::tests::add_recorded(&mut world, tile.to_item().unwrap());
+        crate::world::tests::add_recorded(&mut world, PoolItem { type_id: 90, body: vec![0; 16] });
+        crate::world::tests::add_recorded(&mut world, PoolItem { type_id: 135, body: vec![1; 40] });
+        world
+    }
+
+    /// A world players have changed: the island bought, the time and the
+    /// weather set, two vehicles put in, one from a workbench with its
+    /// button on and its holder emptied.
+    fn played() -> (World, u32) {
+        let mut catalog = catalog();
+        let mut world = base();
+        world.set_owned(&[(0, 0), (3, 4)].into_iter().collect());
+        world.replace_recorded(PoolItem { type_id: 90, body: vec![7; 16] });
+        world.replace_recorded(PoolItem { type_id: 135, body: vec![5; 40] });
+        let at = Transform { pos: [10.0, 2.5, -4.0], rot: [0.0, 0.6, 0.0, 0.8] };
+        let id = world.spawn_vehicle("panel", Definition::parse(PANEL, Some(&mut catalog)).unwrap(), at).id;
+        let from = FromWorkbench {
+            home: at,
+            stood: Some([9.0, 2.0, -5.0]),
+            zone_id: Some(28),
+            area: b"hangar_edit".to_vec(),
+            place: [-139.0, 24.5, 257.75],
+            packed: vec![1, 2, 3],
+        };
+        world.set_workbench(id, from);
+        let panel = world.spawned_mut().last_mut().unwrap();
+        // Locked and made invulnerable by an addon.
+        (panel.record.editable, panel.record.invulnerable, panel.record.transponder) = (false, true, Some(false));
+        let button = ButtonState { body: 0, component: 1, on: true, key: 1.0, lever: 0.25 };
+        assert!(panel.logic.as_mut().expect("the panel has logic").set_button_state(&button));
+        assert!(panel.state.as_mut().expect("the panel's state is known").set_held(0, [1, 0, 0], Item::EMPTY));
+        let small = Definition::parse(crate::vehicle::tests::SMALL, Some(&mut catalog)).unwrap();
+        world.spawn_vehicle("small", small, Transform { pos: [-3.0, 30.0, 1.5], ..Transform::default() });
+        // A tile the server let go, in the state it left it in.
+        world.set_tile_state(-8, 11, vec![0, 3, 0, 0, 0, 1, 1, 0, 0, 0, 7]);
+        (world, id)
+    }
+
+    #[test]
+    fn a_saved_world_comes_back_with_its_vehicles_islands_time_and_currency() {
+        let (mut world, panel) = played();
+        let currency = Event::SetCurrency { dword_10: 77, dword_14: 88 }.to_item().unwrap();
+        let unlocked_research = Event::SetUnlockedResearch { ids: vec![7, 9] }.to_item().unwrap();
+        let active_research = Event::AddLocalResearch { dword_10: 4, dword_14: 8, name: b"research".to_vec(), dword_28: 0 }.to_item().unwrap();
+        let component_inventory = Event::SetInventory {
+            items: vec![
+                sw_proto::world::InventoryItem { name: b"01_block".to_vec(), flag: true },
+                sw_proto::world::InventoryItem { name: b"02_wedge".to_vec(), flag: false },
+            ],
+        }
+        .to_item()
+        .unwrap();
+        for event in [&currency, &unlocked_research, &active_research, &component_inventory] {
+            world.replace_or_add_recorded(event.clone());
+        }
+        world.set_tile_inventory((3, 4), TileInventory { coal: 8, uranium: 9, diesel: 123.5, jet: 67.25, solid: 10 });
+        world.set_tile_inventory((-2, 9), TileInventory { coal: 4, uranium: 5, diesel: 10.0, jet: 20.0, solid: 6 });
+        let saved = WorldSave::of(&world, 12345, true, Some(&[1u8; 40][..]), &[]);
+        for event in [&currency, &unlocked_research, &active_research, &component_inventory] {
+            assert!(saved.events.contains(event));
+        }
+        assert_eq!(saved.vehicles.len(), 2);
+        assert_eq!(saved.owned, [(0, 0), (3, 4)]);
+        assert_eq!(saved.tile_fuel, [((-2, 9), [10.0, 20.0]), ((3, 4), [123.5, 67.25])]);
+        assert_eq!(saved.tile_inventory, [
+            ((-2, 9), TileInventory { coal: 4, uranium: 5, diesel: 10.0, jet: 20.0, solid: 6 }),
+            ((3, 4), TileInventory { coal: 8, uranium: 9, diesel: 123.5, jet: 67.25, solid: 10 }),
+        ]);
+        assert_eq!(saved.vehicles[0].buttons.iter().find(|b| b.component == 1).map(|b| (b.on, b.lever)), Some((true, 0.25)));
+        assert_eq!(saved.vehicles[0].holders, [(0, [1, 0, 0], Item::EMPTY)]);
+        // Of the tiles, the one the server left; not the recorded ones.
+        assert_eq!(saved.tiles, [((-8, 11), vec![0, 3, 0, 0, 0, 1, 1, 0, 0, 0, 7])]);
+        // Those put in at every start are not kept.
+        assert_eq!(WorldSave::of(&world, 0, false, None, &[panel]).vehicles.len(), 1);
+
+        // Written whole, read back the same.
+        let dir = std::env::temp_dir().join(format!("sw-world-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world.bin");
+        assert_eq!(load_world(&path), Ok(None), "no file, nothing to load");
+        let written = write_world(&path, &saved).unwrap();
+        assert_eq!((written.vehicles, written.bytes), (2, std::fs::metadata(&path).unwrap().len() as usize));
+        let (read, bad) = load_world(&path).unwrap().unwrap();
+        assert_eq!((&read, bad), (&saved, 0));
+
+        // Everything dropped: the recorded world anew, and the save put
+        // into it.
+        let mut fresh = base();
+        assert!(fresh.spawned().is_empty());
+        let mut catalog = catalog();
+        let done = read.restore(&mut fresh, Some(&mut catalog), Some(&[1u8; 40][..]));
+        assert_eq!(done.notes, Vec::<String>::new());
+        assert_eq!(done.vehicles.len(), 2);
+        assert!(fresh.spawned().iter().all(|v| !v.first_spawn), "restored vehicles have already had their first load");
+        assert_eq!(fresh.recorded(87), Some(&12345u32.to_le_bytes()[..]));
+        assert_eq!(fresh.recorded(98), Some(&currency.body[..]));
+        assert_eq!(fresh.recorded(122), Some(&unlocked_research.body[..]));
+        assert_eq!(fresh.recorded(125), Some(&active_research.body[..]));
+        assert_eq!(fresh.recorded(128), Some(&component_inventory.body[..]));
+        assert_eq!(fresh.recorded(90), Some(&[7u8; 16][..]));
+        assert_eq!(fresh.recorded(135), Some(&[5u8; 40][..]), "the menu as the players set it");
+        let mut owned = fresh.owned_tiles();
+        owned.sort_unstable();
+        owned.dedup();
+        assert_eq!(owned, [(0, 0), (3, 4)]);
+        assert_eq!(fresh.tile_state(-8, 11), [0, 3, 0, 0, 0, 1, 1, 0, 0, 0, 7]);
+        assert!(fresh.tile_states().iter().any(|(at, _, ours)| *at == (-8, 11) && *ours));
+        assert_eq!(fresh.tile_fuel_stocks(), saved.tile_fuel);
+        assert_eq!(fresh.tile_inventories(), saved.tile_inventory);
+        let again: Vec<SavedVehicle> = fresh.spawned().iter().map(SavedVehicle::of).collect();
+        assert_eq!(again, saved.vehicles, "the same vehicles, where they were, with their buttons and holders");
+        // What clients are told of the panel: its holder as it was left.
+        let panel = &fresh.spawned()[0];
+        assert_eq!(panel.state.as_ref().unwrap().held(0, [1, 1, 0]), Some(Item::EMPTY));
+        assert_eq!(panel.workbench.as_ref().map(|w| w.zone_id), Some(Some(28)));
+        // Still locked: nobody takes it back into a workbench after the
+        // restart either (`is_editable` of the original's save).
+        assert_eq!((panel.record.editable, panel.record.invulnerable, panel.record.on_map, panel.record.transponder), (false, true, true, Some(false)));
+        assert!(fresh.spawned()[1].record.editable, "the other as a fresh spawn");
+        // And a save of the restored world is the save it came from.
+        assert_eq!(WorldSave::of(&fresh, 12345, true, Some(&[1u8; 40][..]), &[]), saved);
+
+        // A configuration changed since: its menu is kept.
+        let mut fresh = base();
+        let done = read.restore(&mut fresh, Some(&mut catalog), Some(&[2u8; 40][..]));
+        assert_eq!(done.notes.len(), 1, "{:?}", done.notes);
+        assert_eq!(fresh.recorded(135), Some(&[1u8; 40][..]), "as recorded, not as saved");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The day's length the menu set and the date are kept, as the
+    /// original's save has them (`<game_mode_settings day_length>`, the
+    /// clock's `day`, `month`, `year`); a configuration changed since keeps
+    /// its own length.
+    #[test]
+    fn the_days_length_and_the_date_are_kept() {
+        let config = crate::config::ServerConfig::default().game_settings(0);
+        let fresh = || {
+            let mut world = base();
+            world.set_settings(&config).unwrap();
+            crate::world::tests::add_recorded(&mut world, PoolItem { type_id: 88, body: [0i32, 5, 2032].map(i32::to_le_bytes).concat() });
+            world
+        };
+        let mut world = fresh();
+        let date = [3i32, 11, 2034].map(i32::to_le_bytes).concat();
+        world.replace_recorded(PoolItem { type_id: 88, body: date.clone() });
+        world.set_day_length(1);
+        let mut saved = WorldSave::of(&world, 1800, true, None, &[]);
+        saved.day_length = Some((30, 1));
+        let (read, bad) = WorldSave::decode(&saved.encode()).unwrap();
+        assert_eq!((&read, bad), (&saved, 0));
+
+        let mut back = fresh();
+        let done = read.restore(&mut back, None, None);
+        assert_eq!(done.notes, Vec::<String>::new());
+        assert_eq!((back.day_length(), back.recorded(88)), (Some(1), Some(&date[..])));
+        let mut settings = back.settings().unwrap();
+        settings.day_length = 30;
+        assert_eq!(settings, config, "nothing else of the settings changed");
+
+        let mut changed = fresh();
+        changed.set_day_length(20);
+        let done = read.restore(&mut changed, None, None);
+        assert_eq!(done.notes.len(), 1, "{:?}", done.notes);
+        assert_eq!(changed.day_length(), Some(20));
+    }
+
+    /// The drill rods are kept where they lay, with their lengths.
+    #[test]
+    fn drill_rods_are_kept_with_the_world() {
+        let (world, _) = played();
+        let mut saved = WorldSave::of(&world, 7, false, None, &[]);
+        assert!(saved.rods.is_empty(), "the world alone knows no rods: the physics has them");
+        let mut transform = [0.0; 16];
+        for (k, v) in transform.iter_mut().enumerate() {
+            *v = k as f64 * 0.5 - 3.25;
+        }
+        saved.rods = vec![SavedRod { transform, segments: 3 }, SavedRod { transform: [1.0; 16], segments: 1 }];
+        let (read, bad) = WorldSave::decode(&saved.encode()).unwrap();
+        assert_eq!((read, bad), (saved, 0));
+    }
+
+    #[test]
+    fn both_untagged_world_tail_formats_remain_readable() {
+        let empty = WorldSave {
+            time_of_day: 0,
+            time_stands: false,
+            events: Vec::new(),
+            config_menu: None,
+            owned: Vec::new(),
+            vehicles: Vec::new(),
+            tiles: Vec::new(),
+            tile_fuel: Vec::new(),
+            tile_inventory: Vec::new(),
+            rods: Vec::new(),
+            day_length: None,
+        };
+        let encoded = empty.encode();
+        let body_start = WORLD_MAGIC.len() + 4;
+        let body_len = u32::from_le_bytes(encoded[WORLD_MAGIC.len()..body_start].try_into().unwrap()) as usize;
+        let prefix = &encoded[body_start..body_start + 22]; // base through the empty tiles count
+        let frame = |body: Vec<u8>| {
+            let mut data = WORLD_MAGIC.to_vec();
+            data.extend((body.len() as u32).to_le_bytes());
+            data.extend(&body);
+            data.extend(crc32(&body).to_le_bytes());
+            data
+        };
+
+        // Codex's earlier tail: count then 16-byte tile/fuel records.
+        let mut old_fuel = prefix.to_vec();
+        old_fuel.extend(1u32.to_le_bytes());
+        old_fuel.extend((-3i32).to_le_bytes());
+        old_fuel.extend(8i32.to_le_bytes());
+        old_fuel.extend(12.5f32.to_le_bytes());
+        old_fuel.extend(4.25f32.to_le_bytes());
+        let (read, bad) = WorldSave::decode(&frame(old_fuel)).unwrap();
+        assert_eq!(bad, 0);
+        assert_eq!(read.tile_fuel, [((-3, 8), [12.5, 4.25])]);
+        assert!(read.rods.is_empty());
+
+        // Live's earlier tail: rods, then the optional config/game day lengths.
+        let transform = std::array::from_fn(|i| i as f64 * 0.25);
+        let mut old_live = prefix.to_vec();
+        old_live.extend(1u32.to_le_bytes());
+        for value in transform {
+            old_live.extend(value.to_le_bytes());
+        }
+        old_live.extend(7i32.to_le_bytes());
+        old_live.push(1);
+        old_live.extend(30u32.to_le_bytes());
+        old_live.extend(1u32.to_le_bytes());
+        let (read, bad) = WorldSave::decode(&frame(old_live)).unwrap();
+        assert_eq!(bad, 0);
+        assert!(read.tile_fuel.is_empty());
+        assert_eq!(read.rods, [SavedRod { transform, segments: 7 }]);
+        assert_eq!(read.day_length, Some((30, 1)));
+        assert_eq!(body_len, 39, "the v3 tagged writer appends a 17-byte empty tail");
+
+        // The anti-steal tail (deploy-next16, a3f0648): rods, the day
+        // lengths, then the vehicles' records - here none for no vehicles.
+        let mut live_records = prefix.to_vec();
+        live_records.extend(0u32.to_le_bytes());
+        live_records.push(1);
+        live_records.extend(45u32.to_le_bytes());
+        live_records.extend(2u32.to_le_bytes());
+        live_records.extend(0u32.to_le_bytes());
+        let (read, bad) = WorldSave::decode(&frame(live_records)).unwrap();
+        assert_eq!(bad, 0);
+        assert!(read.rods.is_empty() && read.tile_fuel.is_empty());
+        assert_eq!(read.day_length, Some((45, 2)));
+
+        // Codex's SWF2: rows, day length, rods; no records.
+        let mut swf2 = prefix.to_vec();
+        swf2.extend(WORLD_EXT_V2_MAGIC.to_le_bytes());
+        swf2.extend(1u32.to_le_bytes());
+        for word in [5u32, 6, 7, 8] {
+            swf2.extend(word.to_le_bytes());
+        }
+        swf2.extend(10.5f32.to_le_bytes());
+        swf2.extend(2.5f32.to_le_bytes());
+        swf2.extend(9u32.to_le_bytes());
+        swf2.push(0);
+        swf2.extend(1u32.to_le_bytes());
+        for value in transform {
+            swf2.extend(value.to_le_bytes());
+        }
+        swf2.extend(4i32.to_le_bytes());
+        let (read, bad) = WorldSave::decode(&frame(swf2)).unwrap();
+        assert_eq!(bad, 0);
+        assert_eq!(read.tile_inventory, [((5, 6), TileInventory { coal: 7, uranium: 8, diesel: 10.5, jet: 2.5, solid: 9 })]);
+        assert_eq!(read.rods, [SavedRod { transform, segments: 4 }]);
+        assert_eq!(read.day_length, None);
+    }
+
+    /// Everything at once - vehicles with and without records, tile
+    /// states, warehouse rows, the day's length and rods - comes back as it
+    /// was; so does the anti-steal agent's untagged form of the same save.
+    #[test]
+    fn a_world_with_every_section_round_trips() {
+        let (mut world, _) = played();
+        world.set_tile_inventory((3, 4), TileInventory { coal: 8, uranium: 9, diesel: 123.5, jet: 67.25, solid: 10 });
+        let first = world.spawned()[0].id;
+        let vehicle = world.record_mut(first).unwrap();
+        (vehicle.record.editable, vehicle.record.mission, vehicle.record.tags_full) = (false, true, "tag=1".into());
+        vehicle.record.bounds = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut saved = WorldSave::of(&world, 777, false, None, &[]);
+        saved.day_length = Some((60, 30));
+        saved.rods = vec![SavedRod { transform: [0.5; 16], segments: 2 }];
+        saved.vehicles[1].record = None;
+        assert!(!saved.tiles.is_empty() && !saved.tile_inventory.is_empty());
+        let encoded = saved.encode();
+        let (read, bad) = WorldSave::decode(&encoded).unwrap();
+        assert_eq!((&read, bad), (&saved, 0));
+        assert_eq!(read.vehicles[0].record.as_ref().map(|r| (r.editable, r.mission, r.tags_full.as_str())), Some((false, true, "tag=1")));
+        assert_eq!(read.vehicles[1].record, None);
+
+        // The same save as deploy-next16 writes it: after the tiles, the
+        // rods, the day's length and the records, with no warehouse rows.
+        let body = &encoded[WORLD_MAGIC.len() + 4..encoded.len() - 4];
+        let tag = body.windows(4).rposition(|w| w == WORLD_EXT_V3_MAGIC.to_le_bytes()).unwrap();
+        let mut live = body[..tag].to_vec();
+        live.extend(1u32.to_le_bytes());
+        for v in [0.5f64; 16] {
+            live.extend(v.to_le_bytes());
+        }
+        live.extend(2i32.to_le_bytes());
+        live.push(1);
+        live.extend(60u32.to_le_bytes());
+        live.extend(30u32.to_le_bytes());
+        live.extend((saved.vehicles.len() as u32).to_le_bytes());
+        for v in &saved.vehicles {
+            let mut one = Out::default();
+            if let Some(record) = &v.record {
+                one.record(record);
+            }
+            live.extend((one.0.len() as u32).to_le_bytes());
+            live.extend(&one.0);
+        }
+        let mut data = WORLD_MAGIC.to_vec();
+        data.extend((live.len() as u32).to_le_bytes());
+        data.extend(&live);
+        data.extend(crc32(&live).to_le_bytes());
+        let (read, bad) = WorldSave::decode(&data).unwrap();
+        assert_eq!(bad, 0);
+        assert_eq!(read, WorldSave { tile_fuel: Vec::new(), tile_inventory: Vec::new(), ..saved });
+    }
+
+    #[test]
+    fn a_damaged_world_file_is_refused_and_a_bad_vehicle_left_out() {
+        let (world, _) = played();
+        let saved = WorldSave::of(&world, 1, false, None, &[]);
+        let data = saved.encode();
+        // Before tile warehouses and the live state sections were added, tile states were final.
+        let body_start = WORLD_MAGIC.len() + 4;
+        let body_len = u32::from_le_bytes(data[WORLD_MAGIC.len()..body_start].try_into().unwrap()) as usize;
+        // Omit the tagged inventory/day/records/rods extension.
+        let old_body_len = data[body_start..body_start + body_len].windows(4).rposition(|w| w == WORLD_EXT_V3_MAGIC.to_le_bytes()).unwrap();
+        let old_body = &data[body_start..body_start + old_body_len];
+        let mut old = WORLD_MAGIC.to_vec();
+        old.extend((old_body_len as u32).to_le_bytes());
+        old.extend(old_body);
+        old.extend(crc32(old_body).to_le_bytes());
+        let (old, bad) = WorldSave::decode(&old).unwrap();
+        assert_eq!(bad, 0);
+        assert!(old.tile_fuel.is_empty());
+        assert_eq!(old.tiles, saved.tiles);
+
+        assert!(WorldSave::decode(b"stormworks-rs world 2\n....").unwrap_err().contains("another version"));
+        assert!(WorldSave::decode(&data[..data.len() - 1]).unwrap_err().contains("cut short"));
+        assert!(WorldSave::decode(&data[..WORLD_MAGIC.len() + 2]).unwrap_err().contains("cut short"));
+        let mut flipped = data.clone();
+        flipped[WORLD_MAGIC.len() + 30] ^= 0x40;
+        assert!(WorldSave::decode(&flipped).unwrap_err().contains("checksum"));
+
+        // A vehicle that does not read is left out, the rest kept.
+        let mut body = WorldSave {
+            vehicles: Vec::new(),
+            tiles: Vec::new(),
+            tile_fuel: Vec::new(),
+            tile_inventory: Vec::new(),
+            rods: Vec::new(),
+            day_length: None,
+            ..saved.clone()
+        }
+        .encode();
+        let len = u32::from_le_bytes(body[WORLD_MAGIC.len()..WORLD_MAGIC.len() + 4].try_into().unwrap()) as usize;
+        // Without the vehicle count, tile-state count and tagged extension
+        // (tag, rows' count, day length none, records' count, rods' count):
+        // this older file ends at its vehicle list.
+        let mut inner = body[WORLD_MAGIC.len() + 4..WORLD_MAGIC.len() + 4 + len - 25].to_vec();
+        inner.extend(2u32.to_le_bytes());
+        inner.extend(3u32.to_le_bytes());
+        inner.extend([9, 9, 9]);
+        let mut good = Out::default();
+        good.vehicle(&saved.vehicles[1]);
+        inner.extend((good.0.len() as u32).to_le_bytes());
+        inner.extend(&good.0);
+        body = WORLD_MAGIC.to_vec();
+        body.extend((inner.len() as u32).to_le_bytes());
+        body.extend(&inner);
+        body.extend(crc32(&inner).to_le_bytes());
+        let (read, bad) = WorldSave::decode(&body).unwrap();
+        assert_eq!((read.vehicles.len(), bad), (1, 1));
+        assert_eq!(read.vehicles[0], SavedVehicle { record: None, ..saved.vehicles[1].clone() }, "an older file keeps no records");
+        assert!(read.tiles.is_empty(), "an older file has no tiles");
+        assert!(read.tile_fuel.is_empty(), "an older file has no tile-fuel section");
+        assert!(read.rods.is_empty(), "nor drill rods");
+        assert_eq!(read.day_length, None, "nor the day's length");
+
+        // One whose document no longer reads comes not back; the others do.
+        let mut broken = saved.clone();
+        broken.vehicles[0].definition = sw_proto::pack::pack(b"<vehicle>");
+        broken.vehicles.push(SavedVehicle { definition: vec![1, 2, 3], ..saved.vehicles[1].clone() });
+        let mut fresh = base();
+        let done = broken.restore(&mut fresh, Some(&mut catalog()), None);
+        assert_eq!(done.vehicles.len(), 1);
+        assert_eq!(done.notes.len(), 2, "{:?}", done.notes);
+        assert!(done.notes[0].contains("left out"), "{:?}", done.notes);
+
+        // A file that does not read is put aside, not written over.
+        let dir = std::env::temp_dir().join(format!("sw-world-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world.bin");
+        std::fs::write(&path, &flipped).unwrap();
+        assert!(load_world(&path).is_err());
+        let aside = put_aside(&path).unwrap();
+        assert!(!path.exists() && aside.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_saver_writes_on_its_own_thread_one_at_a_time() {
+        let (world, _) = played();
+        let dir = std::env::temp_dir().join(format!("sw-world-saver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut saver = Saver::new(dir.join("world.bin"));
+        assert!(saver.wait().is_none());
+        assert!(saver.start(WorldSave::of(&world, 1, false, None, &[])));
+        // While one writing is not taken back, no other starts.
+        assert!(!saver.start(WorldSave::of(&world, 3, false, None, &[])));
+        let written = saver.wait().unwrap().unwrap();
+        assert_eq!(written.vehicles, 2);
+        assert!(saver.start(WorldSave::of(&world, 2, false, None, &[])));
+        while saver.finished().is_none() {
+            std::thread::yield_now();
+        }
+        assert_eq!(load_world(saver.path()).unwrap().unwrap().0.time_of_day, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// How long a save of a heavy world takes: every vehicle real clients
+    /// sent (`spawn-*.bin` under `SW_DUMP_DIR`, with `SW_GAME_ROM`) put
+    /// into the world from a workbench, saved, read back and put into a
+    /// fresh world. Prints counts and times only.
+    #[test]
+    fn a_heavy_world_is_saved_in_time() {
+        let (Ok(rom), Ok(dump)) = (std::env::var("SW_GAME_ROM"), std::env::var("SW_DUMP_DIR")) else {
+            eprintln!("SW_GAME_ROM and SW_DUMP_DIR are not both set: nothing checked");
+            return;
+        };
+        let mut catalog = Catalog::new(Path::new(&rom).join("data/definitions"));
+        let mut files = Vec::new();
+        let mut folders = vec![std::path::PathBuf::from(dump)];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                if path.is_dir() {
+                    folders.push(path);
+                } else if name.starts_with("spawn-") && name.ends_with(".bin") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        let mut world = base();
+        let mut components = 0;
+        for (index, file) in files.iter().enumerate() {
+            let sent = std::fs::read(file).unwrap();
+            let Ok(read) = sw_core::binary::to_xml_as(&sent, &mut |n| catalog.get(n).ok().map(|d| sw_core::classes::Sort::of(&d))) else { continue };
+            // Cut as a spawn cuts it: a group of vehicles.
+            let Ok(definitions) = Definition::cut(&read.xml, Some(&mut catalog)) else { continue };
+            components += definitions.iter().map(|d| d.components).sum::<usize>();
+            let at = Transform { pos: [index as f64 * 50.0, 5.0, 0.0], ..Transform::default() };
+            for id in world.spawn_group("sample", definitions, at) {
+                world.set_workbench(id, FromWorkbench { home: at, stood: None, zone_id: None, area: Vec::new(), place: [0.0; 3], packed: sw_proto::pack::pack(&sent) });
+            }
+        }
+        let started = std::time::Instant::now();
+        let saved = WorldSave::of(&world, 1000, false, None, &[]);
+        let copied = started.elapsed();
+        let dir = std::env::temp_dir().join(format!("sw-world-heavy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world.bin");
+        let written = write_world(&path, &saved).unwrap();
+        let started = std::time::Instant::now();
+        let (read, bad) = load_world(&path).unwrap().unwrap();
+        let loaded = started.elapsed();
+        assert_eq!((bad, &read), (0, &saved));
+        // Reading the largest documents again takes minutes in a test
+        // build (as their spawn does): put back only the smaller ones,
+        // unless asked for all (`SW_SAVE_RESTORE_ALL`).
+        let all = std::env::var("SW_SAVE_RESTORE_ALL").is_ok();
+        let small = WorldSave { vehicles: read.vehicles.iter().filter(|v| all || v.definition.len() < 100_000).cloned().collect(), ..read.clone() };
+        let started = std::time::Instant::now();
+        let mut fresh = base();
+        let done = small.restore(&mut fresh, Some(&mut catalog), None);
+        let restored = started.elapsed();
+        assert_eq!(done.vehicles.len(), small.vehicles.len(), "{:?}", done.notes);
+        // Each spawn's vehicles come back as one group.
+        let groups = |w: &World| w.spawned().iter().map(|v| v.group_id).collect::<std::collections::BTreeSet<_>>().len();
+        let saved_groups = small.vehicles.iter().map(|v| v.group).collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(groups(&fresh), saved_groups);
+        eprintln!(
+            "vehicle save: {} vehicle(s) of {} file(s), {components} component(s): copied on the tick thread in {:.2} ms; \
+             encoded in {:.1} ms and written in {:.1} ms on the saving thread, {} byte(s); read back in {:.1} ms; {} of them put into a fresh world in {:.0} ms",
+            saved.vehicles.len(),
+            files.len(),
+            copied.as_secs_f64() * 1000.0,
+            written.encode_ms,
+            written.write_ms,
+            written.bytes,
+            loaded.as_secs_f64() * 1000.0,
+            small.vehicles.len(),
+            restored.as_secs_f64() * 1000.0
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

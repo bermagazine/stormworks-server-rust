@@ -1,0 +1,29 @@
+# /etc/systemd/system/stormworks-rs.service: the live server, started at
+# boot and again whenever it ends (a crash, a kill for memory, a stop it
+# made itself). Its arguments: /opt/stormworks-rs/server/live.conf.
+[Unit]
+Description=Stormworks server (Rust), /opt/stormworks-rs
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+WorkingDirectory=/opt/stormworks-rs/server
+ExecStart=/bin/bash /opt/stormworks-rs/src/deploy/live.sh
+Restart=always
+RestartSec=5
+# SIGTERM is the server's orderly stop (clients are told first).
+KillSignal=SIGTERM
+TimeoutStopSec=20
+NoNewPrivileges=true
+# The host runs other services: a ceiling on what one runaway vehicle can
+# take (the server is restarted when it reaches it).
+MemoryMax=16G
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
