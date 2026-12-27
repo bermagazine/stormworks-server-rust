@@ -1,267 +1,269 @@
 # stormworks-rs
 
-Выделенный сервер **Stormworks: Build and Rescue**, переписанный на Rust.
+A dedicated server for **Stormworks: Build and Rescue**, rewritten in Rust.
 
-**Модифицированный клиент не нужен.** Игроки заходят обычной игрой из Steam, без
-модов и патчей: находят сервер в списке и играют как на любом другом. Физика,
-логика, микроконтроллеры и Lua работают по правилам оригинала, поэтому постройки
-переделывать не нужно. Где поведение пока отличается, честно написано в разделе
-[«Известные баги»](#известные-баги).
+**Players do not need a modified client.** They join with the regular game from
+Steam, with no mods or patches: they find the server in the list and play as on
+any other. Physics, logic, microcontrollers and Lua follow the rules of the
+original, so existing builds work without changes. Where the behaviour still
+differs, it is listed under [Known bugs](#known-bugs).
 
 | | |
 |---|---|
-| Версия игры | **v1.15.33** |
-| Физика | Bullet 2.87 с двойной точностью — та же библиотека, что в оригинале |
-| Система | Linux (основная, проверена на Ubuntu 24.04), собирается и под Windows |
-| Состояние | играбельно, но это ещё не полная замена оригинала — см. [ограничения](#чего-пока-нет) |
+| Game version | **v1.15.33** |
+| Physics | Bullet 2.87 in double precision, the same library as the original |
+| Platform | Linux (primary, tested on Ubuntu 24.04); also builds on Windows |
+| Status | playable, but not yet a full replacement; see [Not implemented yet](#not-implemented-yet) |
 
-Цель — механики и физика как в оригинале (включая его баги, на которых держатся
-постройки), но архитектура своя: многопоточная и рассчитанная на большие
-постройки.
+The goal is the original's mechanics and physics, including the quirks that
+builds rely on, on an architecture of its own: multithreaded and made for large
+builds.
 
-> Проект неофициальный и не связан с разработчиками игры. Файлов игры здесь нет:
-> серверу нужны данные вашей установленной копии.
+> This is an unofficial project, not affiliated with the game's developers. It
+> contains no game files: the server needs the data of your own installed copy.
 
-**Содержание:** [что умеет](#что-умеет) · [плюсы](#чем-лучше-оригинала) ·
-[насколько похожа физика](#насколько-похожа-физика) · [известные баги](#известные-баги) ·
-[чего пока нет](#чего-пока-нет) · [сборка](#сборка) · [запуск](#запуск) ·
-[ключи](#ключи) · [устройство кода](#устройство-кода)
+**Contents:** [Features](#features) · [Advantages](#advantages-over-the-original) ·
+[Physics accuracy](#physics-accuracy) · [Known bugs](#known-bugs) ·
+[Not implemented yet](#not-implemented-yet) · [Building](#building) ·
+[Running](#running) · [Options](#options) · [Code layout](#code-layout)
 
-## Что умеет
+## Features
 
-- **Подключение:** регистрация в Steam, список серверов, пароль, вайтлист,
-  админы, баны, проверка тикета Steam и DLC.
-- **Игроки:** персонажи, инвентарь, сиденья, чат, голос; персонаж сохраняется
-  между входами.
-- **Техника:** спавн с верстака и из файлов, возврат в редактор, колёса,
-  гусеницы, лыжи, двигатели (в том числе модульные), винты, роторы, крылья,
-  ракетные и реактивные двигатели, поршни, шарниры, двери, лебёдки, тросы, сети,
-  паруса, стыковочные узлы, поезда, пар, реакторы, жидкости и газы, электрика.
-- **Логика:** логические блоки, микроконтроллеры, Lua в них, датчики, радары,
-  камеры.
-- **Оружие:** пушки, ракеты, боеголовки, повреждения, пожары, ЭМИ.
-- **Мир:** рельеф и столкновения из данных игры, волны, погода, ветер, время
-  суток, торнадо, покупка островов.
-- **Аддоны:** `script.lua` плейлистов, 150 из 179 функций `server.*`,
+- **Connection:** Steam registration, server browser, password, whitelist,
+  admins, bans, Steam ticket and DLC checks.
+- **Players:** characters, inventory, seats, chat, voice. A character is kept
+  between visits.
+- **Vehicles:** spawning from a workbench or a file, returning to the editor,
+  wheels, tracks, skis, engines (modular ones included), propellers, rotors,
+  wings, rocket and jet engines, pistons, hinges, doors, winches, ropes, nets,
+  sails, connectors, trains, steam, reactors, fluids and gases, electricity.
+- **Logic:** logic gates, microcontrollers and their Lua, sensors, radars,
+  cameras.
+- **Weapons:** guns, missiles, warheads, damage, fire, EMP.
+- **World:** terrain and collisions from the game's data, waves, weather, wind,
+  time of day, tornadoes, buying islands.
+- **Addons:** `script.lua` of playlists, 150 of the 179 `server.*` functions,
   `server.httpGet`.
 
-## Чем лучше оригинала
+## Advantages over the original
 
-- **Много потоков.** Логика техники, силы воды и воздуха, проверка столкновений
-  и чтение построек при спавне идут на нескольких ядрах. Результат совпадает с
-  однопоточным.
-- **Спавн не держит сервер.** Постройка читается в отдельных потоках, пока мир
-  продолжает идти; данные уходят игрокам быстрее за счёт настраиваемой скорости
-  отправки Steam.
-- **Земля готовится заранее** впереди движущейся техники.
-- **Работает на Linux напрямую,** без Wine. Пустой сервер тратит около 0,2 мс на
-  тик из 16.
-- **Физика 60, 120 или 180 шагов в секунду,** как задано в `server_config.xml`.
-- **Удобства, которых нет в оригинале** (все выключены, пока их не включить):
-  быстрые ракеты не пролетают друг сквозь друга, дальняя техника передаётся
-  плавно, Lua далёкой техники не грузит клиент, зависший скрипт
-  микроконтроллера останавливается через 50 мс.
-- **Старые записи и сохранения читаются:** данные версий до v1.15.27
-  переводятся на новый протокол сами.
+- **Many threads.** Vehicle logic, water and air forces, collision checks and
+  reading a build at spawn run on several cores, with the same results as on one.
+- **Spawning does not stall the server.** A build is read on separate threads
+  while the world keeps running. Data reaches players faster thanks to a
+  configurable Steam send rate.
+- **Terrain is prepared ahead** of moving vehicles.
+- **Runs natively on Linux,** without Wine. An empty server spends about 0.2 ms
+  of each 16 ms tick.
+- **60, 120 or 180 physics steps per second,** as set in `server_config.xml`.
+- **Extras the original does not have,** all off by default: fast missiles no
+  longer pass through each other, distant vehicles move smoothly, the Lua of
+  distant vehicles does not load the client, and a hung microcontroller script is
+  stopped after 50 ms.
+- **Old recordings and saves still work:** data from versions up to v1.15.27 is
+  converted to the new protocol automatically.
 
-Прямых замеров скорости рядом с оригинальным сервером не было, поэтому «во
-сколько раз быстрее» здесь не написано.
+There has been no side-by-side speed measurement against the original server, so
+no "N times faster" figure is given here.
 
-## Насколько похожа физика
+## Physics accuracy
 
-Сравнивалось с записями оригинального сервера: одна и та же постройка, те же
-нажатия, потом разница по тикам. **Замеры сделаны в ноябре 2026 года на
-оригинале v1.15.26 и v1.15.27;** на v1.15.33 они не повторялись.
+Measured against recordings of the original server: the same build and the same
+key presses, compared tick by tick. **The measurements were made in November 2026
+against v1.15.26 and v1.15.27** and have not been repeated on v1.15.33.
 
-В целом:
+Overall:
 
-- 165 сцен: медианная разница места в конце — **0,57 м**, высоты в покое — **21 мм**;
-- 110 из 175 записей попадают в разброс, с которым оригинал повторяет сам себя.
+- 165 scenes: the median difference of the final position is **0.57 m**, of the
+  height at rest **21 mm**;
+- 110 of 175 recordings fall within the spread with which the original repeats
+  itself.
 
-| Что | Оригинал | Здесь |
+| What | Original | This server |
 |---|---|---|
-| Падение колёсной машины, каждый тик | — | в пределах 0,04 мм |
-| Поворот машины | −47,0 и 50,7 °/с | −45,8 и 50,6 °/с |
-| Проезд целиком, расхождение в конце | — | 1,28 м |
-| Буксировка прицепа, расхождение в конце | — | около 80 м |
-| Скорость катера | 12,25 м/с | 12,08 м/с |
-| Качка кораблей, корреляция | 1 | 0,98–1,00 (у очень большого — 0,73) |
-| Парусник в шторм, корреляция | 1 | 0,99 |
-| Соосный вертолёт, наибольшее расхождение | разброс 2,06 м | 0,87 м |
-| Самолёты до первого касания земли | — | десятые доли метра |
-| Стойки шасси в покое | — | в пределах 0,1 мм |
-| Жидкости стоящей техники | — | совпали побитно во всех 19 снимках |
-| Состояние деталей и логики | две записи расходятся на 0,67 % байт | около 0,4 % |
+| Drop of a wheeled vehicle, every tick | — | within 0.04 mm |
+| Turn rate of a car | −47.0 and 50.7 °/s | −45.8 and 50.6 °/s |
+| A complete drive, difference at the end | — | 1.28 m |
+| Towing a trailer, difference at the end | — | about 80 m |
+| Speed of a boat | 12.25 m/s | 12.08 m/s |
+| Rolling of ships, correlation | 1 | 0.98–1.00 (0.73 for a very large one) |
+| Sailing boat in a storm, correlation | 1 | 0.99 |
+| Coaxial helicopter, largest difference | own spread 2.06 m | 0.87 m |
+| Planes until the first touch of the ground | — | tenths of a metre |
+| Landing gear at rest | — | within 0.1 mm |
+| Fluids of a standing vehicle | — | bit-exact in all 19 snapshots |
+| State of parts and logic | two recordings differ in 0.67 % of bytes | about 0.4 % |
 
-Коротко: катера, корабли, машины и логика близки к оригиналу; авиация совпадает
-в свободном полёте и расходится после касаний; хуже всего пока квадрокоптеры,
-очень большие корабли и буксировка.
+In short: boats, ships, cars and logic are close to the original. Aircraft match
+in free flight and drift apart after touching something. Quadcopters, very large
+ships and towing are the weakest for now.
 
-## Известные баги
+## Known bugs
 
-**Корабли и лодки**
+**Ships and boats**
 
-- Очень большой корабль идёт примерно на 11 % быстрее (21,6 против 19,4 м/с) и
-  задирает нос: +1,6° вместо −0,3°.
-- Корабль с техникой, привязанной тросами, медленно разворачивает (12,6° за
-  29 секунд), и он стоит с креном около 1°.
-- Часть техники тонет медленнее, в худшем случае 3,2 вместо 6,1 м/с.
+- A very large ship is about 11 % faster (21.6 instead of 19.4 m/s) and raises its
+  bow: +1.6° instead of −0.3°.
+- A ship with vehicles tied down by ropes slowly turns (12.6° in 29 seconds) and
+  rests with a heel of about 1°.
+- Some vehicles sink more slowly, at worst 3.2 instead of 6.1 m/s.
 
-**Авиация**
+**Aircraft**
 
-- Квадрокоптеры набирают высоту примерно вдвое медленнее (65,6 против
-  118,9 м/с).
-- Вертолёт с хвостовым винтом летит быстрее (24,5 против 15,3 м/с).
-- Самолёты расходятся с оригиналом после первого касания земли. С зажатыми
-  тормозами разгоняются примерно в 1,5 раза быстрее, скорость набора высоты —
-  90 вместо 83,5 м/с.
-- Вертолёт, задевший здание лопастями, может развернуть в другую сторону.
+- Quadcopters climb about half as fast (65.6 instead of 118.9 m/s).
+- A helicopter with a tail rotor flies faster (24.5 instead of 15.3 m/s).
+- Planes drift from the original after first touching the ground. With the brakes
+  held they accelerate about 1.5 times faster, and climb at 90 instead of 83.5 m/s.
+- A helicopter that hits a building with its blades may be turned the other way.
 
-**Наземная техника**
+**Ground vehicles**
 
-- Колёсная техника на морском дне едет на 11–15 % быстрее.
-- Длинная буксировка прицепа заметно расходится с оригиналом.
+- Wheeled vehicles are 11–15 % faster on the sea floor.
+- Towing a trailer over a long distance drifts noticeably from the original.
 
-**Сервер**
+**Server**
 
-- Постройки, намеренно забитые тяжёлым Lua, всё ещё могут замедлить сервер:
-  `--lua-guard` ограничивает один вызов (50 мс), а не сумму за тик.
+- Builds deliberately packed with heavy Lua can still slow the server down:
+  `--lua-guard` limits a single call (50 ms), not the total of a tick.
 
-**Отличия, сделанные нарочно**
+**Deliberate differences**
 
-- Детали одной постройки, застрявшие друг в друге, перестают сталкиваться, а не
-  разлетаются.
-- Импульс взрыва делится на всю постройку.
+- Parts of one vehicle that are stuck in each other stop colliding instead of
+  being thrown apart.
+- The impulse of an explosion is shared over the whole vehicle.
 
-## Чего пока нет
+## Not implemented yet
 
-- **Своего мира.** Сервер не строит карту сам: её берут из записи оригинального
-  сервера (`--world`, [как получить](#2-запись-мира)). Без неё играть негде.
-- **Затопления.** Вода не проходит через двери и пробоины, сами пробоины в
-  корпусе не появляются.
-- **NPC и животных.** Стоят на месте; нет ИИ, поиска пути и техники под
-  управлением ИИ, рыба не плавает.
-- **Карьеры целиком.** Есть деньги, покупка островов, оплата и возврат техники,
-  запасы топлива. Нет наград за миссии, платного ремонта, покупки топлива и
-  продажи деталей.
-- **Тушения и части бедствий.** Огонь не гасится огнетушителями и шлангами; нет
-  лесных пожаров, вулкана и разлива нефти.
-- **Части деталей.** Гидролокатор работает частично; нет звука динамиков и
-  микрофонов, станка-качалки, Lua-блоков модов.
-- **29 функций `server.*`** для аддонов; зоны аддонов не сохраняются.
-- **Команд администратора в чате,** кроме `?save` (а без аддонов ещё `?vehicle`,
-  `?vehicles` и `?despawn`).
-- **Сохранение мира выключено по умолчанию** (`--persist`).
+- **A world of its own.** The server does not generate the map: it is taken from a
+  recording of the original server (`--world`, [how to get one](#2-a-world-recording)).
+  Without it there is nowhere to play.
+- **Flooding.** Water does not enter through doors and breaches, and breaches do
+  not appear in the hull.
+- **NPCs and animals.** They stand still: no AI, pathfinding or AI vehicles, and
+  fish do not swim.
+- **The whole career.** Money, buying islands, paying for and refunding vehicles
+  and fuel stocks work. Mission rewards, paid repair, buying fuel and selling
+  parts do not.
+- **Extinguishing and some disasters.** Extinguishers and hoses do not put fires
+  out. There are no forest fires, volcano or oil spills.
+- **Some parts.** Sonar works partially. Speakers and microphones make no sound;
+  the pump jack and Lua blocks of mods are missing.
+- **29 `server.*` functions** of addons. Addon zones are not saved.
+- **Admin chat commands** except `?save` (and, without addons, `?vehicle`,
+  `?vehicles` and `?despawn`).
+- **World saving is off by default** (`--persist`).
 
-Ещё не сверялось с оригиналом: поезда и часть оборудования для жидкостей.
-Настоящий клиент v1.15.33 заходит, спавнит технику и садится в неё; долгой игры с
-несколькими игроками на этой версии ещё не было.
+Not yet compared with the original: trains and some fluid equipment. A real
+v1.15.33 client joins, spawns vehicles and takes seats; there has been no long
+session with several players on this version yet.
 
-## Сборка
+## Building
 
-Нужны Rust и компилятор C++ (`g++` или Visual Studio); для Steam — Linux с glibc
-или Windows.
+You need Rust and a C++ compiler (`g++` or Visual Studio). Steam support needs
+Linux with glibc, or Windows.
 
 ```bash
 cargo build --release -p sw-server --features steam,bullet
 ```
 
-Без `bullet` физику ведёт rapier — это запасной вариант, на оригинал он похож
-меньше. Без `steam` сервер соберётся, но подключиться к нему нельзя.
+Without `bullet` the physics runs on rapier, a fallback that is less like the
+original. Without `steam` the server builds, but nobody can connect to it.
 
-Тесты:
+Tests:
 
 ```bash
 cargo test --workspace
 ```
 
-Части тестов нужны файлы игры: укажите папку `rom` в `SW_GAME_ROM`, иначе они
-ничего не проверяют.
+Some tests need the game's files: set `SW_GAME_ROM` to the `rom` folder, or they
+check nothing.
 
-## Запуск
+## Running
 
-Готовые сценарии для Linux (установка в один каталог, служба systemd, сторож)
-описаны в [deploy/README.md](deploy/README.md). Вручную нужны три вещи.
+Ready-made scripts for Linux (install into one folder, systemd service, watchdog)
+are described in [deploy/README.md](deploy/README.md). By hand you need three
+things.
 
-### 1. Данные игры
+### 1. Game data
 
-Папка `rom` установленной игры — в `<server_dir>/rom` или по ключу `--rom`. Из
-неё берутся определения деталей и рельеф.
+The `rom` folder of an installed game, in `<server_dir>/rom` or given with
+`--rom`. Component definitions and terrain are read from it.
 
-### 2. Запись мира
+### 2. A world recording
 
-Снимается один раз на Windows с установленной игрой v1.15.33 и запущенным Steam:
-
-```bash
-python tools/capture_original.py --game-dir "ПАПКА_ИГРЫ" --server-exe "ПАПКА_ИГРЫ/server64.exe"
-```
-
-Скрипт запускает оригинальный сервер с отдельными настройками, заходит на него
-под вашей учётной записью и пишет, что тот прислал о мире. Затем из записи нужно
-убрать сторону клиента — в ней тикет авторизации:
+Made once, on Windows with the game (v1.15.33) installed and Steam running:
 
 ```bash
-python tools/strip_capture.py ЗАПИСЬ.jsonl world.jsonl
+python tools/capture_original.py --game-dir "GAME_FOLDER" --server-exe "GAME_FOLDER/server64.exe"
 ```
 
-В записи остаётся имя игрока, поэтому выкладывать её не стоит. Записи старых
-версий (v1.15.26 и v1.15.27) тоже подходят; на v1.15.33 сам скрипт ещё не
-прогонялся.
-
-### 3. Сервер
+The script starts the original server with settings of its own, joins it under your
+Steam account and writes down what it sends about the world. Then remove the
+client's side of the recording, which holds the authentication ticket:
 
 ```bash
-sw-server +server_dir ПАПКА --world world.jsonl
+python tools/strip_capture.py RECORDING.jsonl world.jsonl
 ```
 
-В `ПАПКА` лежит обычный `server_config.xml`; если его нет, создастся со
-значениями по умолчанию. Для списка серверов откройте порт запросов — на единицу
-больше игрового (по умолчанию 25565/udp).
+The recording still contains the player's name, so do not publish it. Recordings of
+v1.15.26 and v1.15.27 work too. The script itself has not been run against v1.15.33
+yet.
 
-Остановка — `quit`, Ctrl+C или SIGTERM: игроки получат уведомление.
+### 3. The server
 
-## Ключи
+```bash
+sw-server +server_dir FOLDER --world world.jsonl
+```
 
-Полный список — `sw-server --help`.
+`FOLDER` holds an ordinary `server_config.xml`; if there is none, it is created with
+default values. To appear in the server list, open the query port, one above the
+game port (25565/udp by default).
 
-| Ключ | Что делает |
+Stop it with `quit`, Ctrl+C or SIGTERM; players are notified.
+
+## Options
+
+`sw-server --help` lists all of them.
+
+| Option | What it does |
 |---|---|
-| `--world ФАЙЛ` | мир из записи оригинала |
-| `--spawn-at x,y,z` | где появляются игроки |
-| `--rom ПАПКА` | данные игры |
-| `--addons` | запускать аддоны из плейлистов конфига |
-| `--persist` | сохранять мир: время, настройки, острова, технику |
-| `--logic-threads N` | потоки логики техники (по умолчанию 1) |
-| `--physics-threads N` | потоки физики |
-| `--physics bullet\|rapier` | библиотека физики |
+| `--world FILE` | the world from a recording of the original |
+| `--spawn-at x,y,z` | where players appear |
+| `--rom FOLDER` | the game's data |
+| `--addons` | run the addons of the playlists in the config |
+| `--persist` | save the world: time, settings, islands, vehicles |
+| `--logic-threads N` | threads for vehicle logic (1 by default) |
+| `--physics-threads N` | threads for physics |
+| `--physics bullet\|rapier` | the physics library |
 
-Улучшения, которых нет в оригинале:
+Improvements the original does not have:
 
-| Ключ | Что делает |
+| Option | What it does |
 |---|---|
-| `--fast-contacts 0.25` | быстрые ракеты попадают друг в друга, а не проходят насквозь |
-| `--live-video` | вся движущаяся техника передаётся всем раз в 5 тиков, независимо от расстояния |
-| `--scripts-near 100` | Lua техники получают только игроки в пределах 100 м |
-| `--lua-guard` | 50 мс на вызов скрипта микроконтроллера |
+| `--fast-contacts 0.25` | fast missiles hit each other instead of passing through |
+| `--live-video` | every moving vehicle is sent to everyone every 5 ticks, whatever the distance |
+| `--scripts-near 100` | only players within 100 m receive a vehicle's Lua |
+| `--lua-guard` | 50 ms per call of a microcontroller script |
 
-## Устройство кода
+## Code layout
 
-| Папка | Что в ней |
+| Folder | What is in it |
 |---|---|
-| `sw-proto` | протокол: пакеты, запросы клиента, события сервера |
-| `sw-net` | соединения поверх Steam Networking Messages |
-| `sw-core` | техника: детали, логика, двигатели, аэродинамика, жидкости, волны, повреждения |
-| `sw-bullet` | Bullet 2.87 и обвязка к нему |
-| `sw-script` | Lua аддонов и микроконтроллеров |
-| `sw-server` | сам сервер: сессии, мир, физика, рассылка, сохранения |
-| `deploy` | установка и служба для Linux |
-| `tools` | запись мира с оригинального сервера |
+| `sw-proto` | the protocol: packets, client requests, server events |
+| `sw-net` | connections over Steam Networking Messages |
+| `sw-core` | vehicles: parts, logic, engines, aerodynamics, fluids, waves, damage |
+| `sw-bullet` | Bullet 2.87 and its bindings |
+| `sw-script` | Lua of addons and microcontrollers |
+| `sw-server` | the server itself: sessions, world, physics, sending, saves |
+| `deploy` | installation and service for Linux |
+| `tools` | recording the world of the original server |
 
-Поведение восстановлено изучением оригинального `server64.exe` и сверкой с его
-записями. Адреса вида `sub_140…` в комментариях указывают на место в оригинале
-(v1.15.26 и v1.15.27), по которому сделана часть кода. Рабочие заметки, на
-которые ссылаются некоторые комментарии (`reference/…`), в репозиторий не входят.
+The behaviour was recovered by studying the original `server64.exe` and checked
+against recordings of it. Addresses such as `sub_140…` in comments name the place in
+the original (v1.15.26 and v1.15.27) that a piece of code follows. The working notes
+that some comments refer to (`reference/…`) are not part of this repository.
 
-## Лицензия
+## License
 
-[MIT](LICENSE). Bullet — zlib, Lua — MIT; их лицензии лежат рядом с исходниками.
+[MIT](LICENSE). Bullet is under the zlib license and Lua under MIT; their licenses
+are next to their sources.

@@ -1,22 +1,23 @@
-# Установка на Linux
+# Installing on Linux
 
-Скрипты ставят всё в один каталог (`/opt/stormworks-rs`, меняется переменной
-`SW_ROOT`) и ничего не трогают в системе: пакеты не ставятся, профили оболочки
-не правятся, службы не создаются. Удаление каталога удаляет установку целиком.
+The scripts put everything into one folder (`/opt/stormworks-rs`, changed with
+`SW_ROOT`) and touch nothing else in the system: no packages are installed, no
+shell profiles are edited, no services are created. Deleting the folder removes the
+whole installation.
 
-Сборка и запуск идут от непривилегированной учётной записи (`nobody`, меняется
-переменными `SW_USER` / `SW_GROUP`). Root нужен только для `prepare.sh`.
+Building and running happen under an unprivileged account (`nobody`, changed with
+`SW_USER` / `SW_GROUP`). Root is needed only for `prepare.sh`.
 
-## Что должно быть на машине
+## What the machine needs
 
-- x86-64 Linux с glibc (проверено на Ubuntu 24.04);
-- `gcc`, `curl`, `tar` и заголовки libc (`libc6-dev`) — для сборки;
-- 32-битные `libc6-i386` и `lib32gcc-s1` — их требует SteamCMD.
+- x86-64 Linux with glibc (tested on Ubuntu 24.04);
+- `gcc`, `g++`, `curl`, `tar` and the libc headers (`libc6-dev`) for building;
+- the 32-bit `libc6-i386` and `lib32gcc-s1`, which SteamCMD requires.
 
-## Порядок
+## Steps
 
-Исходники (`.cargo`, `Cargo.toml`, `Cargo.lock`, `sw-*`, `deploy`) копируются в
-`$SW_ROOT/src`, затем от root:
+Copy the sources (`.cargo`, `Cargo.toml`, `Cargo.lock`, `sw-*`, `deploy`) to
+`$SW_ROOT/src`, then as root:
 
 ```bash
 bash /opt/stormworks-rs/src/deploy/prepare.sh
@@ -34,14 +35,14 @@ bash /opt/stormworks-rs/src/deploy/build.sh
 bash /opt/stormworks-rs/src/deploy/install-steamcmd.sh
 ```
 
-Запуск в текущем терминале (остановка — `quit` или Ctrl+C):
+Run in the current terminal (stop with `quit` or Ctrl+C):
 
 ```bash
 bash /opt/stormworks-rs/src/deploy/run.sh
 ```
 
-Запуск в фоне (журнал — `server/server.log`, номер процесса — `server/server.pid`)
-и остановка:
+Run in the background (log in `server/server.log`, process id in
+`server/server.pid`) and stop:
 
 ```bash
 bash /opt/stormworks-rs/src/deploy/start.sh --trace
@@ -51,101 +52,109 @@ bash /opt/stormworks-rs/src/deploy/start.sh --trace
 bash /opt/stormworks-rs/src/deploy/stop.sh
 ```
 
-При остановке сервер сначала сообщает клиентам об отключении. Запущенный так
-сервер после перезагрузки машины или падения сам не поднимается: это для проб
-руками.
+When stopping, the server first tells its clients that it is closing. A server
+started this way does not come back after a reboot or a crash: it is meant for
+trying things by hand.
 
-## Живой сервер: служба
+## A live server: the service
 
-Живой сервер — служба `stormworks-rs` (`deploy/stormworks-rs.service`, в
-`/etc/systemd/system/`): поднимается при загрузке машины и заново всякий раз,
-когда процесс кончился (падение, предел памяти 16 ГБ, собственная остановка).
-Запускает её `deploy/live.sh`.
+A live server is the `stormworks-rs` service (`deploy/stormworks-rs.service`, placed
+in `/etc/systemd/system/`). It starts at boot and again whenever the process ends (a
+crash, the 16 GB memory limit, its own exit). `deploy/live.sh` launches it.
 
-- **Аргументы сервера — только в `/opt/stormworks-rs/server/live.conf`**
-  (образец — `deploy/live.conf.example`). Больше нигде: ни в командах руками,
-  ни в сценариях выкатки.
-- После правки `live.conf` или новой сборки, когда на сервере никого нет:
+- **The server's arguments live only in `/opt/stormworks-rs/server/live.conf`**
+  (sample: `deploy/live.conf.example`), and nowhere else: not in commands typed by
+  hand, not in deployment scripts.
+- After editing `live.conf` or making a new build, when nobody is on the server:
 
 ```bash
 systemctl restart stormworks-rs
 ```
 
-- Остановить (останется лежать, пока не запустят):
+- To stop it (it stays stopped until started):
 
 ```bash
 systemctl stop stormworks-rs
 ```
 
-- Журнал идущего запуска — `server/server.log`; прошлые — `server/logs/`
-  (два последних как есть, остальные сжаты, всего `SW_KEEP_LOGS`).
-- Записи того, что слали клиенты, — `server/client-*.jsonl`: последние
-  `SW_KEEP_RECORDS` как есть, старше — сжаты, сжатые старше `SW_RECORD_DAYS`
-  дней удаляются. В них данные игроков: в git и наружу не выкладывать.
-- Сторож `stormworks-rs-watchdog.timer` раз в две минуты смотрит на журнал:
-  строка состояния пишется каждые пять минут, и если журнал молчит 12 минут
-  (тик не кончается), служба перезапускается; запись об этом — в
+- The log of the current run is `server/server.log`; earlier ones are in
+  `server/logs/` (the last two as they are, the rest compressed, `SW_KEEP_LOGS` in
+  all).
+- Recordings of what clients sent are `server/client-*.jsonl`: the last
+  `SW_KEEP_RECORDS` as they are, older ones compressed, and compressed ones older
+  than `SW_RECORD_DAYS` days are deleted. They hold players' data: never commit or
+  publish them.
+- The watchdog `stormworks-rs-watchdog.timer` looks at the log every two minutes. A
+  status line is written every five minutes; if the log has been silent for 12
+  minutes (a tick that never ends), the service is restarted and a note goes to
   `server/watchdog.log`.
 
-Полезные ключи сервера: `--unlisted` — не показываться в общем списке серверов,
-`--trace` — краткая строка на каждый принятый пакет, `--ticks N` — отработать N
-тиков и выйти, `--world ФАЙЛ` — дать игрокам мир из записи оригинального
-сервера, `--replay ФАЙЛ` — отдавать запись клиентам дословно (как получить
-запись, описано в `README.md` в корне; файл должен читаться учётной записью
-сервера, удобно положить его в `$SW_ROOT/replay/`), `--record ФАЙЛ` — писать в
-файл всё, что присылают клиенты (кроме рукопожатий с тикетами), для сверки
-формата запросов; путь относительно `$SW_ROOT/server`.
+Useful options of the server:
 
-Технику сервер ставит из файлов машин игры в папке `server/data/vehicles/`
-(`<имя>.xml`; годятся файлы из `rom/data/preset_vehicles_advanced` игры и
-сохранённые в редакторе): ключом `--spawn имя` при запуске или командой
-администратора в чате игры `?vehicle имя` (`?vehicles` — список). Администраторы
-перечисляются в `<admins>` файла `server_config.xml`.
-
-Чтобы работал спавн с верстака и техника стояла на своём месте, серверу нужны
-определения деталей игры: папка `rom/data/definitions` из установленной игры
-(около 15 МБ, 759 файлов) кладётся в `server/data/rom/data/definitions`. Другое
-место папки `rom` задаётся ключом `--rom`. При запуске сервер пишет в журнал,
-сколько определений он нашёл.
-
-Входить в Steam (в том числе в SteamCMD) для запуска не нужно: сервер сам
-анонимно регистрируется в Steam как игровой сервер, так же как оригинальный.
-
-## Что где лежит
-
-| Путь | Что |
+| Option | What it does |
 |---|---|
-| `src/` | исходники и эти скрипты |
-| `toolchain/` | Rust (rustup и cargo), около 620 МБ |
-| `steamcmd/` | SteamCMD, около 210 МБ |
-| `home/` | домашний каталог для Steam (`.steam/sdk64/steamclient.so`, журналы) |
+| `--unlisted` | stay out of the public server list |
+| `--trace` | a short line for every packet received |
+| `--ticks N` | run N ticks and exit |
+| `--world FILE` | give players the world from a recording of the original server |
+| `--replay FILE` | send a recording to clients word for word |
+| `--record FILE` | write down everything clients send, except handshakes with tickets |
+
+How to get a recording is described in the `README.md` at the root. The file must be
+readable by the server's account; `$SW_ROOT/replay/` is a convenient place. The path
+of `--record` is relative to `$SW_ROOT/server`.
+
+The server spawns vehicles from the game's vehicle files in `server/data/vehicles/`
+(`<name>.xml`; files from the game's `rom/data/preset_vehicles_advanced` and ones
+saved in the editor both work): with `--spawn name` at start, or with the admin
+command `?vehicle name` in the game's chat (`?vehicles` lists them). Admins are
+listed in `<admins>` of `server_config.xml`.
+
+For spawning from a workbench, and for vehicles to stand where they should, the
+server needs the game's component definitions: put the `rom/data/definitions` folder
+of an installed game (about 15 MB, 759 files) into
+`server/data/rom/data/definitions`. `--rom` names another place for the `rom` folder.
+At start the server logs how many definitions it found.
+
+No Steam login is needed (not even in SteamCMD): the server registers with Steam
+anonymously as a game server, as the original does.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `src/` | the sources and these scripts |
+| `toolchain/` | Rust (rustup and cargo), about 620 MB |
+| `steamcmd/` | SteamCMD, about 210 MB |
+| `home/` | the home folder for Steam (`.steam/sdk64/steamclient.so`, logs) |
 | `server/` | `sw-server`, `libsteam_api.so`, `data/server_config.xml` |
-| `tmp/` | временные файлы сборки |
+| `tmp/` | temporary build files |
 
-## Сеть
+## Network
 
-Сервер слушает только порт запросов — на единицу больше игрового порта из
-конфига (по умолчанию 25565/udp). Игровой порт (25564) он не открывает: игроки
-подключаются через Steam Networking, для этого хватает исходящих соединений.
+The server listens only on the query port, one above the game port of the config
+(25565/udp by default). It does not open the game port (25564): players connect
+through Steam Networking, for which outgoing connections are enough.
 
-Чтобы сервер был виден в списке серверов игры, порт запросов должен быть
-доступен снаружи: Steam показывает сервер в своём мастер-списке и без этого, но
-игра затем опрашивает каждый сервер напрямую. Скрипты брандмауэр не трогают —
-правило для `udp/25565` нужно добавить самому там, где он настраивается.
+For the server to show up in the game's list, the query port must be reachable from
+outside: Steam keeps the server in its master list without it, but the game then asks
+every server directly. The scripts do not touch the firewall; add a rule for
+`udp/25565` wherever yours is configured.
 
-Проверка, отвечает ли сервер на такой опрос (на самой машине и снаружи):
+To check that the server answers such a query (on the machine itself and from
+outside):
 
 ```bash
 python3 /opt/stormworks-rs/src/deploy/a2s-info.py 127.0.0.1 25565
 ```
 
-Что Steam знает о серверах на адресе (подставьте внешний адрес машины):
+What Steam knows about servers at an address (put in the machine's public address):
 
 ```bash
-curl -s "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?addr=АДРЕС"
+curl -s "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?addr=ADDRESS"
 ```
 
-## Чего здесь пока нет
+## What is not here yet
 
-- данные игры сами не скачиваются: папку `rom` нужно положить самому;
-- мир не сохраняется между запусками (`--persist` в `live.conf` не включён).
+- the game's data is not downloaded for you: put the `rom` folder in place yourself;
+- the world is not kept between runs unless `--persist` is added to `live.conf`.
