@@ -400,6 +400,8 @@ pub struct Logic {
     /// Radios, advanced radars, monitors, cameras and the like
     /// ([`signal`]).
     signals: Vec<signal::Signal>,
+    /// The time its scripts may take, with [`crate::chip::LUA_GUARD`].
+    purse: crate::chip::Purse,
     /// The monitors scripts draw on ([`screens`]).
     screens: Vec<screens::Screen>,
     /// The older wheels, the doors' leaves and the winches ([`moving`]).
@@ -2875,6 +2877,11 @@ impl Logic {
         let moving = &mut self.moving;
         let (bools, numbers, composites) = (&mut self.bools, &mut self.numbers, &mut self.composites);
         let chips = &mut self.chips;
+        let guarded = crate::chip::LUA_GUARD.load(std::sync::atomic::Ordering::Relaxed);
+        let purse = &mut self.purse;
+        if guarded {
+            purse.begin();
+        }
         let (gates, programs) = (&mut self.gates, &self.programs);
         let signals = &mut self.signals;
         let gate_electric = &self.gate_electric;
@@ -2968,7 +2975,7 @@ impl Logic {
                 Kind::Valve(_) => {}
                 Kind::Stabilizer { stabilizer } => drive.stabilizer(*stabilizer, numbers, place),
                 Kind::Parachute { parachute } => drive.parachute(*parachute, bools, place),
-                Kind::Chip { chip } => changed |= chips[*chip as usize].tick(bools, numbers, composites),
+                Kind::Chip { chip } => changed |= chips[*chip as usize].tick_within(bools, numbers, composites, guarded.then_some(&mut *purse)),
                 Kind::Gate { gate } if parts::is_part_gate(u32::from(gates[*gate as usize].gate_type)) => {
                     let damaged = self.damage.value(part.body, part.component) != 0;
                     let g = &mut gates[*gate as usize];
@@ -3304,6 +3311,8 @@ impl Logic {
         if let (false, Some((frames, world))) = (self.screens.is_empty(), place) {
             screens::draw(&mut self.screens, signals, bools, chips, world.sensing().people(), |body| *train::frame(frames, body));
         }
+        // A script put off has yet to act: the vehicle is not at rest.
+        changed |= guarded && self.purse.is_behind();
         self.take_back_damage();
         changed
     }

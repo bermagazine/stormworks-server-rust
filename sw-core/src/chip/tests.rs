@@ -1029,3 +1029,38 @@ fn rework_lets_the_parts_work_once_on_values_from_a_state_block() {
     assert!(labels[0].0.starts_with("part0 Add"), "{labels:?}");
     assert!(b.chip.rework(&state[1..]).is_none());
 }
+
+/// With `--lua-guard` a vehicle's scripts get their time and no more: the
+/// ones over it wait, all of them get their turn, and one that costs
+/// little is never put off.
+#[test]
+fn scripts_over_a_vehicles_time_take_turns() {
+    use std::time::Duration;
+    let mut purse = Purse::default();
+    let mut runs = [0u32; 10];
+    let mut spent = Duration::ZERO;
+    for _ in 0..1000 {
+        purse.begin();
+        for run in &mut runs {
+            if purse.lets() {
+                *run += 1;
+                spent += Duration::from_millis(5);
+                purse.took(Duration::from_millis(5));
+            }
+        }
+    }
+    // Ten of 5 ms want 50 ms a tick and get 8 on average.
+    assert!((7_900..=8_100).contains(&spent.as_millis()), "{spent:?}");
+    assert!(runs.iter().max().unwrap() - runs.iter().min().unwrap() <= 1, "{runs:?}");
+
+    let mut purse = Purse::default();
+    for _ in 0..1000 {
+        purse.begin();
+        assert!((0..70).all(|_| {
+            let lets = purse.lets();
+            purse.took(Duration::from_micros(100));
+            lets
+        }));
+        assert!(!purse.is_behind());
+    }
+}

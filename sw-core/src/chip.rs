@@ -49,6 +49,57 @@ use crate::hash::HashMap;
 /// `--lua-guard` (not the original's): a microcontroller one of whose
 /// scripts ran over the time limit has all its scripts stopped.
 pub static LUA_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The time one vehicle's scripts may take (`--lua-guard`, not the
+/// original's): [`Purse::PAY`] a tick on average and [`Purse::BURST`] at
+/// once. Over it, the scripts that did not get their turn keep what they
+/// gave last, and are the first to run once the time is paid back, so all
+/// of a vehicle's scripts go on, only slower.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Purse {
+    /// What the scripts took and is not paid back yet, in microseconds.
+    owed: i64,
+    /// How many scripts came by in this tick, and the first one whose turn
+    /// it is.
+    seen: u32,
+    turn: u32,
+    /// The first script put off in this tick.
+    put_off: Option<u32>,
+}
+
+impl Purse {
+    const PAY: i64 = 8_000;
+    const BURST: i64 = 24_000;
+
+    /// A new tick of the vehicle.
+    pub fn begin(&mut self) {
+        self.owed = (self.owed - Purse::PAY).max(0);
+        self.turn = self.put_off.take().unwrap_or(0);
+        self.seen = 0;
+    }
+
+    /// Whether the next script runs in this tick.
+    fn lets(&mut self) -> bool {
+        let one = self.seen;
+        self.seen += 1;
+        if one < self.turn || self.put_off.is_some() {
+            return false;
+        }
+        if self.owed >= Purse::BURST {
+            self.put_off = Some(one);
+        }
+        self.put_off.is_none()
+    }
+
+    fn took(&mut self, time: std::time::Duration) {
+        self.owed += time.as_micros() as i64;
+    }
+
+    /// Whether some script waits for a later tick.
+    pub fn is_behind(&self) -> bool {
+        self.put_off.is_some()
+    }
+}
 pub use plan::ChipPlan;
 use plan::{GroupPlan, PartPlan, Settings, SlotPlan, Source, Value};
 pub use sw_script::Composite;
@@ -684,7 +735,7 @@ impl Chip {
         }
         let Chip { parts, bools, numbers, words, composites, program, scripts, .. } = &mut copy;
         for _ in 0..times {
-            work(parts, bools, numbers, words, composites, program, scripts);
+            work(parts, bools, numbers, words, composites, program, scripts, None);
         }
         let mut out = state.to_vec();
         copy.write_inside(&mut out);
@@ -757,6 +808,11 @@ impl Chip {
     /// whether anything of its state or of its output slots is other than
     /// before.
     pub fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite]) -> bool {
+        self.tick_within(bools, numbers, composites, None)
+    }
+
+    /// [`Chip::tick`], its scripts within a vehicle's [`Purse`].
+    pub fn tick_within(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], purse: Option<&mut Purse>) -> bool {
         let mut runs = self.damage == 0;
         if self.damage == 1 {
             // Flickering, in the lamp's pattern.
@@ -782,7 +838,7 @@ impl Chip {
         wires[0].take_in(bools, b);
         wires[1].take_in(numbers, f);
         wires[2].take_in(composites, c);
-        work(parts, b, f, u, c, program, scripts);
+        work(parts, b, f, u, c, program, scripts, purse);
         let mut changed = wires[0].give_out(b, bools) | wires[1].give_out(f, numbers) | wires[2].give_out(c, composites);
         changed |= differs(b, &before.0) || differs(f, &before.1) || differs(u, &before.2) || differs(c, &before.3);
         changed
@@ -872,7 +928,8 @@ impl Chip {
 
 /// What the parts do in a tick, one after the other, on the values they
 /// have (their inputs already taken over).
-fn work(parts: &[Part], b: &mut [bool], f: &mut [f32], u: &mut [u32], c: &mut [Composite], program: &[expr::Op], scripts: &mut [Script]) {
+#[allow(clippy::too_many_arguments)]
+fn work(parts: &[Part], b: &mut [bool], f: &mut [f32], u: &mut [u32], c: &mut [Composite], program: &[expr::Op], scripts: &mut [Script], mut purse: Option<&mut Purse>) {
     let steps = |first: u32, len: u32| steps_of(program, first, len);
     for part in parts.iter() {
         match part.block {
@@ -1228,7 +1285,17 @@ fn work(parts: &[Part], b: &mut [bool], f: &mut [f32], u: &mut [u32], c: &mut [C
                 let _timed = crate::prof::zone(crate::prof::Zone::PartsLua);
                 let one = &mut scripts[script as usize];
                 let was_running = one.error().is_none();
-                one.tick(in1, out1);
+                match purse.as_deref_mut().filter(|_| was_running) {
+                    None => one.tick(in1, out1),
+                    Some(purse) => {
+                        if !purse.lets() {
+                            continue;
+                        }
+                        let started = std::time::Instant::now();
+                        one.tick(in1, out1);
+                        purse.took(started.elapsed());
+                    }
+                }
                 // The guard (`--lua-guard`, not the original's): one script
                 // of a microcontroller that ran too long stops all of them,
                 // so 1512 endless scripts cost one time limit, not 1512.

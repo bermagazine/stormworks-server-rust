@@ -99,7 +99,9 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      picks on a screen counts on the server too; 0 is the
                      original dedicated server, which never calls onDraw
   --lua-guard        not the original's: a microcontroller's script gets
-                     50 ms a call and is stopped after that
+                     50 ms a call and is stopped after that, and all scripts
+                     of one vehicle get 8 ms a tick on average; over it they
+                     take turns
   --no-persist       do not keep the world. Without it what players change
                      with --world - the time of day, the menu's settings, the
                      islands they own, the vehicles they put in - is kept in

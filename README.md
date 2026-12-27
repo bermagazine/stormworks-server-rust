@@ -66,7 +66,7 @@ builds.
 - **Extras the original does not have,** off by default: fast missiles no
   longer pass through each other, distant vehicles move smoothly, the Lua of
   distant vehicles does not load the client, and a hung microcontroller script is
-  stopped after 50 ms.
+  stopped after 50 ms, and a build packed with heavy Lua slows only itself down.
 - **Old recordings and saves still work:** data from versions up to v1.15.27 is
   converted to the new protocol automatically.
 
@@ -142,11 +142,6 @@ ships and towing are the weakest for now.
 
 - Wheeled vehicles are 11–15 % faster on the sea floor.
 - Towing a trailer over a long distance drifts noticeably from the original.
-
-**Server**
-
-- Builds deliberately packed with heavy Lua can still slow the server down:
-  `--lua-guard` limits a single call (50 ms), not the total of a tick.
 
 **Deliberate differences**
 
@@ -265,7 +260,7 @@ Improvements the original does not have:
 | `--fast-contacts 0.25` | fast missiles hit each other instead of passing through |
 | `--live-video` | every moving vehicle is sent to everyone every 5 ticks, whatever the distance |
 | `--scripts-near 100` | only players within 100 m receive a vehicle's Lua |
-| `--lua-guard` | 50 ms per call of a microcontroller script |
+| `--lua-guard` | 50 ms per call of a microcontroller script, and 8 ms a tick on average for all scripts of one vehicle; over it they take turns |
 
 ## Code layout
 
