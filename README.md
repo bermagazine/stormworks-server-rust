@@ -222,8 +222,7 @@ python tools/strip_capture.py RECORDING.jsonl world.jsonl
 ```
 
 The recording still contains the player's name, so do not publish it. Recordings of
-v1.15.26 and v1.15.27 work too. The script itself has not been run against v1.15.33
-yet.
+v1.15.33, v1.15.27 and v1.15.26 work.
 
 ### 3. The server
 
