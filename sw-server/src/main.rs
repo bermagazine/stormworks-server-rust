@@ -100,11 +100,13 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      original dedicated server, which never calls onDraw
   --lua-guard        not the original's: a microcontroller's script gets
                      50 ms a call and is stopped after that
-  --persist          with --world: keep what players change in the world -
-                     the time of day, the menu's settings, the islands they
-                     own, the vehicles they put in - in
+  --no-persist       do not keep the world. Without it what players change
+                     with --world - the time of day, the menu's settings, the
+                     islands they own, the vehicles they put in - is kept in
                      <server_dir>/saves/<save_name>/world.bin (every 10
-                     minutes, on ?save and when stopping), and start from it
+                     minutes, on ?save and when stopping), and the server
+                     starts from it. --persist, once needed for that, is
+                     still taken
   --no-physics       with --world: do not simulate the spawned vehicles; they
                      stay where they are put
   --move-spawned     for tests: the vehicles of --spawn fly a circle around
@@ -184,7 +186,7 @@ fn parse_args() -> Result<Args, String> {
         spawn_at: None,
         no_physics: false,
         addons: false,
-        persist: false,
+        persist: true,
         move_spawned: false,
         replay: None,
         record: None,
@@ -231,6 +233,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--addons" => args.addons = true,
             "--persist" => args.persist = true,
+            "--no-persist" => args.persist = false,
             "--stiff-groups" => sw_core::joint::LOOSE_GROUPS.store(false, std::sync::atomic::Ordering::Relaxed),
             "--free-power" => sw_core::drive::power::FREE_POWER.store(true, std::sync::atomic::Ordering::Relaxed),
             "--live-video" => sw_server::motion::LIVE_VIDEO.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -319,8 +322,8 @@ fn parse_args() -> Result<Args, String> {
     if args.world.is_some() && args.replay.is_some() {
         return Err("--world and --replay cannot be used together".into());
     }
-    if args.world.is_none() && (args.ghost || args.skip_character_editor || !args.spawn.is_empty() || args.persist) {
-        return Err("--ghost, --skip-character-editor, --spawn and --persist need --world".into());
+    if args.world.is_none() && (args.ghost || args.skip_character_editor || !args.spawn.is_empty()) {
+        return Err("--ghost, --skip-character-editor and --spawn need --world".into());
     }
     Ok(args)
 }
@@ -508,7 +511,7 @@ fn run<L: Link, V: TicketVerifier>(
             save(server, "asked for");
             match persist.as_mut() {
                 Some(p) => save_world(server, p, "asked for", false),
-                None => log_warn!("save: asked for, but the world is kept only with --persist: the players' characters only"),
+                None => log_warn!("save: asked for, but the world is not kept (--no-persist, or no save_name): the players' characters only"),
             }
         }
         if let Some(p) = persist.as_mut() {
@@ -541,7 +544,7 @@ fn run<L: Link, V: TicketVerifier>(
     );
 }
 
-/// What `--persist` keeps of the world, and where.
+/// What is kept of the world, and where (not with `--no-persist`).
 struct Persist {
     saver: sw_server::save::Saver,
     /// The custom menu's settings as the configuration makes them.
@@ -620,7 +623,7 @@ fn report(result: Option<Result<sw_server::save::Written, String>>, path: &Path)
     }
 }
 
-/// `--persist`: puts the world as it was saved into the recorded one.
+/// Puts the world as it was saved into the recorded one.
 /// Returns whether the time of day stood, and whether the save may be
 /// written to (not when a damaged one could not be put aside).
 /// The drill rods it kept go to `rods`, to be put back once there is a
@@ -775,8 +778,8 @@ fn main() -> ExitCode {
     let mut time_stands = None;
     let mut kept_rods = Vec::new();
     let mut addon_saved = None;
-    if args.persist && save_dir.is_none() {
-        log_warn!("--persist: save_name is empty in the configuration: the world is not kept");
+    if args.persist && args.world.is_some() && save_dir.is_none() {
+        log_warn!("save: save_name is empty in the configuration: the world is not kept");
     }
     let world = match &args.world {
         Some(path) => match Replay::load(path).and_then(|recording| World::from_replay(&recording)) {

@@ -154,7 +154,9 @@ What Steam knows about servers at an address (put in the machine's public addres
 curl -s "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?addr=ADDRESS"
 ```
 
+The world is kept between runs in `saves/<save_name>/world.bin` of the data folder;
+`--no-persist` in `live.conf` turns that off.
+
 ## What is not here yet
 
 - the game's data is not downloaded for you: put the `rom` folder in place yourself;
-- the world is not kept between runs unless `--persist` is added to `live.conf`.

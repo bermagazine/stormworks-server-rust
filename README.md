@@ -2,6 +2,8 @@
 
 A dedicated server for **Stormworks: Build and Rescue**, rewritten in Rust.
 
+**Discord:** <https://discord.gg/ckNkzAQEfn>
+
 **Players do not need a modified client.** They join with the regular game from
 Steam, with no mods or patches: they find the server in the list and play as on
 any other. Physics, logic, microcontrollers and Lua follow the rules of the
@@ -41,7 +43,8 @@ builds.
   cameras.
 - **Weapons:** guns, missiles, warheads, damage, fire, EMP.
 - **World:** terrain and collisions from the game's data, waves, weather, wind,
-  time of day, tornadoes, buying islands.
+  time of day, tornadoes, buying islands. The world is saved every 10 minutes, on
+  `?save` and at the end, and the next start goes on from it.
 - **Addons:** `script.lua` of playlists, 150 of the 179 `server.*` functions,
   `server.httpGet`.
 
@@ -170,7 +173,6 @@ ships and towing are the weakest for now.
 - **29 `server.*` functions** of addons. Addon zones are not saved.
 - **Admin chat commands** except `?save` (and, without addons, `?vehicle`,
   `?vehicles` and `?despawn`).
-- **World saving is off by default** (`--persist`).
 
 Not yet compared with the original: trains and some fluid equipment. A real
 v1.15.33 client joins, spawns vehicles and takes seats; there has been no long
@@ -250,7 +252,7 @@ Stop it with `quit`, Ctrl+C or SIGTERM; players are notified.
 | `--spawn-at x,y,z` | where players appear |
 | `--rom FOLDER` | the game's data |
 | `--addons` | run the addons of the playlists in the config |
-| `--persist` | save the world: time, settings, islands, vehicles |
+| `--no-persist` | do not save the world: time, settings, islands, vehicles are kept by default |
 | `--logic-threads N` | threads for vehicle logic (1 by default) |
 | `--physics-threads N` | threads for physics |
 | `--physics bullet\|rapier` | the physics library |
