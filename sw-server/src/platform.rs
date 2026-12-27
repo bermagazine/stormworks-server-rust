@@ -22,14 +22,20 @@ pub fn query_port(cfg: &ServerConfig) -> u16 {
     (cfg.port as u16).wrapping_add(1)
 }
 
-/// Server browser tags: `<game version>-<dlc flags>-0-<has mods>`.
+/// Server browser tags: `<game version>-<dlc flags>-<tps>-<has mods>`.
 ///
-/// The second number is a literal 0 in the original. That the first one is
-/// the DLC flag set is read off the register it is loaded from, not traced
-/// end to end.
-pub fn game_tags(cfg: &ServerConfig, has_mods: bool) -> String {
-    format!("{PROTOCOL_VERSION}-{}-0-{}", server_dlc_flags(cfg), has_mods as u32)
+/// The TPS is 0 when the server starts; the original's main loop
+/// (`sub_14070A520` of v1.15.33) then sets the tags anew every
+/// [`TAGS_EVERY`] passes with how many it made in the last second
+/// ([`crate::tick::Passes`]), which the game's server list shows. That the
+/// first number is the DLC flag set is read off the register it is loaded
+/// from, not traced end to end.
+pub fn game_tags(cfg: &ServerConfig, tps: u32, has_mods: bool) -> String {
+    format!("{PROTOCOL_VERSION}-{}-{tps}-{}", server_dlc_flags(cfg), has_mods as u32)
 }
+
+/// How many passes of the loop there are between two settings of the tags.
+pub const TAGS_EVERY: u64 = 60;
 
 /// Map name shown in the server browser, refreshed every loop iteration.
 pub fn map_name(cfg: &ServerConfig) -> &'static str {
@@ -51,10 +57,10 @@ mod tests {
     #[test]
     fn tags_and_ports() {
         let mut cfg = ServerConfig::default();
-        assert_eq!(game_tags(&cfg, false), "v1.15.33-0-0-0");
+        assert_eq!(game_tags(&cfg, 0, false), "v1.15.33-0-0-0");
         cfg.dlc_weapons = true;
         cfg.dlc_space = true;
-        assert_eq!(game_tags(&cfg, true), "v1.15.33-5-0-1");
+        assert_eq!(game_tags(&cfg, 62, true), "v1.15.33-5-62-1");
         assert_eq!(query_port(&cfg), 25565);
         assert_eq!(map_name(&cfg), "Career");
         cfg.infinite_money = true;

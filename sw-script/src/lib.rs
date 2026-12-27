@@ -18,7 +18,9 @@
 //! * `screen` is for a client that draws a monitor in `onDraw`, which a
 //!   server never calls: here every function of it is an error when it is
 //!   given the arguments it wants, as it is in the original outside
-//!   `onDraw`, and nothing when it is not;
+//!   `onDraw`, and nothing when it is not. [`Script::draw`] calls `onDraw`
+//!   all the same, for what a script works out in it: `getWidth` and
+//!   `getHeight` answer there, and the rest draws nothing;
 //! * `map` is two calculations; `debug.log` goes nowhere;
 //! * `async.httpGet` is still a no-op here. The original queues an HTTP
 //!   request and calls `httpReply` with the answer; that path remains
@@ -197,6 +199,10 @@ pub struct Property {
 struct Shared {
     /// Inside `onTick`: the only place `input` and `output` work.
     in_tick: AtomicBool,
+    /// Inside `onDraw` ([`Script::draw`]): the only place `screen` works,
+    /// and the screen's width and height in pixels.
+    in_draw: AtomicBool,
+    screen: [AtomicU32; 2],
     input_bools: AtomicU32,
     input_numbers: [AtomicU32; CHANNELS],
     output_bools: AtomicU32,
@@ -220,6 +226,8 @@ pub struct Script {
     stopped: u32,
     /// The most Lua VM instructions observed in one entry point.
     worst: i64,
+    /// Its `onDraw` failed once and is not called again.
+    draw_failed: Option<String>,
 }
 
 impl std::fmt::Debug for Script {
@@ -265,6 +273,8 @@ impl Script {
         let source: Arc<[u8]> = source[..source.iter().position(|b| *b == 0).unwrap_or(source.len())].into();
         let shared = Arc::new(Shared {
             in_tick: AtomicBool::new(false),
+            in_draw: AtomicBool::new(false),
+            screen: [AtomicU32::new(0), AtomicU32::new(0)],
             input_bools: AtomicU32::new(0),
             input_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
             output_bools: AtomicU32::new(0),
@@ -277,10 +287,10 @@ impl Script {
             Ok(lua) => lua,
             Err(e) => {
                 let failed = Some(format!("the script's state could not be made: {e}"));
-                return Script { lua: Lua::new(), shared, source, failed, stopped: STOPPED_AT_LOAD, worst: 0 };
+                return Script { lua: Lua::new(), shared, source, failed, stopped: STOPPED_AT_LOAD, worst: 0, draw_failed: None };
             }
         };
-        let mut script = Script { lua, shared, source, failed: None, stopped: 0, worst: 0 };
+        let mut script = Script { lua, shared, source, failed: None, stopped: 0, worst: 0, draw_failed: None };
         // Text only: a compiled chunk can be made to do anything.
         script.shared.started.store(monotonic_millis(), Relaxed);
         script.shared.instructions.store(0, Relaxed);
@@ -367,6 +377,48 @@ impl Script {
         if let Err(e) = called {
             (self.failed, self.stopped) = (Some(reason(&e)), STOPPED_IN_TICK);
         }
+    }
+
+    /// One picture on a screen of `width` times `height` pixels: the
+    /// script's `onDraw` is called, and draws nothing. Not the original
+    /// server's, which has no such call: there only the clients (and the
+    /// host of a game of its own) draw, so what a script decides in its
+    /// `onDraw` - a target picked by a touch, a button drawn and pressed
+    /// there - never reaches the dedicated server's copy of it. An error in
+    /// it ends the drawing, not the script: its `onTick` goes on as on the
+    /// original server.
+    pub fn draw(&mut self, width: u32, height: u32) {
+        if self.failed.is_some() || self.draw_failed.is_some() {
+            return;
+        }
+        let on_draw = match self.lua.globals().get::<Value>("onDraw") {
+            Ok(Value::Function(on_draw)) => on_draw,
+            _ => return,
+        };
+        let shared = &self.shared;
+        shared.screen[0].store(width, Relaxed);
+        shared.screen[1].store(height, Relaxed);
+        shared.instructions.store(0, Relaxed);
+        shared.started.store(monotonic_millis(), Relaxed);
+        shared.in_draw.store(true, Relaxed);
+        let running = Running::new(shared);
+        let called = on_draw.call::<()>(());
+        drop(running);
+        shared.in_draw.store(false, Relaxed);
+        self.worst = self.worst.max(shared.instructions.load(Relaxed));
+        if let Err(e) = called {
+            self.draw_failed = Some(reason(&e));
+        }
+    }
+
+    /// Why its `onDraw` is not called any more, if it is not.
+    pub fn draw_error(&self) -> Option<&str> {
+        self.draw_failed.as_deref()
+    }
+
+    /// Whether the script's text defines an `onDraw`, by its name in it.
+    pub fn draws(&self) -> bool {
+        self.source.windows(6).any(|w| w == b"onDraw")
     }
 }
 
@@ -484,16 +536,23 @@ fn sandbox(shared: &Arc<Shared>) -> mlua::Result<Lua> {
     )?;
     globals.set("property", property)?;
 
-    // For a client that draws. A server is never inside `onDraw`.
+    // For a client that draws. Inside `onDraw` ([`Script::draw`]) the
+    // screen's size is told and everything else draws nothing.
     let screen = lua.create_table()?;
     for (name, takes) in SCREEN {
+        let io = shared.clone();
+        let size = ["getWidth", "getHeight"].iter().position(|n| *n == name);
         screen.set(
             name,
             lua.create_function(move |lua, args: MultiValue| {
                 if takes.is_some_and(|(fewest, most)| args.len() < fewest || args.len() > most) {
-                    return Ok(());
+                    return Ok(MultiValue::new());
                 }
-                Err(outside(lua, "attempting to use screen function outside onDraw"))
+                if !io.in_draw.load(Relaxed) {
+                    return Err(outside(lua, "attempting to use screen function outside onDraw"));
+                }
+                // A number of Lua's, not an integer (0x1401FBF30).
+                Ok(size.map_or_else(MultiValue::new, |k| one(Value::Number(f64::from(io.screen[k].load(Relaxed))))))
             })?,
         )?;
     }
@@ -697,6 +756,8 @@ mod bench {
         let shared = || {
             Arc::new(Shared {
                 in_tick: AtomicBool::new(false),
+                in_draw: AtomicBool::new(false),
+                screen: [AtomicU32::new(0), AtomicU32::new(0)],
                 input_bools: AtomicU32::new(0),
                 input_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
                 output_bools: AtomicU32::new(0),
@@ -966,6 +1027,41 @@ mod tests {
         assert_eq!(out.numbers[..4], [500.0, 2250.0, 16.0, 8.0]);
         // The zoom ends at 50, and a screen is at least a pixel wide.
         assert_eq!(out.numbers[4], -25000.0 + 0.5 * 50000.0);
+    }
+
+    /// `onDraw` on a server draws nothing, but what it leaves in the
+    /// script's variables stays; an error or an endless loop in it ends
+    /// the drawing and not the script.
+    #[test]
+    fn drawing_runs_on_draw_and_leaves_the_ticks_alone() {
+        let mut script = plain(
+            "function onTick() output.setNumber(1, w or 0) output.setNumber(2, h or 0) output.setNumber(3, n or 0) end
+             function onDraw()
+               w, h = screen.getWidth(), screen.getHeight()
+               kind = math.type(w)
+               screen.setColor(255, 0, 0) screen.drawText(1, 1, 'x') screen.drawMap(0, 0, 1)
+               n = (n or 0) + (kind == 'float' and 1 or 100)
+             end",
+        );
+        assert!(script.draws());
+        assert_eq!(run(&mut script).numbers[..3], [0.0; 3]);
+        script.draw(96, 64);
+        script.draw(96, 64);
+        assert_eq!(run(&mut script).numbers[..3], [96.0, 64.0, 2.0]);
+        assert_eq!((script.error(), script.draw_error()), (None, None));
+
+        for wrong in ["local x = nil + 1", "input.getBool(1)", "output.setNumber(1, 5)"] {
+            let mut script = plain(&format!("function onTick() output.setNumber(1, n or 0) end function onDraw() n = (n or 0) + 1 {wrong} end"));
+            script.draw(32, 32);
+            script.draw(32, 32);
+            assert!(script.draw_error().is_some(), "{wrong}");
+            assert_eq!((run(&mut script).numbers[0], script.error()), (1.0, None), "{wrong}");
+        }
+
+        let mut without = plain("function onTick() output.setNumber(1, 3) end");
+        assert!(!without.draws());
+        without.draw(32, 32);
+        assert_eq!((run(&mut without).numbers[0], without.draw_error()), (3.0, None));
     }
 
     #[test]

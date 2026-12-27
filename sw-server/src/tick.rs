@@ -98,6 +98,31 @@ impl MsClock {
     }
 }
 
+/// The TPS the server list shows: how many passes the main loop made in the
+/// last full second (`sub_14070A520` of v1.15.33: a count, kept and begun
+/// anew once 1000 ms have gone by). 0 for the first second.
+#[derive(Debug, Clone, Default)]
+pub struct Passes {
+    since: Option<u32>,
+    count: u32,
+    last: u32,
+}
+
+impl Passes {
+    /// One pass of the loop, at `now` milliseconds.
+    pub fn pass(&mut self, now: u32) {
+        self.count += 1;
+        let since = *self.since.get_or_insert(now);
+        if now.wrapping_sub(since) >= 1000 {
+            (self.last, self.count, self.since) = (self.count, 0, Some(now));
+        }
+    }
+
+    pub fn last_second(&self) -> u32 {
+        self.last
+    }
+}
+
 /// How many tick times the tick rate is measured over: the ring is cut back
 /// to this many entries (`> 0xB4`, `sub_1406A1D40`).
 const RATE_STAMPS: usize = 180;
@@ -189,6 +214,18 @@ mod tests {
     /// `delta_ms` of each tick's update, as the net tick measures it.
     fn deltas(starts: &[u64]) -> Vec<u32> {
         starts.windows(2).map(|w| ((w[1] / 1000) as u32 - (w[0] / 1000) as u32).min(100)).collect()
+    }
+
+    #[test]
+    fn the_server_list_is_told_the_passes_of_the_last_second() {
+        let mut passes = Passes::default();
+        (0..62).for_each(|k| passes.pass(k * 16));
+        assert_eq!(passes.last_second(), 0, "not a second yet");
+        (62..200).for_each(|k| passes.pass(k * 16));
+        assert_eq!(passes.last_second(), 63, "every 16 ms: the 63rd is the first past 1000 ms");
+        // A server that needs 50 ms a pass.
+        (0..60).for_each(|k| passes.pass(3200 + k * 50));
+        assert_eq!(passes.last_second(), 20);
     }
 
     #[test]

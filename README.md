@@ -56,7 +56,11 @@ builds.
 - **Runs natively on Linux,** without Wine. An empty server spends about 0.2 ms
   of each 16 ms tick.
 - **60, 120 or 180 physics steps per second,** as set in `server_config.xml`.
-- **Extras the original does not have,** all off by default: fast missiles no
+- **Touch screens that work on a dedicated server.** Many scripts pick a target or
+  handle a button inside `onDraw`, which the original dedicated server never calls:
+  a targeting system then works in single player and stays blind on a server. Here
+  the server runs `onDraw` for monitors with a player nearby (`--draw-scripts`).
+- **Extras the original does not have,** off by default: fast missiles no
   longer pass through each other, distant vehicles move smoothly, the Lua of
   distant vehicles does not load the client, and a hung microcontroller script is
   stopped after 50 ms.
@@ -72,7 +76,22 @@ Measured against recordings of the original server: the same build and the same
 key presses, compared tick by tick. **The measurements were made in November 2026
 against v1.15.26 and v1.15.27** and have not been repeated on v1.15.33.
 
-Overall:
+**The original does not repeat itself either.** The same scenario with the same
+key presses, recorded twice on the original server, gives two different results:
+commands arrive at slightly different ticks, and from there the motion is chaotic.
+So no exact match is possible, and the fair question is whether this server is
+further from the original than the original is from itself.
+
+| Original against itself, two identical runs | Difference |
+|---|---|
+| A vehicle that came to rest | millimetres, but metres on the way there |
+| Afloat, 30 seconds | 0.3–7 m and several degrees |
+| A tractor drive, at the end | 45 m |
+| An AI truck, at the end | 217 m |
+| A helicopter flight, at the end | 292 m |
+| State of parts and logic | 0.67 % of bytes |
+
+This server against the original:
 
 - 165 scenes: the median difference of the final position is **0.57 m**, of the
   height at rest **21 mm**;
@@ -92,7 +111,7 @@ Overall:
 | Planes until the first touch of the ground | — | tenths of a metre |
 | Landing gear at rest | — | within 0.1 mm |
 | Fluids of a standing vehicle | — | bit-exact in all 19 snapshots |
-| State of parts and logic | two recordings differ in 0.67 % of bytes | about 0.4 % |
+| State of parts and logic | differs from itself in 0.67 % of bytes | about 0.4 % |
 
 In short: boats, ships, cars and logic are close to the original. Aircraft match
 in free flight and drift apart after touching something. Quadcopters, very large
@@ -240,6 +259,7 @@ Improvements the original does not have:
 
 | Option | What it does |
 |---|---|
+| `--draw-scripts 15` | run `onDraw` of monitors with a player within 15 m; on by default, `0` turns it off |
 | `--fast-contacts 0.25` | fast missiles hit each other instead of passing through |
 | `--live-video` | every moving vehicle is sent to everyone every 5 ticks, whatever the distance |
 | `--scripts-near 100` | only players within 100 m receive a vehicle's Lua |

@@ -38,6 +38,7 @@ pub struct Steam {
     /// ...). Filled by the callback, drained by `frame`.
     revoked: Arc<Mutex<Vec<(u64, String)>>>,
     frames: u64,
+    passes: crate::tick::Passes,
     last_players: usize,
 }
 
@@ -69,7 +70,7 @@ impl Steam {
         server.set_game_description(platform::PRODUCT);
         server.set_max_players(cfg.max_players);
         server.set_dedicated_server(true);
-        server.set_game_tags(&platform::game_tags(cfg, false));
+        server.set_game_tags(&platform::game_tags(cfg, 0, false));
         server.log_on_anonymous();
 
         // `mm_network_object_host::on_callback_session_request` accepts
@@ -117,6 +118,7 @@ impl Steam {
             logged_on,
             revoked,
             frames: 0,
+            passes: Default::default(),
             last_players: usize::MAX,
         })
     }
@@ -146,8 +148,9 @@ impl Steam {
     ///
     /// The original pushes the browser fields every iteration; here they are
     /// pushed when the player count changes and otherwise once a second.
-    pub fn frame(&mut self, cfg: &ServerConfig, players: usize) -> Vec<(u64, String)> {
+    pub fn frame(&mut self, cfg: &ServerConfig, players: usize, now_ms: u32) -> Vec<(u64, String)> {
         self.server.run_callbacks();
+        self.passes.pass(now_ms);
         if players != self.last_players || self.frames % 64 == 0 {
             self.last_players = players;
             self.server.set_map_name(platform::map_name(cfg));
@@ -159,6 +162,10 @@ impl Steam {
             self.server.set_bot_player_count(players as i32);
         }
         self.frames += 1;
+        // The TPS the server list shows.
+        if self.frames % platform::TAGS_EVERY == 0 {
+            self.server.set_game_tags(&platform::game_tags(cfg, self.passes.last_second(), false));
+        }
         std::mem::take(&mut *self.revoked.lock().unwrap())
     }
 }

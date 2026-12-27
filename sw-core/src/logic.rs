@@ -48,6 +48,7 @@ pub mod misc;
 pub mod moving;
 pub mod parts;
 pub mod rail_wheels;
+pub mod screens;
 pub mod sensor;
 pub mod signal;
 pub mod weapon;
@@ -399,6 +400,8 @@ pub struct Logic {
     /// Radios, advanced radars, monitors, cameras and the like
     /// ([`signal`]).
     signals: Vec<signal::Signal>,
+    /// The monitors scripts draw on ([`screens`]).
+    screens: Vec<screens::Screen>,
     /// The older wheels, the doors' leaves and the winches ([`moving`]).
     moving: moving::Moving,
     /// The parts that are holders of equipment ([`Kind::Holder`]).
@@ -1440,6 +1443,17 @@ impl Logic {
         // The tracks' chains (`sub_1403BFC10`).
         connector::link_tracks(&mut logic.connectors, &track_cells);
         logic.damage = crate::damage::Damage::of(plan, catalog);
+        let of = |p: &Part| (p.body as usize, p.component as usize);
+        let chips: Vec<_> = logic.parts.iter().filter(|p| matches!(p.kind, Kind::Chip { .. })).map(of).collect();
+        let monitors: Vec<_> = logic
+            .parts
+            .iter()
+            .filter_map(|p| match p.kind {
+                Kind::Signal { signal } if matches!(logic.signals[signal as usize], signal::Signal::Monitor(_)) => Some((signal, of(p).0, of(p).1)),
+                _ => None,
+            })
+            .collect();
+        logic.screens = screens::of(plan, catalog, &chips, &monitors, &logic.chips);
         logic.weapons.join(plan, catalog, &logic.damage);
         logic
     }
@@ -3287,6 +3301,9 @@ impl Logic {
             changed |= composites[to as usize] != value;
             composites[to as usize] = value;
         }
+        if let (false, Some((frames, world))) = (self.screens.is_empty(), place) {
+            screens::draw(&mut self.screens, signals, bools, chips, world.sensing().people(), |body| *train::frame(frames, body));
+        }
         self.take_back_damage();
         changed
     }
@@ -3659,6 +3676,100 @@ mod tests {
         let battery = [node(1, 4, [0, 0, 0], 0), node(0, 1, [0, 0, 0], 0)];
         catalog.insert("battery", part("type=\"31\" mass=\"10\" electric_type=\"2\" electric_charge_capacity=\"1600\"", None, &battery));
         catalog.insert("wheel", part("type=\"41\" mass=\"20\" flags=\"8388609\" wheel_radius=\"0.5\" constraint_axis=\"1\"", Some(3), &wheel));
+    }
+
+    /// A world with people in it and nothing else.
+    struct Crowd(Vec<[f64; 3]>);
+
+    impl sensor::Sensing for Crowd {
+        fn people(&self) -> &[[f64; 3]] {
+            &self.0
+        }
+    }
+
+    impl Surroundings for Crowd {
+        fn ray(&self, _: [f64; 3], _: [f32; 3], _: f32) -> Option<crate::drive::wheel::Contact> {
+            None
+        }
+        fn water(&self, _: f64, _: f64) -> f64 {
+            f64::NEG_INFINITY
+        }
+        fn sensing(&self) -> &dyn sensor::Sensing {
+            self
+        }
+    }
+
+    /// A script that takes a touch in its `onDraw`, as many a targeting
+    /// screen does: on the original's dedicated server it never does. With
+    /// [`screens::DRAW_NEAR`] it does on the monitor it is wired to, through
+    /// a video switchbox and a second script that draws over it, while a
+    /// player is near and the monitor is on; the touch inside `onTick` is
+    /// one tick long.
+    #[test]
+    fn a_monitors_scripts_draw_while_a_player_is_near() {
+        let mut catalog = catalog();
+        let put = |is_output, kind, position| LogicNode { is_output, kind, position };
+        catalog.insert(
+            "monitor",
+            ComponentDefinition { class: signal::CLASS_MONITOR, voxels: vec![Voxel { position: [0; 3], flags: 1, shape: 0 }], nodes: vec![put(false, 6, [0; 3]), put(true, 5, [0; 3]), put(false, 0, [0; 3])], ..Default::default() },
+        );
+        let picks = "function onTick() t=input.getBool(1) and not was was=input.getBool(1) n=(n or 0)+1 output.setNumber(1,picked or 0) output.setNumber(2,w or 0) end                      function onDraw() w=screen.getWidth()+screen.getHeight()/100 screen.drawText(1,1,'x') if t then picked=(picked or 0)+1 end end";
+        let fails = "function onTick() output.setNumber(1,7) end function onDraw() local x = nil + 1 end";
+        let text = document(
+            &[
+                ("monitor", [0, 0, 0], ""),
+                (
+                    "microprocessor",
+                    [0, 5, 0],
+                    &chip(
+                        "",
+                        3,
+                        // The touch comes in, the picture and the number go out.
+                        &[node(1, 1, 5, 0), node(2, 0, 6, 1), node(3, 0, 5, 2)],
+                        &[
+                            inner(56, 10, &format!("script=\"{picks}\""), &[("in1", 1)]),
+                            // On: the first script's picture; off: none.
+                            format!("<c type=\"57\"><object id=\"11\"><in1 component_id=\"10\" node_index=\"1\"/><in3 component_id=\"12\"/></object></c>"),
+                            inner(33, 12, "v=\"true\"", &[]),
+                            format!("<c type=\"56\"><object id=\"13\" script=\"{fails}\"><in2 component_id=\"11\"/></object></c>"),
+                        ],
+                        &[inner(4, 1, "", &[]), format!("<c type=\"7\"><object id=\"2\"><in1 component_id=\"13\" node_index=\"1\"/></object></c>"), inner(5, 3, "", &[("in1", 10)])],
+                    ),
+                ),
+                ("button_toggle", [9, 0, 0], ""),
+            ],
+            &[(5, [0, 0, 0], [0, 5, 0]), (6, [1, 5, 0], [0, 0, 0]), (0, [9, 0, 0], [0, 0, 0])],
+        );
+        let plan = Blueprint::parse(&text).unwrap();
+        // How often a touch was picked up and the screen's size it was
+        // told, after a touch of 20 ticks.
+        let run = |near: u32, people: Vec<[f64; 3]>, on: bool| {
+            let mut logic = powered(Logic::of(&plan, &mut catalog.clone()));
+            assert_eq!((logic.screens.len(), logic.loose_links), (1, 0), "{:?}", logic.loose);
+            screens::DRAW_NEAR.store(near, std::sync::atomic::Ordering::Relaxed);
+            let world = Crowd(people);
+            let frame = [BodyFrame::new([100.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 100.0)];
+            if on {
+                logic.press([9, 0, 0], [0.0; 3], true, false);
+                logic.press([9, 0, 0], [0.0; 3], false, false);
+            }
+            for tick in 0..60 {
+                if tick == 20 || tick == 40 {
+                    assert!(logic.press([0, 0, 0], [0.0; 3], tick == 20, false).is_some());
+                }
+                logic.tick_bodies(Some((&frame, &world)), false);
+            }
+            screens::DRAW_NEAR.store(0, std::sync::atomic::Ordering::Relaxed);
+            let scripts = logic.chips()[0].scripts();
+            assert_eq!((scripts[0].error(), scripts[0].draw_error(), scripts[1].error()), (None, None, None));
+            let out = logic.composite(logic.composites.len() as u32 - 1).numbers;
+            ([out[0], out[1]], scripts[1].draw_error().is_some())
+        };
+        let by = vec![[103.0, 1.0, 0.0]];
+        assert_eq!(run(15, by.clone(), true), ([1.0, 32.32], true), "near a monitor that is on");
+        assert_eq!(run(0, by.clone(), true), ([0.0; 2], false), "as the original's server");
+        assert_eq!(run(15, vec![[130.0, 0.0, 0.0]], true), ([0.0; 2], false), "nobody near");
+        assert_eq!(run(15, by, false), ([0.0; 2], false), "a monitor that is off");
     }
 
     /// A rotor with two torque nodes (`rotor_coaxial_*`) turns by its first

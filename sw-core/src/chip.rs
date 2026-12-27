@@ -217,6 +217,9 @@ pub struct Chip {
     owners: Vec<u32>,
     /// For tracing: the name of each of [`Chip::state`].
     names: Vec<&'static str>,
+    /// Where the on/off value of each video switchbox of the group itself
+    /// is, in the parts' order ([`Chip::video_switch`]).
+    video_switches: Vec<u32>,
 }
 
 /// A script block's script before it is loaded ([`Chip::new_without_scripts`]).
@@ -289,6 +292,14 @@ impl Chip {
             .map(|(label, number, text, on)| Property { label: label.to_owned(), number, text: text.to_owned(), on })
             .collect();
         let (components, bridges) = chip.lay(&plan.root, &properties, &mut later);
+        chip.video_switches = plan
+            .root
+            .components
+            .iter()
+            .zip(&components)
+            .filter(|(part, _)| part.kind == plan::VIDEO_SWITCHBOX)
+            .map(|(_, laid)| laid.inputs.iter().find(|(holds, _)| *holds == Value::Bool).map_or(NONE, |(_, place)| *place))
+            .collect();
 
         // The wiring, of the group itself only. An input takes from the
         // first part of the id it names that has such an output - parts
@@ -716,6 +727,23 @@ impl Chip {
     /// The scripts of the Lua blocks inside, in the parts' order.
     pub fn scripts(&self) -> &[Script] {
         &self.scripts
+    }
+
+    /// Calls the `onDraw` of one of [`Chip::scripts`] ([`Script::draw`]);
+    /// a microprocessor that is damaged draws nothing.
+    pub fn draw(&mut self, script: u32, [width, height]: [u32; 2]) {
+        if self.damage != 0 {
+            return;
+        }
+        if let Some(script) = self.scripts.get_mut(script as usize) {
+            script.draw(width, height);
+        }
+    }
+
+    /// Whether the n-th video switchbox of the group itself passes its
+    /// first input on (else its second).
+    pub fn video_switch(&self, n: u32) -> bool {
+        self.video_switches.get(n as usize).and_then(|place| self.bools.get(*place as usize)).copied().unwrap_or(false)
     }
 
     /// How many parts work each tick, and how many values they have

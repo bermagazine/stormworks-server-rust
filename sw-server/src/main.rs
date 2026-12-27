@@ -93,6 +93,11 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
   --scripts-near <m> not the original's: a vehicle's Lua goes only to the
                      players within <m> metres of it, so that far vehicles
                      cost a player's game nothing
+  --draw-scripts <m> not the original's: the server calls the onDraw of the
+                     scripts behind a monitor while a player is within <m>
+                     metres of it (15 unless said), so that what a player
+                     picks on a screen counts on the server too; 0 is the
+                     original dedicated server, which never calls onDraw
   --lua-guard        not the original's: a microcontroller's script gets
                      50 ms a call and is stopped after that
   --persist          with --world: keep what players change in the world -
@@ -165,6 +170,7 @@ fn parse_spawn(v: &str) -> Result<(String, [f64; 3]), String> {
 }
 
 fn parse_args() -> Result<Args, String> {
+    sw_core::logic::screens::DRAW_NEAR.store(sw_core::logic::screens::NEAR, std::sync::atomic::Ordering::Relaxed);
     let mut args = Args {
         server_dir: PathBuf::from("."),
         bind_ip: Ipv4Addr::UNSPECIFIED,
@@ -229,6 +235,12 @@ fn parse_args() -> Result<Args, String> {
             "--free-power" => sw_core::drive::power::FREE_POWER.store(true, std::sync::atomic::Ordering::Relaxed),
             "--live-video" => sw_server::motion::LIVE_VIDEO.store(true, std::sync::atomic::Ordering::Relaxed),
             "--client-no-scripts" => sw_server::vehicle::CLIENT_NO_SCRIPTS.store(true, std::sync::atomic::Ordering::Relaxed),
+            // Not the original's, on unless told 0: `sw_core::logic::screens`.
+            "--draw-scripts" => {
+                let v = it.next().ok_or("--draw-scripts needs metres, e.g. 15, or 0")?;
+                let m: u32 = v.parse().map_err(|_| format!("bad --draw-scripts {v:?}"))?;
+                sw_core::logic::screens::DRAW_NEAR.store(m, std::sync::atomic::Ordering::Relaxed);
+            }
             // Not the original's: microcontroller Lua gets 50 ms a call, not
             // 1000, and one script over it stops its whole microcontroller.
             "--lua-guard" => {
@@ -911,7 +923,7 @@ fn main() -> ExitCode {
         log_info!(
             "steam: game server started ({}), tags \"{}\"",
             if args.unlisted { "unlisted" } else { "listed in the server browser" },
-            platform::game_tags(&cfg, false)
+            platform::game_tags(&cfg, 0, false)
         );
         let mut server = Server::new(cfg, steam.link(), steam.verifier());
         server.set_trace(args.debug);
@@ -963,7 +975,7 @@ fn main() -> ExitCode {
                 announced = true;
                 log_info!("steam: logged on, server SteamID {}", steam.server_steam_id());
             }
-            for (account, why) in steam.frame(&s.config, s.player_count()) {
+            for (account, why) in steam.frame(&s.config, s.player_count(), now_ms as u32) {
                 // Steam reports this when the player's game exits as well
                 // as for real authentication problems.
                 log_warn!("steam: auth session of account {account} ended ({why}), disconnecting it");
