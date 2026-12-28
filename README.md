@@ -42,9 +42,10 @@ builds.
 - **Logic:** logic gates, microcontrollers and their Lua, sensors, radars,
   cameras.
 - **Weapons:** guns, missiles, warheads, damage, fire, EMP.
-- **World:** terrain and collisions from the game's data, waves, weather, wind,
-  time of day, tornadoes, buying islands. The world is saved every 10 minutes, on
-  `?save` and at the end, and the next start goes on from it.
+- **World:** the map is made from the `seed` as the original makes it, with the
+  arid and space DLC lands; terrain and collisions from the game's data, waves,
+  weather, wind, time of day, tornadoes, buying islands. The world is saved every
+  10 minutes, on `?save` and at the end, and the next start goes on from it.
 - **Career:** money, buying islands, paying for and refunding vehicles,
   ammunition prices, fuel stocks, loot, research.
 - **Addons:** `script.lua` of playlists, all 179 `server.*` functions,
@@ -155,9 +156,6 @@ ships and towing are the weakest for now.
 
 ## Not implemented yet
 
-- **A world of its own.** The server does not generate the map: it is taken from a
-  recording of the original server (`--world`, [how to get one](#2-a-world-recording)).
-  Without it there is nowhere to play.
 - **Flooding.** Water does not enter through doors and breaches, and breaches do
   not appear in the hull.
 - **NPCs and animals.** They stand still: no AI, pathfinding or AI vehicles, and
@@ -200,38 +198,25 @@ check nothing.
 ## Running
 
 Ready-made scripts for Linux (install into one folder, systemd service, watchdog)
-are described in [deploy/README.md](deploy/README.md). By hand you need three
+are described in [deploy/README.md](deploy/README.md). By hand you need two
 things.
 
 ### 1. Game data
 
 The `rom` folder of an installed game, in `<server_dir>/rom` or given with
-`--rom`. Component definitions and terrain are read from it.
+`--rom`. The server reads component definitions, terrain and the pieces of the map
+from it: `data/definitions`, `data/tiles`, `data/debris`, `data/missions` and the
+`.phys` files of `meshes`.
 
-### 2. A world recording
-
-Made once, on Windows with the game (v1.15.33) installed and Steam running:
-
-```bash
-python tools/capture_original.py --game-dir "GAME_FOLDER" --server-exe "GAME_FOLDER/server64.exe"
-```
-
-The script starts the original server with settings of its own, joins it under your
-Steam account and writes down what it sends about the world. Then remove the
-client's side of the recording, which holds the authentication ticket:
+### 2. The server
 
 ```bash
-python tools/strip_capture.py RECORDING.jsonl world.jsonl
+sw-server +server_dir FOLDER
 ```
 
-The recording still contains the player's name, so do not publish it. Recordings of
-v1.15.33, v1.15.27 and v1.15.26 work.
-
-### 3. The server
-
-```bash
-sw-server +server_dir FOLDER --world world.jsonl
-```
+The world is made from the `seed`, `base_island` and DLC switches of
+`server_config.xml`, in a third of a second. As in the original, they count for a new
+world only: a saved world keeps its map, and another `save_name` starts a new one.
 
 `FOLDER` holds an ordinary `server_config.xml`; if there is none, it is created with
 default values. To appear in the server list, open the query port, one above the
@@ -239,13 +224,30 @@ game port (25565/udp by default).
 
 Stop it with `quit`, Ctrl+C or SIGTERM; players are notified.
 
+### A world from a recording (optional)
+
+The server can also take over the world of an original server from a recording of it,
+made on Windows with the game (v1.15.33) installed and Steam running:
+
+```bash
+python tools/capture_original.py --game-dir "GAME_FOLDER" --server-exe "GAME_FOLDER/server64.exe"
+python tools/strip_capture.py RECORDING.jsonl world.jsonl
+sw-server +server_dir FOLDER --world world.jsonl
+```
+
+The first script starts the original server with settings of its own, joins it under
+your Steam account and writes down what it sends. The second removes the client's side
+of the recording, which holds the authentication ticket. The recording still contains
+the player's name, so do not publish it. Recordings of v1.15.33, v1.15.27 and v1.15.26
+work.
+
 ## Options
 
 `sw-server --help` lists all of them.
 
 | Option | What it does |
 |---|---|
-| `--world FILE` | the world from a recording of the original |
+| `--world FILE` | the world from a recording of the original instead of one made from the seed |
 | `--spawn-at x,y,z` | where players appear |
 | `--rom FOLDER` | the game's data |
 | `--addons` | run the addons of the playlists in the config |

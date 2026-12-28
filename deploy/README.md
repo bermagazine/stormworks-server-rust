@@ -96,7 +96,7 @@ Useful options of the server:
 | `--unlisted` | stay out of the public server list |
 | `--trace` | a short line for every packet received |
 | `--ticks N` | run N ticks and exit |
-| `--world FILE` | give players the world from a recording of the original server |
+| `--world FILE` | give players the world from a recording of the original server; without it a new world is made from the configuration's seed and the game's data (`rom`) |
 | `--replay FILE` | send a recording to clients word for word |
 | `--record FILE` | write down everything clients send, except handshakes with tickets |
 
@@ -114,7 +114,9 @@ For spawning from a workbench, and for vehicles to stand where they should, the
 server needs the game's component definitions: put the `rom/data/definitions` folder
 of an installed game (about 15 MB, 759 files) into
 `server/data/rom/data/definitions`. `--rom` names another place for the `rom` folder.
-At start the server logs how many definitions it found.
+At start the server logs how many definitions it found. The world itself is made from
+`rom/data/tiles` and `rom/data/debris` (and the ground from the `*.phys` files of
+`rom/meshes`): copy those too, unless the server is given a recorded world with `--world`.
 
 No Steam login is needed (not even in SteamCMD): the server registers with Steam
 anonymously as a game server, as the original does.
@@ -157,7 +159,17 @@ curl -s "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?addr=AD
 A build reads the worlds of all earlier ones, not of later ones: before updating copy
 the `saves` folder, to be able to go back.
 The world is kept between runs in `saves/<save_name>/world.bin` of the data folder;
-`--no-persist` in `live.conf` turns that off.
+`--no-persist` in `live.conf` turns that off. The players' characters are kept in
+`players.bin` there either way, and `map.txt` says which map both are of: the seed, the
+DLCs, `base_island` and `unlock_all_islands` of `server_config.xml` count for a new world
+only, as in the original. For a new world give another `save_name`, or move the folder
+away.
+
+To go from a recorded world (`--world`) to one the server makes itself and keep the save,
+start this version once with the recording as before, which writes `map.txt`, then take
+`--world` (and `--spawn-at`) out of `live.conf`. Without that first start the server
+refuses to put the save into another map. The recording has to be of the same version of
+the game: another one may have made another map of the seed.
 
 ## What is not here yet
 

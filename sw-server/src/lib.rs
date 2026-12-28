@@ -23,6 +23,7 @@ mod player_files;
 mod aircraft_files;
 #[cfg(test)]
 mod fluid_tests;
+pub mod generate;
 pub mod handshake;
 pub mod http;
 pub mod log;

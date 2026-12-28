@@ -3,9 +3,9 @@
 //! The original writes its whole scene to `saves/<save_name>/scene.xml`,
 //! and the characters of players are in it like every other object: that is
 //! how a player finds his character as he left it after a restart. This
-//! server has no scene of its own to save - its world is a recording - so
-//! it keeps just that: the characters of the players, by Steam account, each
-//! in the form it travels in (`Object::encode`). With `--persist`, event 98
+//! server's world is made again from its seed, or is a recording, so it
+//! keeps what differs from that: the characters of the players, by Steam
+//! account, each in the form it travels in (`Object::encode`). With `--persist`, event 98
 //! also carries the shared money and research points in `world.bin`.
 //!
 //! The file is this server's own, not the original's:
@@ -22,6 +22,7 @@
 //! the players' file. Its layout is in `reference/notes/save_format.md`,
 //! 4.1. It is copied out of the world on the tick thread
 //! ([`WorldSave::of`]) and written on a thread of its own ([`Saver`]).
+//! Beside both, in [`MAP_FILE`], which map they are of ([`SavedMap`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -35,10 +36,15 @@ use sw_script::addon::TileInventory;
 use sw_script::playlist::Zone;
 use sw_proto::{Object, PoolItem, Transform};
 
+use crate::config::ServerConfig;
+use crate::handshake::{server_dlc_flags, DLC_ARID, DLC_SPACE, DLC_WEAPONS};
 use crate::vehicle::{Definition, FromWorkbench, Record, Vehicle, VehicleState};
 use crate::world::World;
 
 const MAGIC: &[u8] = b"stormworks-rs players 1\n";
+
+/// The DLCs that are land.
+const LANDS: u32 = DLC_ARID | DLC_SPACE;
 
 /// More than this many characters is not a file of ours.
 const MAX_CHARACTERS: usize = 100_000;
@@ -120,6 +126,113 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(temporary, path)
+}
+
+/// The file beside `world.bin` and `players.bin` that says which map they
+/// are of: [`SavedMap`], a line of text for each of its values.
+pub const MAP_FILE: &str = "map.txt";
+
+/// What makes a save's map. The original's `scene.xml` has it - `<scene
+/// dlc>` (`sub_1405477A0`), `<tiles seed>`, `<game_mode_settings
+/// base_island unlock_all_islands>` (`sub_140546A20`) - and a load takes
+/// it from there, whatever the configuration says by then
+/// (`sub_140613030`, `sub_1406E7570`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedMap {
+    pub seed: u32,
+    /// The DLCs, as the handshake has them (`server_dlc_flags`).
+    pub dlc: u32,
+    pub base_island: String,
+    pub unlock_all_islands: bool,
+}
+
+impl SavedMap {
+    /// The map the configuration asks for.
+    pub fn of(cfg: &ServerConfig) -> SavedMap {
+        SavedMap { seed: cfg.seed, dlc: server_dlc_flags(cfg), base_island: cfg.base_island.clone(), unlock_all_islands: cfg.unlock_all_islands }
+    }
+
+    /// The map of a recording, from its handshake; the weapons, which are
+    /// no land, and what an older recording does not say are the
+    /// configuration's.
+    pub fn of_recording(world: &World, cfg: &ServerConfig) -> SavedMap {
+        let mut map = SavedMap { seed: world.seed(), dlc: world.recorded_dlc() & LANDS | server_dlc_flags(cfg) & !LANDS, ..SavedMap::of(cfg) };
+        if let Some(settings) = world.settings() {
+            map.base_island = String::from_utf8_lossy(&settings.base_island).into_owned();
+            map.unlock_all_islands = settings.unlock_all_islands;
+        }
+        map
+    }
+
+    /// Makes the configuration ask for this map.
+    pub fn put_into(&self, cfg: &mut ServerConfig) {
+        cfg.seed = self.seed;
+        cfg.dlc_weapons = self.dlc & DLC_WEAPONS != 0;
+        cfg.dlc_arid = self.dlc & DLC_ARID != 0;
+        cfg.dlc_space = self.dlc & DLC_SPACE != 0;
+        cfg.base_island.clone_from(&self.base_island);
+        cfg.unlock_all_islands = self.unlock_all_islands;
+    }
+
+    /// The map to use with what is kept in a save's folder: `wanted`, the
+    /// configuration's or that of a recording, when nothing is; else the
+    /// one the save is of. An error is what to tell the operator when that
+    /// is not known, or not the recording's.
+    pub fn for_save(dir: &Path, wanted: SavedMap, recorded: bool) -> Result<SavedMap, String> {
+        if !["world.bin", "players.bin"].iter().any(|file| dir.join(file).exists()) {
+            return Ok(wanted);
+        }
+        let new_world = "for a new world give another save_name in the configuration, or move the folder away";
+        match (SavedMap::load(dir)?, recorded) {
+            (Some(map), false) => Ok(map),
+            (Some(map), true) if (map.seed, map.dlc & LANDS) == (wanted.seed, wanted.dlc & LANDS) => Ok(map),
+            (Some(map), true) => Err(format!(
+                "{} is of another map (seed {}, dlc {}) than the recording (seed {}, dlc {}): start without --world; {new_world}",
+                dir.display(),
+                map.seed,
+                map.dlc,
+                wanted.seed,
+                wanted.dlc
+            )),
+            (None, true) => Ok(wanted),
+            (None, false) => Err(format!(
+                "{} does not say which map it is of (there is no {MAP_FILE}): it was made in a recorded world. Start once more with that recording (--world), which writes it down; {new_world}",
+                dir.display()
+            )),
+        }
+    }
+
+    /// Reads a save's [`MAP_FILE`]. No file is no map.
+    pub fn load(dir: &Path) -> Result<Option<SavedMap>, String> {
+        let path = dir.join(MAP_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let value = |key: &str| {
+            let of_key = |line: &str| line.strip_prefix(key)?.strip_prefix(' ').map(|v| v.trim().to_owned());
+            text.lines().find_map(of_key).ok_or_else(|| format!("{} does not say its {key}", path.display()))
+        };
+        let number = |key: &str| value(key)?.parse().map_err(|_| format!("{}: its {key} is not a number", path.display()));
+        Ok(Some(SavedMap { seed: number("seed")?, dlc: number("dlc")?, base_island: value("base_island")?, unlock_all_islands: value("unlock_all_islands")? == "true" }))
+    }
+
+    /// Writes a save's [`MAP_FILE`], unless it is there already.
+    pub fn store(&self, dir: &Path) -> std::io::Result<()> {
+        if SavedMap::load(dir).is_ok_and(|there| there.as_ref() == Some(self)) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        write_whole(&dir.join(MAP_FILE), format!("{self}\n").as_bytes())
+    }
+}
+
+impl std::fmt::Display for SavedMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let SavedMap { seed, dlc, base_island, unlock_all_islands } = self;
+        write!(f, "seed {seed}\ndlc {dlc}\nbase_island {base_island}\nunlock_all_islands {unlock_all_islands}")
+    }
 }
 
 /// Writes the addons' `g_savedata` beside a save's world file
@@ -274,7 +387,8 @@ pub struct SavedVehicle {
     /// same group come back as one group again. 0 in a file written before
     /// documents were cut: each vehicle is a group of its own.
     pub group: u32,
-    /// Its record's flags and tags (`V+208` on_map, `+214` is_editable,
+    /// Its record's flags and tags (`V+208` on_map, `+209`
+    /// player_created (`sub_1404A89D0`), `+214` is_editable,
     /// `+215` is_invulnerable, `+216` is_mission, the addon tags and
     /// bounds), which the original saves with the record (`is_editable`,
     /// decompile line 679003): a vehicle an addon locked is still locked
@@ -599,7 +713,8 @@ impl WorldSave {
         Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched, addon_world }, bad))
     }
 
-    /// Puts what was kept into a world set up from the recording, before
+    /// Puts what was kept into a world just made, or set up from a
+    /// recording, before
     /// the server starts: the events of the world, the tiles the players
     /// own and the vehicles, spawned anew (with new ids) where they stood
     /// and at rest. `menu_now` is the custom menu's settings as this run's
@@ -886,7 +1001,8 @@ impl Out {
         rot.iter().for_each(|v| self.f32(*v));
     }
     fn record(&mut self, r: &Record) {
-        self.u8(u8::from(r.on_map) | u8::from(r.editable) << 1 | u8::from(r.invulnerable) << 2 | u8::from(r.mission) << 3);
+        let flags = [r.on_map, r.editable, r.invulnerable, r.mission, !r.render, !r.player_created];
+        self.u8(flags.iter().rev().fold(0, |all, on| all << 1 | u8::from(*on)));
         self.bytes(r.tags_full.as_bytes());
         r.bounds.iter().for_each(|v| self.f64(*v));
         self.option(r.transponder, |b, on| b.u8(u8::from(on)));
@@ -1044,8 +1160,10 @@ impl<'a> In<'a> {
             *v = self.f64()?;
         }
         let transponder = self.option(|r| Ok(r.u8()? != 0))?;
-        let (on_map, editable, invulnerable, mission) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
-        Ok(Record { on_map, editable, invulnerable, mission, tags_full, bounds, transponder })
+        let (on_map, editable, invulnerable, mission, render) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0, flags & 16 == 0);
+        // Files written before the last flag: the missions' were no players'.
+        let player_created = flags & 32 == 0 && !mission;
+        Ok(Record { on_map, player_created, editable, invulnerable, mission, render, tags_full, bounds, transponder })
     }
     fn ammunition(&mut self) -> Result<Vec<Ammunition>, String> {
         let mut kept = Vec::new();
@@ -1150,6 +1268,54 @@ mod tests {
 
     fn character(id: i32, account: u64, name: &[u8]) -> Object {
         Object::new_player(id, 3, account, name, [1.0, 2.0, 3.0], true)
+    }
+
+    /// A save is of the map it was made in, whatever the configuration or
+    /// a recording says by then.
+    #[test]
+    fn a_save_keeps_its_map() {
+        let dir = std::env::temp_dir().join(format!("sw-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = ServerConfig { seed: 4_000_000_001, dlc_space: true, base_island: "data/tiles/island 24.xml".into(), ..ServerConfig::default() };
+        let map = SavedMap::of(&first);
+        map.store(&dir).unwrap();
+        assert_eq!(SavedMap::load(&dir), Ok(Some(map.clone())));
+        let mut now = ServerConfig { seed: 5, dlc_arid: true, dlc_weapons: true, unlock_all_islands: true, ..first.clone() };
+        now.base_island = "data/tiles/island12.xml".into();
+        // Nothing is kept yet: the configuration's, or the recording's.
+        for recorded in [false, true] {
+            assert_eq!(SavedMap::for_save(&dir, SavedMap::of(&now), recorded), Ok(SavedMap::of(&now)));
+        }
+        for file in ["players.bin", "world.bin"] {
+            std::fs::write(dir.join(file), b"").unwrap();
+            assert_eq!(SavedMap::for_save(&dir, SavedMap::of(&now), false), Ok(map.clone()), "{file}");
+            assert!(SavedMap::for_save(&dir, SavedMap::of(&now), true).unwrap_err().contains("another map"));
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::write(dir.join("world.bin"), b"").unwrap();
+        let recording = SavedMap { base_island: String::new(), dlc: map.dlc | DLC_WEAPONS, ..map.clone() };
+        assert_eq!(SavedMap::for_save(&dir, recording, true), Ok(map.clone()), "the same land");
+        map.put_into(&mut now);
+        assert_eq!(now, first);
+        // A save from before the file, or with a damaged one.
+        std::fs::write(dir.join(MAP_FILE), "seed 5\ndlc x\n").unwrap();
+        assert!(SavedMap::for_save(&dir, map.clone(), false).is_err() && SavedMap::for_save(&dir, map.clone(), true).is_err());
+        std::fs::remove_file(dir.join(MAP_FILE)).unwrap();
+        assert!(SavedMap::for_save(&dir, map.clone(), false).unwrap_err().contains("--world"));
+        assert_eq!(SavedMap::for_save(&dir, map.clone(), true), Ok(map), "the recording says it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recordings_map_is_the_one_it_was_made_in() {
+        let mut world = crate::world::tests::sample();
+        let cfg = ServerConfig { seed: 5, dlc_weapons: true, dlc_arid: true, ..ServerConfig::default() };
+        let map = SavedMap::of_recording(&world, &cfg);
+        assert_eq!(map, SavedMap { seed: 29718, dlc: DLC_WEAPONS, ..SavedMap::of(&cfg) }, "its settings do not decode");
+        let theirs = ServerConfig { base_island: "data/tiles/island_24.xml".into(), unlock_all_islands: true, ..cfg.clone() };
+        world.set_settings(&theirs.game_settings(0)).unwrap();
+        let map = SavedMap::of_recording(&world, &cfg);
+        assert_eq!((map.base_island.as_str(), map.unlock_all_islands), ("data/tiles/island_24.xml", true));
     }
 
     #[test]
@@ -1718,6 +1884,7 @@ mod tests {
         let first = world.spawned()[0].id;
         let vehicle = world.record_mut(first).unwrap();
         (vehicle.record.editable, vehicle.record.mission, vehicle.record.tags_full) = (false, true, "tag=1".into());
+        vehicle.record.player_created = false;
         vehicle.record.bounds = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let mut saved = WorldSave::of(&world, 777, false, None, &[]);
         saved.day_length = Some((60, 30));
@@ -1732,6 +1899,21 @@ mod tests {
         assert_eq!((&read, bad), (&saved, 0));
         assert_eq!(read.vehicles[0].record.as_ref().map(|r| (r.editable, r.mission, r.tags_full.as_str())), Some((false, true, "tag=1")));
         assert_eq!(read.vehicles[1].record, None);
+
+        // The flags of a record: a tile's own vehicle is no player's, nor
+        // is a mission's of a file from before that was written.
+        let flags = |record: &Record| {
+            let mut out = Out::default();
+            out.record(record);
+            out.0
+        };
+        let bed = Record { on_map: false, player_created: false, editable: false, render: false, ..Record::default() };
+        let mut bytes = flags(&bed);
+        assert_eq!((bytes[0], In(&bytes).record()), (0x30, Ok(bed)));
+        for (old, player) in [(0x03, true), (0x0B, false)] {
+            bytes[0] = old;
+            assert_eq!(In(&bytes).record().unwrap().player_created, player);
+        }
 
         // The same save as deploy-next16 writes it: after the tiles, the
         // rods, the day's length and the records, with no warehouse rows.

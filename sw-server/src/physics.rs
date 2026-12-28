@@ -2325,12 +2325,17 @@ struct Prepared {
 /// islands up in that order in f32.
 fn read_islands(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, order: &[(i32, i32)]) -> (Vec<ground::sea_floor::Island>, String) {
     let started = std::time::Instant::now();
+    // The moon's thousand files are each of nine tiles.
+    let mut read: HashMap<&str, Option<f32>> = HashMap::default();
     let islands: Vec<ground::sea_floor::Island> = order
         .iter()
         .filter_map(|&(x, y)| {
             let name = tiles.get(&(x, y))?;
-            let text = std::fs::read(rom.join(name)).ok()?;
-            Some((x, y, ground::sea_floor::island_depth(&String::from_utf8_lossy(&text))?))
+            let depth = *read.entry(name).or_insert_with(|| {
+                let text = std::fs::read(rom.join(name)).ok()?;
+                ground::sea_floor::island_depth(&String::from_utf8_lossy(&text))
+            });
+            Some((x, y, depth?))
         })
         .collect();
     let note = format!(
@@ -2345,14 +2350,12 @@ fn read_islands(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, orde
 /// The world's rails from its tiles' files, in the world's order, and how
 /// many files were read.
 fn read_rails(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, order: &[(i32, i32)]) -> (sw_core::rail::Rails, usize) {
-    let texts: Vec<(i32, i32, String)> = order
-        .iter()
-        .filter_map(|&(x, z)| {
-            let name = tiles.get(&(x, z))?;
-            std::fs::read_to_string(rom.join(name)).ok().map(|text| (x, z, text))
-        })
-        .collect();
-    (sw_core::rail::Rails::of_tiles(texts.iter().map(|(x, z, t)| (*x, *z, t.as_str()))), texts.len())
+    let mut texts: HashMap<&str, Option<String>> = HashMap::default();
+    for name in order.iter().filter_map(|at| tiles.get(at)) {
+        texts.entry(name).or_insert_with(|| std::fs::read_to_string(rom.join(name)).ok());
+    }
+    let of = |(x, z): (i32, i32)| Some((x, z, texts[tiles.get(&(x, z))?.as_str()].as_deref()?));
+    (sw_core::rail::Rails::of_tiles(order.iter().filter_map(|&at| of(at))), texts.values().flatten().count())
 }
 
 /// The world around one vehicle, as the parts of its drive ask for it.
@@ -4322,7 +4325,10 @@ pub(crate) mod tests {
     /// A game folder with one tile at (0, 0) whose ground is a floor 900 m
     /// square at `height`.
     pub(crate) fn floored(name: &str, height: f32) -> std::path::PathBuf {
-        let rom = std::env::temp_dir().join(format!("sw-floor-{name}-{}", std::process::id()));
+        // Two tests may ask for the same name at once.
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rom = std::env::temp_dir().join(format!("sw-floor-{name}-{}-{made}", std::process::id()));
         std::fs::create_dir_all(rom.join("data/tiles")).unwrap();
         std::fs::create_dir_all(rom.join("meshes")).unwrap();
         let mut mesh = b"phys".to_vec();

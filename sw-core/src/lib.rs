@@ -73,4 +73,5 @@ pub mod waves;
 pub mod weather;
 pub mod workers;
 pub mod world_fire;
+pub mod worldgen;
 pub mod xml;

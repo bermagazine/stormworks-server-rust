@@ -37,6 +37,13 @@ fn offset_body(id: u32, d: [f64; 3]) -> Vec<u8> {
     body
 }
 
+/// How far (m, along x and z) from the players and the keep-active vehicles
+/// an object that is not loaded is looked at. What a pass loads is within
+/// 1900 m of one of them, or meets the box of a batch that is within
+/// 2500 m of the tile one was last counted on; this is well past both, and
+/// leaves out nearly all of the thousands that lie about a new world.
+const REACH: f64 = 10_000.0;
+
 impl Sessions {
     /// The peers in the game as the streamer sees them.
     fn streamer_viewers(&self) -> Vec<Viewer> {
@@ -113,7 +120,8 @@ impl Sessions {
     /// the recorded world's (where their last recorded physics put them),
     /// then the loose ones, then the players' characters (the original's
     /// order of these three is its order of making them; not kept here).
-    fn streamer_things(&self) -> (Vec<Thing>, Vec<usize>, Vec<usize>) {
+    /// Of those not loaded only the ones a pass can reach ([`REACH`]).
+    fn streamer_things(&self, viewers: &[Viewer], records: &[Record]) -> (Vec<Thing>, Vec<usize>, Vec<usize>) {
         let mut things = Vec::new();
         if let Some(world) = &self.world {
             for (o, at) in world.recorded_objects() {
@@ -129,7 +137,11 @@ impl Sessions {
             things.push(self.thing(c, c.position(), Stage::Active, free.then_some(p.peer_id)));
         }
         let loaded: Vec<usize> = (0..things.len()).collect();
-        for o in &self.streamer.away {
+        let middle = |(x, y): (i32, i32)| [f64::from(x) * 1000.0, f64::from(y) * 1000.0];
+        let mut about: Vec<[f64; 2]> = viewers.iter().flat_map(|v| [[v.view[0], v.view[2]], [v.raw[0], v.raw[2]], middle(v.tile)]).collect();
+        about.extend(records.iter().filter(|r| r.no_sleep).flat_map(|r| [[r.at[0], r.at[2]], middle(r.tile)]));
+        let reached = |[x, _, z]: [f64; 3]| about.iter().any(|a| (x - a[0]).abs() <= REACH && (z - a[1]).abs() <= REACH);
+        for o in self.streamer.away.iter().filter(|o| reached(o.position())) {
             things.push(self.thing(o, o.position(), Stage::Unloaded, None));
         }
         let stored = (loaded.len()..things.len()).collect();
@@ -203,7 +215,7 @@ impl Sessions {
     fn streamer_pass(&mut self, tick: u32) -> streamer::Plan {
         let viewers = self.streamer_viewers();
         let (mut records, containers) = self.streamer_records();
-        let (mut things, mut stored, mut loaded) = self.streamer_things();
+        let (mut things, mut stored, mut loaded) = self.streamer_things(&viewers, &records);
         let plan = streamer::pass_with(&viewers, &mut records, &containers, &mut things, &mut stored, &mut loaded);
         self.stream_fire_objects(&viewers, &records);
         // A batch given up puts its objects at the end of the loaded list:
@@ -229,8 +241,8 @@ impl Sessions {
             }
             let mut pending = Pending { since: tick, vehicles: batch.iter().map(|l| l.id).collect(), objects: Vec::new() };
             for id in objects {
-                let Some(at) = self.streamer.away.iter().position(|o| o.id as u32 == *id) else { continue };
-                pending.objects.push(self.streamer.away.remove(at));
+                let Some(object) = self.streamer.away.take(*id) else { continue };
+                pending.objects.push(object);
                 if let Some(t) = things.iter().find(|t| t.id == *id) {
                     self.streamer.object_d2.insert(*id, t.load_d2);
                 }

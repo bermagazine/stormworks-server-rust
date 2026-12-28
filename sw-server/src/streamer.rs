@@ -30,6 +30,8 @@
 //!
 //! This module decides; `crate::session` does what is decided.
 
+use sw_proto::object::Object;
+
 /// Ticks between two passes: the pass runs when the counter is 0, which
 /// then starts again from 60 (`sub_1404DF200`).
 pub const PASS_EVERY: u32 = 60;
@@ -275,7 +277,7 @@ pub struct Streamer {
     counter: u32,
     pub loading: Vec<Pending>,
     /// The objects not loaded, in the order they were put in the tree.
-    pub away: Vec<sw_proto::object::Object>,
+    pub away: Away,
     /// `obj+156` of each object loaded by the streamer: the square of the
     /// distance it was loaded at (0 for one made loaded, as the
     /// constructor leaves it).
@@ -285,12 +287,59 @@ pub struct Streamer {
     pub to_sit: Vec<u32>,
 }
 
+/// The objects not loaded. A new world has thousands of them, and what
+/// looks for one by its number (the addons' functions, each call) goes
+/// through the numbers only.
+#[derive(Debug, Default, Clone)]
+pub struct Away {
+    ids: Vec<u32>,
+    objects: Vec<Box<Object>>,
+}
+
+impl Away {
+    pub fn push(&mut self, object: Object) {
+        self.ids.push(object.id as u32);
+        self.objects.push(Box::new(object));
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Object> {
+        self.objects.iter().map(|o| &**o)
+    }
+
+    fn position(&self, id: u32) -> Option<usize> {
+        self.ids.iter().position(|i| *i == id)
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Object> {
+        self.position(id).map(|at| &*self.objects[at])
+    }
+
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut Object> {
+        self.position(id).map(|at| &mut *self.objects[at])
+    }
+
+    /// Takes one out; the others keep their order.
+    pub fn take(&mut self, id: u32) -> Option<Object> {
+        let at = self.position(id)?;
+        self.ids.remove(at);
+        Some(*self.objects.remove(at))
+    }
+}
+
 /// A batch being loaded: since which tick, its vehicles and its objects.
 #[derive(Debug, Clone, Default)]
 pub struct Pending {
     pub since: u32,
     pub vehicles: Vec<u32>,
-    pub objects: Vec<sw_proto::object::Object>,
+    pub objects: Vec<Object>,
 }
 
 impl Streamer {
@@ -778,6 +827,19 @@ mod tests {
 
     fn active(records: &[Record]) -> Vec<usize> {
         (0..records.len()).filter(|&i| matches!(records[i].stage, Stage::Active | Stage::Unloading)).collect()
+    }
+
+    #[test]
+    fn what_is_not_loaded_is_found_by_its_number() {
+        let mut away = Away::default();
+        for id in [7, 3, 9] {
+            away.push(Object::new(id, sw_proto::object::Body::Other(2), [0.0; 16]));
+        }
+        assert_eq!(away.take(3).map(|o| o.id), Some(3));
+        assert!(away.take(3).is_none() && away.get(3).is_none());
+        away.get_mut(9).unwrap().transform[12] = 5.0;
+        assert_eq!(away.iter().map(|o| (o.id, o.position()[0])).collect::<Vec<_>>(), [(7, 0.0), (9, 5.0)], "in their order");
+        assert_eq!((away.len(), away.is_empty()), (2, false));
     }
 
     #[test]

@@ -71,7 +71,8 @@ impl Sessions {
     /// One tick of the tile streamer (`crate::tiles`): the players in the
     /// game and where they are, what clients are told of it; what the
     /// active tiles' doors moved of the ground put where it now is; the
-    /// tiles let go kept in the world, the newly discovered too.
+    /// tiles let go kept in the world, the newly discovered too, and the
+    /// records made for the open sea.
     pub(super) fn tiles_step(&mut self) {
         if self.tiles.is_none() {
             return;
@@ -100,6 +101,8 @@ impl Sessions {
         let moved = tiles.take_moved();
         let let_go = tiles.take_let_go();
         let ground = tiles.take_ground_changes();
+        let made = tiles.take_made();
+        let activated = tiles.take_activated();
         if let Some(physics) = &mut self.physics {
             for ((x, y), offsets) in moved {
                 physics.place_ground_pieces(x, y, &offsets);
@@ -136,10 +139,13 @@ impl Sessions {
             }
         }
         if let Some(world) = &mut self.world {
-            world.add_discovered(&found);
+            world.add_met(&found, &made);
             for ((x, y), data) in let_go {
                 world.set_tile_state(x, y, data);
             }
+        }
+        for (x, y) in activated {
+            self.put_tile_vehicles(x, y);
         }
         if added + removed > 0 {
             self.info(format!("tiles: {added} wanted, {removed} no longer"));

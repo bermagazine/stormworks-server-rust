@@ -1,20 +1,20 @@
 //! The world a joining client is given.
 //!
-//! The server has no world of its own making yet: it reads no tiles, islands
-//! or game data. What it can do is take the world the original server
-//! described to a client in a recording and describe it again to its own
-//! players. Everything in that description that is not about a player - the
-//! map, the tiles, trees, environment, settings, time - goes out as recorded;
-//! the players in it are the server's own.
-//!
-//! Nothing in this world moves: it is the state at the moment of the
-//! recording, with no simulation behind it.
+//! It is a list of events in the original's order, and comes from one of two
+//! places. A new world is made from the game's files and the configuration's
+//! seed ([`crate::generate`]). Or it is the world the original server
+//! described to a client in a recording, described again: everything in it
+//! that is not about a player - the map, the tiles, trees, environment,
+//! settings, time - goes out as recorded, and what the recording has standing
+//! in it is in the state of that moment. The players are the server's own
+//! either way.
 
 use sw_core::hash::HashMap;
+use sw_core::worldgen::StaticVehicle;
 use sw_script::addon::TileInventory;
 
 use sw_proto::object::Body;
-use sw_proto::world::GameSettings;
+use sw_proto::world::{GameSettings, MapTile};
 use sw_proto::{
     EncodeError, Event, Message, Object, Pool, PoolItem, Reader, ServerHandshake, SetVehicleData, Transform,
 };
@@ -95,6 +95,12 @@ pub struct World {
     /// recorded vehicles'.
     vehicle_counter: u32,
     group_counter: u32,
+    /// The objects that lie about a new world, for the streamer to load
+    /// ([`World::take_objects`]); a recorded one has those of its contents.
+    objects: Vec<Object>,
+    /// The vehicles the game puts on a tile as it loads it, by tile, for a
+    /// new world.
+    tile_vehicles: HashMap<(i32, i32), Vec<StaticVehicle>>,
     /// See [`World::researched`].
     researched: Vec<String>,
 }
@@ -286,8 +292,76 @@ impl World {
             unloaded: Vec::new(),
             vehicle_counter,
             group_counter,
+            objects: Vec::new(),
+            tile_vehicles: HashMap::default(),
             researched: Vec::new(),
         })
+    }
+
+    /// A new world (see [`crate::generate`]): `events` are what a joining
+    /// client is told, in the original's order without the two about players
+    /// - `spawn_player` goes after the money (98), the notice that somebody
+    /// joined after the islands (67), as in the original's list.
+    pub(crate) fn new(
+        handshake: ServerHandshake,
+        events: Vec<PoolItem>,
+        spawn_position: [f64; 3],
+        objects: Vec<Object>,
+        tile_vehicles: HashMap<(i32, i32), Vec<StaticVehicle>>,
+    ) -> World {
+        let mut slots = Vec::with_capacity(events.len() + 2);
+        for item in events {
+            let after = match item.type_id {
+                98 => Some(Slot::Players),
+                67 => Some(Slot::JoinNotice),
+                _ => None,
+            };
+            slots.push(Slot::Recorded(item));
+            slots.extend(after);
+        }
+        World {
+            handshake,
+            slots,
+            spawn_position,
+            next_object_id: objects.iter().map(|o| o.id).max().unwrap_or(0) + 1,
+            tile_states: HashMap::default(),
+            tile_inventory: HashMap::default(),
+            own_tile_states: Default::default(),
+            contents: Contents::default(),
+            characters_generated: false,
+            spawned: Vec::new(),
+            unloaded: Vec::new(),
+            vehicle_counter: 0,
+            group_counter: 0,
+            objects,
+            tile_vehicles,
+            researched: Vec::new(),
+        }
+    }
+
+    /// The objects that lie about a new world, given out once: the streamer
+    /// has them from then on.
+    pub fn take_objects(&mut self) -> Vec<Object> {
+        std::mem::take(&mut self.objects)
+    }
+
+    /// The same, to look at.
+    pub fn objects(&self) -> &[Object] {
+        &self.objects
+    }
+
+    /// The vehicles the game puts on a tile as it loads it, where they stand
+    /// in the world.
+    pub fn tile_vehicles(&self, x: i32, y: i32) -> &[StaticVehicle] {
+        self.tile_vehicles.get(&(x, y)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The names of all of them, each once, in order.
+    pub fn tile_vehicle_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tile_vehicles.values().flatten().map(|v| v.name.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     /// What stands in the recorded world - vehicles and objects with where
@@ -797,6 +871,11 @@ impl World {
         self.handshake.seed
     }
 
+    /// The DLCs of the server a recorded world is of (`server_dlc_flags`).
+    pub fn recorded_dlc(&self) -> u32 {
+        self.handshake.dlc_flags
+    }
+
     pub fn spawn_position(&self) -> [f64; 3] {
         self.spawn_position
     }
@@ -844,11 +923,25 @@ impl World {
         out
     }
 
-    /// Tiles discovered since: those who join from now on find them on
-    /// their map (event 72, as the original builds it from its
-    /// `discovered_tiles`).
-    pub fn add_discovered(&mut self, tiles: &[(i32, i32)]) {
-        if tiles.is_empty() {
+    /// Tiles discovered since, and the records made for tiles of the open
+    /// sea (world, tile: `sub_1404D60C0`): those who join from now on are
+    /// told of them, as `sub_1406EC5A0` makes its events of its records.
+    /// Event 72 has the discovered ones of the first world only (its grid's
+    /// `+312`), and of the moon's records the middle 32 by 32. A record of
+    /// the open sea has no name and is the last of its world, there and
+    /// among the `init_tile` (68).
+    pub fn add_met(&mut self, discovered: &[(i32, i32)], sea: &[(usize, i32, i32)]) {
+        // The second world's grid begins at 152 (`crate::tiles`).
+        let second = |x: i32| x >= 152;
+        for &(w, x, y) in sea {
+            let Ok(item) = (Event::InitTile { x, y, name: Vec::new(), flag: false }).to_item() else { continue };
+            let of_it = |slot: &Slot| matches!(slot, Slot::Recorded(i) if i.type_id == 68 && (w == 1 || !Reader::new(&i.body).i32().is_some_and(second)));
+            let Some(last) = self.slots.iter().rposition(of_it) else { continue };
+            self.slots.insert(last + 1, Slot::Recorded(item));
+        }
+        let discovered: Vec<(i32, i32)> = discovered.iter().copied().filter(|(x, _)| !second(*x)).collect();
+        let sea: Vec<(usize, i32, i32)> = sea.iter().copied().filter(|(w, x, y)| *w == 0 || ((184..216).contains(x) && (-16..16).contains(y))).collect();
+        if discovered.is_empty() && sea.is_empty() {
             return;
         }
         for slot in &mut self.slots {
@@ -856,18 +949,19 @@ impl World {
             if item.type_id != 72 {
                 continue;
             }
-            let Some(Event::InitialiseMapData { tiles: map, mut discovered }) = Event::decode_body(72, &mut Reader::new(&item.body)) else { continue };
-            let mut changed = false;
-            for &(x, y) in tiles {
-                if !discovered.contains(&[x, y]) {
-                    discovered.push([x, y]);
-                    changed = true;
+            let Some(Event::InitialiseMapData { tiles: mut map, discovered: mut seen }) = Event::decode_body(72, &mut Reader::new(&item.body)) else { continue };
+            for &(x, y) in &discovered {
+                if !seen.contains(&[x, y]) {
+                    seen.push([x, y]);
                 }
             }
-            if changed {
-                if let Ok(new) = (Event::InitialiseMapData { tiles: map, discovered }).to_item() {
-                    *item = new;
-                }
+            for &(w, x, y) in &sea {
+                let at = if w == 0 { map.iter().rposition(|t| t.world == 0).map_or(0, |i| i + 1) } else { map.len() };
+                // `+16`: the middle tile of its world.
+                map.insert(at, MapTile { world: w as u32, x, y, qword_10: [0, 200][w], ..MapTile::default() });
+            }
+            if let Ok(new) = (Event::InitialiseMapData { tiles: map, discovered: seen }).to_item() {
+                *item = new;
             }
         }
     }
@@ -876,12 +970,12 @@ impl World {
     pub fn summary(&self) -> String {
         let [x, y, z] = self.spawn_position;
         format!(
-            "seed {}, {} recorded event(s) of world data, the state of {} tile(s), {} vehicle(s) and {} object(s), players spawn at ({x:.1}, {y:.1}, {z:.1}), next object id {}",
+            "seed {}, {} event(s) of world data, the state of {} tile(s), {} vehicle(s) and {} object(s), players spawn at ({x:.1}, {y:.1}, {z:.1}), next object id {}",
             self.handshake.seed,
             self.recorded_events(),
             self.tile_states.len(),
             self.contents.vehicles,
-            self.contents.objects,
+            self.contents.objects + self.objects.len(),
             self.next_object_id
         )
     }
@@ -1491,7 +1585,7 @@ pub(crate) mod tests {
         assert_eq!(world.recorded_events(), 7);
         assert_eq!(
             world.summary(),
-            "seed 29718, 7 recorded event(s) of world data, the state of 2 tile(s), \
+            "seed 29718, 7 event(s) of world data, the state of 2 tile(s), \
              0 vehicle(s) and 0 object(s), players spawn at (-56.5, 25.0, -0.5), next object id 3133"
         );
         assert!(world.contents().is_empty());
@@ -1565,10 +1659,29 @@ pub(crate) mod tests {
         // Discovered: the map's and those revealed; more told to who joins
         // later, each once.
         assert_eq!(world.discovered_tiles(), [(0, 0), (1, 2)]);
-        world.add_discovered(&[(1, 2), (-3, 4)]);
+        world.add_met(&[(1, 2), (-3, 4), (200, 0)], &[]);
         let told = Event::decode_body(72, &mut Reader::new(world.recorded(72).unwrap()));
         let Some(Event::InitialiseMapData { discovered, .. }) = told else { panic!("got {told:?}") };
-        assert_eq!(discovered, [[1, 2], [-3, 4]]);
+        assert_eq!(discovered, [[1, 2], [-3, 4]], "not the moon's");
+    }
+
+    /// The records of the open sea's tiles a player came near are told to
+    /// who joins later: nameless, the last of their world.
+    #[test]
+    fn tiles_of_the_open_sea_that_were_wanted_are_told_later() {
+        let mut world = sample();
+        let moon = Event::InitTile { x: 185, y: 0, name: b"data/tiles/moon_surface_0_0.xml".to_vec(), flag: false };
+        let at = world.slots.iter().position(|s| matches!(s, Slot::Recorded(i) if i.type_id == 68)).unwrap();
+        world.slots.insert(at + 1, Slot::Recorded(moon.to_item().unwrap()));
+        let tile = |world: u32, x: i32| MapTile { world, x, name: b"data/tiles/t.xml".to_vec(), ..Default::default() };
+        let map = Event::InitialiseMapData { tiles: vec![tile(0, 0), tile(1, 185)], discovered: Vec::new() };
+        world.slots.push(Slot::Recorded(map.to_item().unwrap()));
+        world.add_met(&[(3, 4)], &[(0, 3, 4), (0, 3, 5), (1, 152, -3), (1, 215, 15)]);
+        let told: Vec<_> = world.tiles().into_iter().map(|(x, y, name)| (x, y, name.len())).collect();
+        assert_eq!(told, [(0, 0, 23), (3, 4, 0), (3, 5, 0), (185, 0, 31), (152, -3, 0), (215, 15, 0)]);
+        let Some(Event::InitialiseMapData { tiles, discovered }) = Event::decode_body(72, &mut Reader::new(world.recorded(72).unwrap())) else { panic!() };
+        assert_eq!(tiles.iter().map(|t| (t.world, t.x, t.y, t.qword_10)).collect::<Vec<_>>(), [(0, 0, 0, 0), (0, 3, 4, 0), (0, 3, 5, 0), (1, 185, 0, 0), (1, 215, 15, 200)]);
+        assert_eq!(discovered, [[3, 4]]);
     }
 
     /// A joining client is told the tiles the server has loaded where the

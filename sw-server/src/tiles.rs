@@ -203,6 +203,12 @@ pub struct Tiles {
     /// original's is the process's one `rand`, which much else draws from
     /// too; this one is the tiles' own, seeded as MSVC's (1).
     rand: sw_core::fish::Lcg,
+    /// The records made since last asked for wanted tiles of the open sea:
+    /// world, tile ([`Tiles::take_made`]).
+    made: Vec<(usize, i32, i32)>,
+    /// The tiles activated since last asked: their static vehicles are put
+    /// there then ([`Tiles::take_activated`]).
+    activated: Vec<(i32, i32)>,
     /// The tiles let go since last asked, with the state they were left in.
     let_go: Vec<((i32, i32), Vec<u8>)>,
     /// Collision that moved since last asked, by tile.
@@ -253,8 +259,9 @@ impl Tiles {
         // The ocean's first wind (0, 5), as sub_1404EEB40 sets it.
         let mut t = Tiles { rom, season, counter: 0, wind: [0.0, 5.0], rand: sw_core::fish::Lcg(1), ..Tiles::default() };
         for (x, y, name) in tiles {
-            let w = world_of(x);
-            if on_grid(w, x, y) && !t.worlds[w].at.contains_key(&(x, y)) {
+            // By the grid, not `world_of`: the second one's begins at 152.
+            let Some(w) = (0..2).find(|&w| on_grid(w, x, y)) else { continue };
+            if !t.worlds[w].at.contains_key(&(x, y)) {
                 t.worlds[w].add(x, y, name);
             }
         }
@@ -445,7 +452,10 @@ impl Tiles {
         let g = &mut self.worlds[w];
         let r = match g.at.get(&(x, y)) {
             Some(&r) => r,
-            None => g.add(x, y, String::new()),
+            None => {
+                self.made.push((w, x, y));
+                g.add(x, y, String::new())
+            }
         };
         g.wanted.push(r);
         g.records[r].wanted = true;
@@ -561,6 +571,7 @@ impl Tiles {
         let rec = &mut self.worlds[w].records[r];
         rec.stage = Stage::Active;
         let (x, y) = (rec.x, rec.y);
+        self.activated.push((x, y));
         let Some(scene) = rec.scene.as_mut() else { return };
         let (left, ours) = self.left.get(&(x, y)).map_or((&[][..], false), |(d, o)| (d.as_slice(), *o));
         let taken = match scene.restore(left) {
@@ -695,6 +706,17 @@ impl Tiles {
             None => self.read(x, y).and_then(|scene| scene.workbench(name)),
         };
         Some(found.and_then(|w| w.beside).unwrap_or([1.0, 0.0, 0.0]))
+    }
+
+    /// The records made for tiles of the open sea since last asked (world,
+    /// tile), in that order: who joins later is told of them.
+    pub fn take_made(&mut self) -> Vec<(usize, i32, i32)> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// The tiles activated since last asked, in that order.
+    pub fn take_activated(&mut self) -> Vec<(i32, i32)> {
+        std::mem::take(&mut self.activated)
     }
 
     /// The collision meshes moved since last asked, by tile.
@@ -832,6 +854,10 @@ mod tests {
         // Revealed: all but the one discovered, each before its add_tile.
         let reveals = told.iter().filter(|t| matches!(t, Told::All(Event::RevealTile { .. }))).count();
         assert_eq!(reveals, 24);
+        // The open sea's got their records, which who joins later is told.
+        let made = tiles.take_made();
+        assert_eq!((made.len(), made[0]), (23, (0, -2, -2)));
+        assert!(!made.contains(&(0, 0, -1)) && tiles.take_made().is_empty());
         assert_eq!(told[0], Told::All(Event::RevealTile { x: -2, y: -2 }));
         assert_eq!(told[1], Told::All(Event::AddTile { x: -2, y: -2, flag: false }));
         assert!(!told.contains(&Told::All(Event::RevealTile { x: 0, y: 0 })));
@@ -949,6 +975,18 @@ mod tests {
         assert!(adds(&tiles.step(&bob, &[])).is_empty());
         bob[0].at = Some([560.0, 5.0, 0.0]);
         assert_eq!(adds(&tiles.step(&bob, &[])), [(3, -2), (3, -1), (3, 0), (3, 1), (3, 2)]);
+    }
+
+    /// The moon's grid begins at x 152: its first columns are its tiles
+    /// too, not records of the open sea.
+    #[test]
+    fn the_first_columns_of_the_moon_are_the_moons() {
+        let names = (-2..=2).map(|y| (155, y, "data/tiles/moon_surface_2_0.xml".to_owned()));
+        let mut tiles = Tiles::new(None, names, [], [], 0);
+        let told = tiles.step(&[player(2, [157_000.0, 80_005.0, 0.0])], &[]);
+        assert!(adds(&told).contains(&(155, 0)));
+        let made = tiles.take_made();
+        assert!(made.contains(&(1, 156, 0)) && made.iter().all(|(w, x, _)| *w == 1 && *x != 155), "{made:?}");
     }
 
     /// Without the game's files the tiles are still streamed: an active

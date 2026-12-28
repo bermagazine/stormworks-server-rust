@@ -1107,7 +1107,8 @@ impl World {
         }
     }
 
-    /// `m_linPos` as the last sub-step left it.
+    /// `m_linPos` as the last sub-step left it; 0 before the first one, as
+    /// the original's read-back (`J+288`) is made.
     pub fn slider_position(&self, joint: Joint) -> Option<f64> {
         let raw = self.joint(joint)?;
         Some(unsafe { ffi::swb_slider_position(raw) })
@@ -1746,6 +1747,33 @@ mod tests {
         }
         let v = world.state(carriage).unwrap().velocity[0];
         assert!((v + 2.5).abs() < 0.05, "{v}");
+    }
+
+    /// A slider made and not yet stepped reads 0, whatever its memory held:
+    /// Bullet's constructor leaves `m_linPos` as the heap gives it, here
+    /// mostly the 3 m of a slider just freed. An oil rig's clamp reads its
+    /// slider in the tick it makes it; a NaN there became its motor's
+    /// target and then the rod's place.
+    #[test]
+    fn a_new_slider_reads_nought_before_its_first_step() {
+        let mut world = World::new(180);
+        let base = world.add_compound(one_box([0.1; 3]), 0.0, None, Pose::at([0.0, 5.0, 0.0]), None, 0.8, 1);
+        let carriage = world.add_compound(one_box([0.2; 3]), 20.0, None, Pose::at([3.0, 5.0, 0.0]), None, 0.8, 2);
+        world.set_gravity(carriage, [0.0; 3]);
+        let mut wrong = Vec::new();
+        for _ in 0..200 {
+            let slider = world.add_slider(base, carriage, [Frame::at([0.0; 3]), Frame::at([0.0; 3])], true).unwrap();
+            let fresh = world.slider_position(slider).unwrap();
+            if fresh != 0.0 {
+                wrong.push(fresh);
+            }
+            world.activate(carriage);
+            world.step();
+            let stepped = world.slider_position(slider).unwrap();
+            assert!((stepped - 3.0).abs() < 1e-6, "{stepped}");
+            world.remove_joint(slider);
+        }
+        assert!(wrong.is_empty(), "{} of 200 new sliders read something else than 0: {:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
     }
 
     #[test]

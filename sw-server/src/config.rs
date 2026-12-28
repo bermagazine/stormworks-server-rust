@@ -71,6 +71,18 @@ impl Attr for i32 {
     }
 }
 
+impl Attr for u32 {
+    /// The seed is what the original reads of any text (`sub_14075F3F0`,
+    /// `_atoi64` at 0x14087F700): as much of its start as is a number, 0
+    /// for none, the low 32 bits of it.
+    fn parse(s: &str) -> Option<Self> {
+        Some(sw_core::tile_scene::atoi64(s) as u32)
+    }
+    fn format(&self) -> String {
+        self.to_string()
+    }
+}
+
 impl Attr for f32 {
     fn parse(s: &str) -> Option<Self> {
         s.trim().parse().ok()
@@ -154,7 +166,7 @@ scalars! {
     name: String = "Stormworks-Server".to_owned();
     // The original defaults this to `rand()`; `from_xml` and `load_or_create`
     // substitute a random value when the attribute is absent.
-    seed: i32 = 0;
+    seed: u32 = 0;
     save_name: String = "autosave_server".to_owned();
     max_players: i32 = 32;
     password: String = String::new();
@@ -292,7 +304,8 @@ pub(crate) fn starting_money(starting_currency: i32) -> u32 {
 
 impl ServerConfig {
     /// Parses a config document. Missing attributes keep their defaults;
-    /// present but malformed ones are an error rather than a silent default.
+    /// present but malformed ones are an error rather than a silent default
+    /// (but for the seed, where any text gives the original's world).
     pub fn from_xml(text: &str) -> Result<Self, ConfigError> {
         let doc = roxmltree::Document::parse(text).map_err(|e| ConfigError::Xml(e.to_string()))?;
         let root = doc.root_element();
@@ -485,12 +498,12 @@ pub fn event_flags(now: std::time::SystemTime) -> u32 {
 
 /// Stand-in for the original's `rand()` seed default: 0..=32767 (MSVC
 /// `RAND_MAX`), derived from the clock.
-fn random_seed() -> i32 {
+fn random_seed() -> u32 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
         .unwrap_or(0);
-    (nanos.wrapping_mul(0x9E37_79B9) >> 17) as i32
+    nanos.wrapping_mul(0x9E37_79B9) >> 17
 }
 
 #[cfg(test)]
@@ -651,6 +664,13 @@ mod tests {
             Err(ConfigError::BadValue { key: "sharks", .. })
         ));
         assert!(matches!(ServerConfig::from_xml("<other/>"), Err(ConfigError::WrongRoot(_))));
+    }
+
+    #[test]
+    fn any_text_is_a_seed() {
+        let seed = |text: &str| ServerConfig::from_xml(&format!(r#"<server_data seed="{text}"/>"#)).unwrap().seed;
+        assert_eq!(["7", " +7x", "4294967295", "-1", "5000000000", "12abc", "abc", ""].map(seed), [7, 7, u32::MAX, u32::MAX, 705_032_704, 12, 0, 0]);
+        assert_eq!(["99999999999999999999", "-99999999999999999999"].map(seed), [u32::MAX, 0], "the ends of 64 bits, cut to 32");
     }
 
     #[test]

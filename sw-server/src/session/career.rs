@@ -95,9 +95,9 @@ impl Sessions {
     /// The ammunition a vehicle is filled with as it is loaded, paid out of
     /// the money and cut to what the money buys
     /// ([`sw_core::logic::weapon::Weapons::pay_for_fill`]). Every vehicle
-    /// pays but those of an addon's component: `V+209` is 1 from the
-    /// constructor (`sub_1404A87F0`), what `server.spawnVehicle` spawns too,
-    /// and cleared by `sub_1405F84D0`. The money is told with the vehicle, by
+    /// pays but those of an addon's component and of a tile: `V+209` is 1
+    /// from the constructor (`sub_1404A87F0`), what `server.spawnVehicle`
+    /// spawns too, and cleared by `sub_1405F84D0` and `sub_1404D0840`. The money is told with the vehicle, by
     /// the event 98 after its `add_vehicle`.
     pub(super) fn pay_for_ammunition(&mut self, id: u32, state_file: bool) {
         // Before the first player the money of a new world is not set.
@@ -107,7 +107,7 @@ impl Sessions {
             return;
         }
         let before = self.money as i32;
-        let after = world.record_mut(id).map_or(before, |v| v.pay_for_ammunition(before, !v.record.mission, state_file));
+        let after = world.record_mut(id).map_or(before, |v| v.pay_for_ammunition(before, v.record.player_created, state_file));
         if after != before {
             let _ = self.set_currency(i64::from(after as u32), None);
         }
@@ -371,11 +371,11 @@ pub(super) mod tests {
     /// (`sub_140420BF0`).
     #[test]
     fn an_addons_vehicle_pays_for_its_ammunition_as_it_loads_and_its_component_does_not() {
-        for (mission, left) in [(false, 800), (true, 1000)] {
+        for (player_created, left) in [(true, 800), (false, 1000)] {
             let (mut s, _) = career(1000, |_| {});
             let text = built(&[("01_block", 0, "", [0, 0, 0], ""), ("launcher", 0, "", [1, 0, 0], "")], &[]);
             let definition = Definition::parse(&text, Some(&mut with_launcher())).unwrap();
-            let record = crate::vehicle::Record { mission, ..Default::default() };
+            let record = crate::vehicle::Record { player_created, ..Default::default() };
             let id = s.spawn_vehicles_with("armed", vec![definition], Transform::default(), &[record]).unwrap()[0];
             assert_eq!((s.return_workbench_vehicle(id), s.money), (Ok((0, None)), 1000));
             s.stream_now();
@@ -474,7 +474,7 @@ pub(super) mod tests {
         s.loose.iter_mut().find(|o| o.id == 900).unwrap().transform[12] = 90_000.0;
         pass(&mut s);
         assert!(s.streamer.away.iter().any(|o| o.id == 900) && !s.group_held(&[id]));
-        s.streamer.away.iter_mut().find(|o| o.id == 900).unwrap().transform[12] = 0.0;
+        s.streamer.away.get_mut(900).unwrap().transform[12] = 0.0;
         pass(&mut s);
         assert!(s.group_held(&[id]));
 

@@ -511,7 +511,7 @@ fn player_look_direction(look: [f32; 2]) -> [f32; 3] {
 }
 
 /// The place and rotation a matrix stands for (its scale is let go).
-fn transform_of(m: &Matrix) -> Transform {
+pub(super) fn transform_of(m: &Matrix) -> Transform {
     let column = |c: usize| {
         let v = [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
         let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -590,7 +590,7 @@ fn settings(cfg: &ServerConfig) -> Vec<(&'static str, Setting)> {
 
 /// The records of the vehicles an addon's vehicle component spawns
 /// (`sub_1404D7C80` case 3, `sub_1405A3F60`): every one is the mission's
-/// (`+216`), with the component's editable (`+214`), invulnerable (`+215`)
+/// (`+216`) and no player's (`+209`), with the component's editable (`+214`), invulnerable (`+215`)
 /// and show-on-map (`+208`) flags; only the first gets the component's
 /// tags (`+288`) and, when the component has one, the vehicle transponder
 /// (`V+328`, sending).
@@ -599,9 +599,11 @@ fn component_records(component: &Component, count: usize) -> Vec<crate::vehicle:
     (0..count)
         .map(|k| crate::vehicle::Record {
             on_map,
+            player_created: false,
             editable,
             invulnerable,
             mission: true,
+            render: true,
             tags_full: if k == 0 { component.name.clone() } else { String::new() },
             bounds: component.bounds,
             transponder: (k == 0 && transponder).then_some(true),
@@ -1902,12 +1904,12 @@ impl Host for Game<'_> {
             .filter_map(|p| p.character.as_ref())
             .chain(s.departed.iter().map(|(_, c)| c))
             .chain(&s.loose)
-            .chain(&s.streamer.away)
             .chain(s.streamer.loading.iter().flat_map(|p| &p.objects))
-            .find(|o| o.id as u32 == object_id)?;
+            .find(|o| o.id as u32 == object_id)
+            .or_else(|| s.streamer.away.get(object_id))?;
         // Loaded (`obj+0 == 4`): every one but those the streamer keeps
         // away or is loading.
-        let simulating = !s.streamer.away.iter().chain(s.streamer.loading.iter().flat_map(|p| &p.objects)).any(|o| o.id as u32 == object_id);
+        let simulating = s.streamer.away.get(object_id).is_none() && !s.streamer.loading.iter().flat_map(|p| &p.objects).any(|o| o.id as u32 == object_id);
         // What the constructor (`sub_140443120`) leaves an object without
         // a character's or creature's block of its own.
         let mut data = ObjectData {
@@ -1951,8 +1953,7 @@ impl Host for Game<'_> {
         // One not loaded (state 0) goes without a word at the end of the
         // manager's tick (`sub_1404E45B0`: `+4`, or `+5` with state 0),
         // whether at once or not; one being loaded is loaded first.
-        if let Some(i) = self.s.streamer.away.iter().position(|o| o.id as u32 == object_id) {
-            self.s.streamer.away.remove(i);
+        if self.s.streamer.away.take(object_id).is_some() {
             self.s.object_removed(object_id);
             if let Some(h) = self.s.addons.as_mut() {
                 h.state.object_names.remove(&object_id);
@@ -1983,7 +1984,8 @@ impl Host for Game<'_> {
     fn set_object_pos(&mut self, object_id: u32, at: [f64; 3]) -> bool {
         // One not loaded is where it is put, untold (UNVERIFIED: whether
         // the original puts it into the tree again there).
-        if let Some(object) = self.s.streamer.away.iter_mut().chain(self.s.streamer.loading.iter_mut().flat_map(|p| p.objects.iter_mut())).find(|o| o.id as u32 == object_id) {
+        let crate::streamer::Streamer { away, loading, .. } = &mut self.s.streamer;
+        if let Some(object) = away.get_mut(object_id).or_else(|| loading.iter_mut().flat_map(|p| p.objects.iter_mut()).find(|o| o.id as u32 == object_id)) {
             object.transform[12..15].copy_from_slice(&at);
             return true;
         }
@@ -2242,7 +2244,8 @@ impl Host for Game<'_> {
             // with.
             5 => {
                 let s = &mut *self.s;
-                let fire = s.loose.iter_mut().chain(s.streamer.away.iter_mut()).chain(s.streamer.loading.iter_mut().flat_map(|p| p.objects.iter_mut())).find(|o| o.id as u32 == object_id);
+                let crate::streamer::Streamer { away, loading, .. } = &mut s.streamer;
+                let fire = s.loose.iter_mut().chain(loading.iter_mut().flat_map(|p| p.objects.iter_mut())).find(|o| o.id as u32 == object_id).or_else(|| away.get_mut(object_id));
                 if let Some(fire) = fire {
                     fire.fire_vehicle_parent_id = vehicle_id as i32;
                 }
@@ -2526,11 +2529,10 @@ impl Host for Game<'_> {
     }
 
     fn clean_vehicles(&mut self) {
-        // `sub_1405ABBB0`: every record with `V+209 player_created` (1 when
+        // `sub_140600110`: every record with `V+209 player_created` (1 when
         // made, 0 for an addon component's vehicle and the map's) goes,
-        // with `onVehicleDespawn(id, -1)`. Here: every record not an
-        // addon component's.
-        let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| !v.record.mission).map(|v| v.id).collect());
+        // with `onVehicleDespawn(id, -1)`.
+        let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| v.record.player_created).map(|v| v.id).collect());
         ids.sort_unstable();
         for id in ids {
             self.s.despawn_vehicle(id);
@@ -2958,20 +2960,21 @@ impl Sessions {
             .filter_map(|p| p.character.as_ref())
             .chain(self.departed.iter().map(|(_, c)| c))
             .chain(&self.loose)
-            .chain(&self.streamer.away)
             .chain(self.streamer.loading.iter().flat_map(|p| &p.objects))
             .find(|o| o.id as u32 == object_id)
+            .or_else(|| self.streamer.away.get(object_id))
     }
 
     fn object_mut(&mut self, object_id: u32) -> Option<&mut Object> {
+        let crate::streamer::Streamer { away, loading, .. } = &mut self.streamer;
         self.peers
             .iter_mut()
             .filter_map(|p| p.character.as_mut())
             .chain(self.departed.iter_mut().map(|(_, c)| c))
             .chain(self.loose.iter_mut())
-            .chain(self.streamer.away.iter_mut())
-            .chain(self.streamer.loading.iter_mut().flat_map(|p| p.objects.iter_mut()))
+            .chain(loading.iter_mut().flat_map(|p| p.objects.iter_mut()))
             .find(|o| o.id as u32 == object_id)
+            .or_else(|| away.get_mut(object_id))
     }
 
     /// The admin functions of addons (`sub_140173580` kick, `sub_1401737A0`
@@ -3824,6 +3827,7 @@ mod tests {
         assert_eq!(addon.global("boat_ok"), Some(Boolean(true)));
         let v = s.world.as_ref().unwrap().records().find(|v| i64::from(v.id) == vehicle).unwrap();
         assert_eq!((v.record.editable, v.record.invulnerable, v.record.on_map, v.record.mission, v.record.tags_full.as_str()), (false, true, true, true, "boat,mission"));
+        assert!(!v.record.player_created && !v.data().player_created);
         assert_eq!(v.transform.pos, [100.0, 2.0, 300.0]);
         let added = items.iter().filter(|i| i.type_id == 43).find_map(|i| match Event::decode_body(43, &mut sw_proto::Reader::new(&i.body)) {
             Some(Event::AddVehicle(a)) if i64::from(a.vehicle_id) == vehicle => Some(a),

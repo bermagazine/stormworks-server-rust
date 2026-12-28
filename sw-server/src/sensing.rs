@@ -705,12 +705,16 @@ mod tests {
     /// radar's own or the plate's hides nothing, another vehicle's does.
     #[test]
     fn a_wheels_ghost_hides_only_what_is_behind_another_vehicle() {
+        if !sw_core::space::backend::BULLET_BUILT {
+            return; // Only Bullet has ghosts.
+        }
         let rom = floored("radar-ghost", 10.0);
         let mut catalog = signal_catalog();
         let radar = "<c d=\"radar_advanced\"><o r=\"1,0,0,0,1,0,0,0,1\" m_fov_x=\"0.25\" m_fov_y=\"0.25\" m_sweep_mode=\"0\"><vp y=\"1\"/></o></c>";
         let mut seen = Vec::new();
         for owner in [None, Some(1), Some(2), Some(3)] {
-            let mut physics = Physics::new(Some(rom.clone()), vec![(0, 0, "data/tiles/yard.xml".to_owned())]);
+            let new = || Physics::new(Some(rom.clone()), vec![(0, 0, "data/tiles/yard.xml".to_owned())]);
+            let mut physics = sw_core::space::with_backend(sw_core::space::Backend::Bullet, new);
             let mut vehicles = vec![
                 vehicle(&mut catalog, 1, [0.0, 20.0, 0.0], true, radar),
                 vehicle(&mut catalog, 2, [0.0, 10.5, 40.0], false, ""),

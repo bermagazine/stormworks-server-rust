@@ -105,6 +105,7 @@ mod rods;
 mod workbench;
 mod players;
 mod streamer;
+mod tile_vehicles;
 mod weapons;
 mod edit_vehicle;
 mod voice;
@@ -503,6 +504,9 @@ pub struct Sessions {
     /// Which of the vehicles spawned are loaded, as the original's vehicle
     /// manager decides it; see [`crate::streamer`] and `session::streamer`.
     streamer: crate::streamer::Streamer,
+    /// The static vehicles of a new world's tiles, by name, read before
+    /// the world starts (`tile_vehicles`).
+    tile_definitions: HashMap<String, Vec<Definition>>,
     /// What the players hold down, and who sits in which seat; see
     /// [`crate::seat`].
     seats: crate::seat::Seats,
@@ -1043,6 +1047,11 @@ impl Sessions {
         self.wildlife_from_world();
         self.minerals_from_world();
         self.nature_from_world();
+        // The objects a new world is strewn with: none is loaded, the
+        // streamer finds them about the players.
+        for object in self.world.as_mut().map_or_else(Vec::new, World::take_objects) {
+            self.add_away(object);
+        }
         self.research_from_world();
         self.make_tiles(None);
     }
@@ -2014,14 +2023,16 @@ impl Sessions {
         }
         // Only records with `on_map` (`V+208`) are on the map
         // (`sub_1404E45B0`); one taken off it is removed (event 56).
-        let vehicles: Vec<(u32, Event, Event, bool)> = world.records().map(|v| (v.id, v.on_map(), v.map_place(), v.record.on_map)).collect();
+        let vehicles: Vec<(u32, Option<(Event, Event)>)> = world.records().map(|v| (v.id, v.record.on_map.then(|| (v.on_map(), v.map_place())))).collect();
         for p in self.peers.iter_mut().filter(|p| p.state == PeerState::Loaded && p.update_at.is_some()) {
-            for (id, added, place, shown) in &vehicles {
-                if !*shown {
+            for (id, shown) in &vehicles {
+                let Some((added, place)) = shown else {
                     if p.map_vehicles.remove(id) {
                         send_event(p, &Event::RemoveMapVehicle { vehicle_id: *id }, &mut self.log);
                     }
-                } else if p.map_vehicles.insert(*id) {
+                    continue;
+                };
+                if p.map_vehicles.insert(*id) {
                     send_event(p, added, &mut self.log);
                 } else if places {
                     send_event(p, place, &mut self.log);
@@ -2041,19 +2052,22 @@ impl Sessions {
             self.game_date = GameDate::from_recorded(world.recorded(88));
         }
         self.make_tiles(rom.map(std::path::Path::to_path_buf));
+        self.read_tile_vehicles(rom);
         let tile_files = self.world.as_ref().map_or_else(Vec::new, World::tiles);
         let mut purchasable: sw_core::hash::HashSet<(i32, i32)> = Default::default();
         let mut tile_purchase_costs = HashMap::default();
+        // Many tiles have the same file (the sea's and the moon's).
+        let mut read: HashMap<String, ((bool, Option<u32>), (f32, i32))> = HashMap::default();
         self.tile_facts.clear();
-        for (x, y, name) in tile_files {
-            let bytes = rom.and_then(|rom| std::fs::read(rom.join(&name)).ok());
-            if let Some(facts) = bytes.as_deref().map(tile_facts).filter(|f| *f != (-6.0, 0)) {
+        // The open sea's have no file and cannot be bought (`+204`, 0).
+        for (x, y, name) in tile_files.into_iter().filter(|(_, _, name)| !name.is_empty()) {
+            let ((can_buy, cost), facts) = *read.entry(name).or_insert_with_key(|name| match rom.and_then(|rom| std::fs::read(rom.join(name)).ok()) {
+                Some(bytes) => (tile_purchase_info(&bytes).unwrap_or((false, None)), tile_facts(&bytes)),
+                None => ((true, None), (-6.0, 0)),
+            });
+            if facts != (-6.0, 0) {
                 self.tile_facts.insert((x, y), facts);
             }
-            let (can_buy, cost) = match bytes.as_deref() {
-                Some(bytes) => tile_purchase_info(bytes).unwrap_or((false, None)),
-                None => (true, None),
-            };
             if !can_buy {
                 continue;
             }
@@ -2454,7 +2468,7 @@ impl Sessions {
             ),
             (None, None) => {
                 let reply = ServerHandshake {
-                    seed: cfg.seed.max(0) as u32,
+                    seed: cfg.seed,
                     peer_id: peer_id as u32,
                     max_players,
                     dlc_flags,
@@ -3330,7 +3344,12 @@ impl Sessions {
     /// The same, the records of the vehicles set as `records` has them in
     /// their order (an addon's component, `sub_1404D7C80` case 3) before
     /// anybody is told; those past its end keep the default.
-    pub fn spawn_vehicles_with(&mut self, name: &str, mut definitions: Vec<Definition>, transform: Transform, records: &[crate::vehicle::Record]) -> Option<Vec<u32>> {
+    pub fn spawn_vehicles_with(&mut self, name: &str, definitions: Vec<Definition>, transform: Transform, records: &[crate::vehicle::Record]) -> Option<Vec<u32>> {
+        self.put_vehicles(name, definitions, transform, records, true)
+    }
+
+    /// The same; the log hears of it only when `told`.
+    fn put_vehicles(&mut self, name: &str, mut definitions: Vec<Definition>, transform: Transform, records: &[crate::vehicle::Record], told: bool) -> Option<Vec<u32>> {
         if definitions.is_empty() {
             return None;
         }
@@ -3350,8 +3369,8 @@ impl Sessions {
                 }
             }
         }
-        let verbose = count <= VERBOSE_SPAWN;
-        if !verbose {
+        let verbose = told && count <= VERBOSE_SPAWN;
+        if told && !verbose {
             let world = self.world.as_ref()?;
             let ours = |v: &&crate::vehicle::Vehicle| ids.binary_search(&v.id).is_ok();
             let (bodies, components, mass) =
@@ -3672,13 +3691,12 @@ impl Sessions {
                 }
                 None
             }
-            // clear_all_vehicles (case 0x21): only the records with `V+209
-            // player_created` go (1 when a player made it, 0 for an addon
-            // component's vehicle, decompile line 893797), with
-            // `onVehicleDespawn(id, -1)`; here every record not an addon
-            // component's, as `server.cleanVehicles`.
+            // clear_all_vehicles (`sub_1406EF370` case 0x21): only the
+            // records with `V+209 player_created` go (0 for an addon
+            // component's vehicle and a tile's own), with
+            // `onVehicleDespawn(id, -1)`, as `server.cleanVehicles`.
             33 if allowed => {
-                let ids: Vec<u32> = self.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| !v.record.mission).map(|v| v.id).collect());
+                let ids: Vec<u32> = self.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| v.record.player_created).map(|v| v.id).collect());
                 for id in &ids {
                     self.despawn_vehicle(*id);
                 }
@@ -5104,6 +5122,51 @@ mod tests {
         update.events.events().expect("only ported event types")
     }
 
+    /// A world made of the game's files: what lies on a tile is told to a
+    /// player when the streamer finds it, and the tile's own vehicle put
+    /// there as the tile is activated, once.
+    #[test]
+    fn a_new_worlds_objects_and_vehicles_come_to_the_player() {
+        let rom = crate::generate::tests::small_game("session");
+        let cfg = ServerConfig { seed: 7, max_players: 8, ..ServerConfig::default() };
+        let world = crate::generate::generate(&rom, &crate::generate::Plan::of(&cfg, 0)).unwrap();
+        let mut s = Sessions::new();
+        s.set_definitions(Catalog::new(rom.join("data").join("definitions")));
+        s.set_world(world);
+        s.set_game(Some(rom.as_path()), false, 30);
+        let strewn = s.streamer.away.len();
+        assert!(strewn > 1);
+        assert_eq!(s.purchasable.len(), 2);
+        join(&mut s, &cfg, 5, 42);
+        tick(&mut s, &cfg, 5, 42, &[Message::SetLoaded, request(5, vec![])]);
+        assert_eq!(s.peer(5).unwrap().character().unwrap().position(), [5.0, 24.0, -7.0], "at the start tile's marker");
+        let mut told = Vec::new();
+        for _ in 0..200 {
+            for out in tick(&mut s, &cfg, 5, 42, &[request(5, vec![])]) {
+                for m in &out.messages {
+                    if let Message::Update(u) = m {
+                        told.extend(event_list(u));
+                    }
+                }
+            }
+        }
+        let beds: Vec<_> = told.iter().filter_map(|e| if let Event::AddVehicle(v) = e { Some(v) } else { None }).collect();
+        let [bed] = beds[..] else { panic!("{} vehicle(s)", beds.len()) };
+        assert_eq!((bed.vehicle_id, bed.group_id, bed.map_code, bed.is_static, bed.structure), (1, 1, 0, true, true));
+        assert!(!bed.is_render_vehicle && bed.is_first_spawn && !bed.is_editable && !bed.is_invulnerable);
+        assert!(s.loose.iter().any(|o| o.id == 1));
+        assert_eq!(s.loose.len() + s.streamer.away.len(), strewn);
+        // Activated once more, the tile has its vehicle already.
+        s.put_tile_vehicles(0, 0);
+        assert_eq!(s.world().unwrap().records().count(), 1);
+        // It is no player's: "clear all vehicles" leaves it.
+        assert!(!s.world().unwrap().record(1).unwrap().data().player_created);
+        tick(&mut s, &cfg, 5, 42, &[request(5, vec![Request::Other { type_id: 33, body: Vec::new() }])]);
+        assert!(texts(&mut s).iter().any(|l| l.ends_with("cleared all vehicles: 0 taken out")));
+        assert_eq!(s.world().unwrap().records().count(), 1);
+        std::fs::remove_dir_all(&rom).unwrap();
+    }
+
     #[test]
     fn a_player_who_loads_is_given_the_world_with_its_own_character() {
         let cfg = ServerConfig { max_players: 8, ..ServerConfig::default() };
@@ -5417,10 +5480,12 @@ mod tests {
         }));
         let flags: Vec<(&[u8], [bool; 3])> = players.iter().map(|p| (&p.name[..], p.flags)).collect();
         assert_eq!(flags, [(&b"alice"[..], [false, false, false]), (&b"bob"[..], [false, true, true])]);
+        // Among them the 24 tiles of the open sea about alice.
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::InitTile { name, .. } if name.is_empty())).count(), 24);
         assert_eq!(
             texts(&mut s),
             ["INFO peer 2 \"bob\" finished loading (admin); it is in the world as object 3134: \
-              34 event(s) sent, 2 player(s) in the game"]
+              58 event(s) sent, 2 player(s) in the game"]
         );
 
         // Alice leaves: Bob is told, after his update of that tick.
@@ -5477,7 +5542,7 @@ mod tests {
             [
                 "INFO peer 7 \"alicia\" joined, account 42, dlc 0x0; 3 player(s) online",
                 "INFO peer 7 \"alicia\" finished loading; it is in the world as object 3133, the character it left with: \
-                 35 event(s) sent, 3 player(s) in the game"
+                 59 event(s) sent, 3 player(s) in the game"
             ]
         );
         // Bob is given her character again: the same object, hers, where she left it.
@@ -7683,7 +7748,7 @@ mod tests {
         let spawn = || Message::RequestSpawnVehicle(sw_proto::RequestSpawnVehicle { blob_90: sw_proto::pack::pack(&raft()), str_c0: b"Raft".to_vec(), ..Default::default() });
         tick(&mut s, &cfg, 2, 43, &[spawn()]);
         tick(&mut s, &cfg, 2, 43, &[spawn()]);
-        s.world_mut().unwrap().record_mut(2).unwrap().record.mission = true;
+        s.world_mut().unwrap().record_mut(2).unwrap().record.player_created = false;
         tick(&mut s, &cfg, 2, 43, &[menu(33, Vec::new())]);
         let left: Vec<u32> = s.world().unwrap().records().map(|v| v.id).collect();
         assert_eq!(left, [2]);
@@ -8349,7 +8414,7 @@ mod tests {
             [
                 "INFO peer 2 \"bob\" opened the character editor",
                 "INFO peer 2 \"bob\" left the character editor; its character has the looks chosen there",
-                "INFO peer 3 \"carol\" finished loading; it is in the world as object 3135: 35 event(s) sent, 3 player(s) in the game",
+                "INFO peer 3 \"carol\" finished loading; it is in the world as object 3135: 59 event(s) sent, 3 player(s) in the game",
                 "WARN peer 2 \"bob\" left the character editor with 2 byte(s) that are not a character's looks: 01ab",
             ]
         );

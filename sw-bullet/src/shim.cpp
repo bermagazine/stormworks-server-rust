@@ -100,6 +100,24 @@ struct SwMesh {
     btBvhTriangleMeshShape* shape;
 };
 
+// btSliderConstraint with its read-backs set from the start. Bullet's
+// constructor leaves m_linPos and m_angPos as the heap gave them: the first
+// is set by getInfo1, in the first sub-step that solves the constraint, the
+// second only with angular limits. The solver makes no use of them before
+// that, but the game does: an oil rig's clamp asks where its slider is in
+// the very tick it makes it. A NaN there, or a number beyond an f32, went into
+// the motor's target and from it into the rod's and the world's places.
+// The original reads its own record instead (J+288), written after every
+// step (sub_1400F44D0) and made with 0 (sub_1400F6FE0); so 0 here.
+class SwSlider : public btSliderConstraint {
+public:
+    SwSlider(btRigidBody& a, btRigidBody& b, const btTransform& fa, const btTransform& fb, bool linear_reference_a)
+        : btSliderConstraint(a, b, fa, fb, linear_reference_a) {
+        m_linPos = 0;
+        m_angPos = 0;
+    }
+};
+
 struct SwJoint {
     btTypedConstraint* constraint;
     int kind;  // 0 hinge, 1 slider, 2 fixed, 3 point, 4 cone twist
@@ -1594,7 +1612,7 @@ void swb_hinge_frames(SwJoint* j, const double* fa, const double* fb) {
 // useLinearReferenceFrameA = true), Bullet's defaults; it slides along
 // the frames' X axis.
 SwJoint* swb_slider(SwWorld* w, SwBody* a, SwBody* b, const double* fa, const double* fb, int nocollide) {
-    btSliderConstraint* s = new btSliderConstraint(*a->body, *b->body, frame_of(fa), frame_of(fb), true);
+    btSliderConstraint* s = new SwSlider(*a->body, *b->body, frame_of(fa), frame_of(fb), true);
     return add_joint(w, s, 1, nocollide);
 }
 
@@ -1627,7 +1645,8 @@ void swb_slider_angular_motor(SwJoint* j, double target, double max_force) {
     s->setMaxAngMotorForce(max_force);
 }
 
-// m_linPos, which the original reads back after every step.
+// m_linPos, which the original reads back after every step (0 before the
+// first, see SwSlider).
 double swb_slider_position(SwJoint* j) {
     if (j->kind != 1) return 0;
     return static_cast<btSliderConstraint*>(j->constraint)->getLinearPos();

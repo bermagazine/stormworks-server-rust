@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use sw_core::definition::Catalog;
 use sw_net::Link;
 use sw_server::config::{ServerConfig, CONFIG_FILE_NAME};
+use sw_server::generate;
 use sw_server::handshake::TicketVerifier;
 use sw_server::log::{self, Level};
 use sw_server::platform;
 use sw_server::record::Recorder;
 use sw_server::replay::Replay;
+use sw_server::save::SavedMap;
 use sw_proto::Transform;
 use sw_server::server::Server;
 use sw_server::tick::{MsClock, Pace, ITERATION_MS, PERIOD_MS};
@@ -22,7 +24,7 @@ use sw_server::{log_error, log_info, log_warn};
 
 const USAGE: &str = "\
 Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
-                 [--world <capture.jsonl> | --replay <capture.jsonl>]
+                 [--rom <dir>] [--world <capture.jsonl> | --replay <capture.jsonl>]
                  [--record <file>] [--answer-spawn <ms>] [--ticks <n>]
 
   +server_dir <dir>  directory holding server_config.xml (default: current
@@ -35,17 +37,19 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      described in <file>, a recording made by
                      tools/capture_original.py. What stands in the recording
                      stays as recorded; the vehicles players spawn are
-                     simulated. Without it there is no world to play in
+                     simulated. Without it a new world is made from the
+                     configuration's seed and the game's files (--rom), the
+                     same the original makes of them
   --skip-character-editor
-                     with --world, for unattended tests: mark new characters
+                     for unattended tests: mark new characters
                      as having had their looks chosen, which the original
                      does not do for a new player
-  --ghost            with --world, for tests with one game: a player that is
+  --ghost            for tests with one game: a player that is
                      not a client joins and leaves by turns, walks a circle
                      around the spawn point and says hello, so that what a
                      client makes of another player can be watched
   --spawn <name[:dx,dy,dz]>
-                     with --world: put the vehicle file
+                     put the vehicle file
                      <server_dir>/vehicles/<name>.xml into the world at the
                      start, that many metres from where players spawn (by
                      default 6 m along x, on the level they stand on). May
@@ -55,9 +59,10 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      <server_dir>/rom). From its data/definitions the server
                      learns what vehicles are built from: without it a
                      vehicle cannot be spawned from a workbench, and other
-                     vehicles are shown off their place
-  --spawn-at <x,y,z> with --world: players appear at this place in the world
-                     and not where the recorded player did, every time they
+                     vehicles are shown off their place. From its data/tiles
+                     and the rest of data the world is made
+  --spawn-at <x,y,z> players appear at this place in the world and not at the
+                     start tile's (or where the recorded player did), every time they
                      join (their looks and things are kept, their place not)
   --addons           run the script.lua of the playlists of server_config.xml
                      (each folder taken from server_dir), with the game's
@@ -102,14 +107,14 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      50 ms a call and is stopped after that, and all scripts
                      of one vehicle get 8 ms a tick on average; over it they
                      take turns
-  --no-persist       do not keep the world. Without it what players change
-                     with --world - the time of day, the menu's settings, the
-                     islands they own, the vehicles they put in - is kept in
+  --no-persist       do not keep the world. Without it what players change -
+                     the time of day, the menu's settings, the islands they
+                     own, the vehicles they put in - is kept in
                      <server_dir>/saves/<save_name>/world.bin (every 10
                      minutes, on ?save and when stopping), and the server
                      starts from it. --persist, once needed for that, is
                      still taken
-  --no-physics       with --world: do not simulate the spawned vehicles; they
+  --no-physics       do not simulate the spawned vehicles; they
                      stay where they are put
   --move-spawned     for tests: the vehicles of --spawn fly a circle around
                      where they were put, to see what a client makes of a
@@ -324,8 +329,8 @@ fn parse_args() -> Result<Args, String> {
     if args.world.is_some() && args.replay.is_some() {
         return Err("--world and --replay cannot be used together".into());
     }
-    if args.world.is_none() && (args.ghost || args.skip_character_editor || !args.spawn.is_empty()) {
-        return Err("--ghost, --skip-character-editor and --spawn need --world".into());
+    if args.replay.is_some() && (args.ghost || args.skip_character_editor || !args.spawn.is_empty()) {
+        return Err("--ghost, --skip-character-editor and --spawn need a world: they cannot be used with --replay".into());
     }
     Ok(args)
 }
@@ -576,6 +581,8 @@ struct Persist {
     saver: sw_server::save::Saver,
     /// The last save of another name (`?save <name>`).
     other: Option<sw_server::save::Saver>,
+    /// The map all of them are of.
+    map: SavedMap,
     /// The custom menu's settings as the configuration makes them.
     config_menu: Option<Vec<u8>>,
     /// The vehicles put in at every start (`--spawn`): not kept.
@@ -607,7 +614,7 @@ impl Persist {
 fn save_world_as<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist, name: &str) {
     let Some(saves) = p.saver.path().parent().and_then(Path::parent) else { return };
     let dir = saves.join(name);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = p.map.store(&dir) {
         log_error!("save: {}: {e}", dir.display());
         return;
     }
@@ -690,7 +697,13 @@ fn report(result: Option<Result<sw_server::save::Written, String>>, path: &Path)
     }
 }
 
-/// Puts the world as it was saved into the recorded one.
+/// The map a world is made of or was recorded in, given what the save's
+/// folder is of ([`SavedMap::for_save`]).
+fn map_for(save_dir: Option<&Path>, wanted: SavedMap, recorded: bool) -> Result<SavedMap, String> {
+    save_dir.map_or(Ok(wanted.clone()), |dir| SavedMap::for_save(dir, wanted, recorded))
+}
+
+/// Puts the world as it was saved into the new or recorded one.
 /// Returns whether the time of day stood, and whether the save may be
 /// written to (not when a damaged one could not be put aside).
 /// The drill rods it kept go to `rods`, to be put back once there is a
@@ -698,7 +711,7 @@ fn report(result: Option<Result<sw_server::save::Written, String>>, path: &Path)
 fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<bool>, bool) {
     match sw_server::save::load_world(path) {
         Ok(None) => {
-            log_info!("save: there is no {} yet: the world starts as recorded", path.display());
+            log_info!("save: there is no {} yet: the world starts as it is made or recorded", path.display());
             (None, true)
         }
         Ok(Some((saved, unreadable))) => {
@@ -722,7 +735,7 @@ fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, 
             (Some(saved.time_stands), true)
         }
         Err(e) => {
-            log_error!("save: {}: {e}; the world starts as recorded", path.display());
+            log_error!("save: {}: {e}; the world starts as it is made or recorded", path.display());
             match sw_server::save::put_aside(path) {
                 Ok(aside) => {
                     log_warn!("save: the file was moved to {}, and a new one is written from now on", aside.display());
@@ -773,7 +786,7 @@ fn main() -> ExitCode {
     }
 
     let config_path = args.server_dir.join(CONFIG_FILE_NAME);
-    let (cfg, created) = match ServerConfig::load_or_create(&args.server_dir) {
+    let (mut cfg, created) = match ServerConfig::load_or_create(&args.server_dir) {
         Ok(v) => v,
         Err(e) => {
             log_error!("{}: {e}", config_path.display());
@@ -814,7 +827,7 @@ fn main() -> ExitCode {
     let event_flags = sw_server::config::event_flags(std::time::SystemTime::now());
     // Vehicle files an admin can spawn with ?vehicle, and --spawn at the start.
     let vehicles = Library::new(args.server_dir.join("vehicles"));
-    if args.world.is_some() {
+    if args.replay.is_none() {
         let names = vehicles.names();
         log_info!(
             "vehicles: {} file(s) to spawn from in {}{}",
@@ -847,88 +860,20 @@ fn main() -> ExitCode {
     let mut kept_rods = Vec::new();
     let mut addon_saved = None;
     let mut addon_world = None;
-    if args.persist && args.world.is_some() && save_dir.is_none() {
-        log_warn!("save: save_name is empty in the configuration: the world is not kept");
-    }
-    let world = match &args.world {
+    let mut map = SavedMap::of(&cfg);
+    // The world: a recorded one when it is given, else a new one, as the
+    // original makes it of the seed and the game's files.
+    let made = match &args.world {
         Some(path) => match Replay::load(path).and_then(|recording| World::from_replay(&recording)) {
-            Ok(mut world) => {
+            Ok(world) => {
                 log_info!("world: taken from {}: {}", path.display(), world.summary());
-                // The recording has the settings of the server it was made
-                // on; this server's are in its own configuration.
-                if let Err(e) = world.set_settings(&cfg.game_settings(event_flags)) {
-                    log_error!("world: the game settings of the configuration cannot be sent: {e}");
-                    return ExitCode::FAILURE;
-                }
-                // So is the money a new career starts with.
-                world.set_starting_currency(cfg.starting_currency);
-                // So is whether the world has wildlife (event 164).
-                if let Err(e) = world.set_wildlife_enabled(cfg.wildlife_enabled) {
-                    log_error!("world: the configuration's wildlife_enabled cannot be sent: {e}");
-                    return ExitCode::FAILURE;
-                }
-                if !cfg.wildlife_enabled {
-                    log_info!("world: no wildlife (no fish): wildlife_enabled is off in the configuration");
-                }
-                if let Some(at) = args.spawn_at {
-                    world.set_spawn_position(at);
-                    log_info!("world: players spawn at ({:.1}, {:.1}, {:.1}) instead", at[0], at[1], at[2]);
-                }
-                if args.skip_character_editor {
-                    world.set_characters_generated(true);
-                    log_info!("world: new characters are marked as having had their looks chosen");
-                }
-                let config_menu = world.recorded(135).map(<[u8]>::to_vec);
-                if let Some(dir) = save_dir.as_ref().filter(|_| args.persist) {
-                    let path = dir.join("world.bin");
-                    let (stands, writable) = match std::fs::create_dir_all(dir) {
-                        Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods, &mut addon_world),
-                        Err(e) => {
-                            log_error!("save: {}: {e}; the world is not kept in this run", dir.display());
-                            (None, false)
-                        }
-                    };
-                    time_stands = stands;
-                    if stands.is_some() {
-                        addon_saved = Some(read_addon_savedata(&path));
+                map = match map_for(save_dir.as_deref(), SavedMap::of_recording(&world, &cfg), true) {
+                    Ok(map) => map,
+                    Err(e) => {
+                        log_error!("save: {e}");
+                        return ExitCode::FAILURE;
                     }
-                    if writable {
-                        persist = Some(Persist { saver: sw_server::save::Saver::new(path), other: None, config_menu, leave_out: Vec::new() });
-                    }
-                }
-                for (name, offset) in &args.spawn {
-                    let definitions = match vehicles.load(name, catalog.as_mut()) {
-                        Ok(definitions) => definitions,
-                        Err(e) => {
-                            log_error!("--spawn {name}: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if let Some(reason) = definitions.iter().find_map(|d| d.unweighed.as_ref()).filter(|_| catalog.is_some()) {
-                        log_warn!("--spawn {name}: its centre of mass is not known ({reason}); clients will show it off its place");
-                    }
-                    let [x, y, z] = world.spawn_position();
-                    let pos = [x + offset[0], y + offset[1], z + offset[2]];
-                    let ids = world.spawn_group(name, definitions, Transform { pos, ..Transform::default() });
-                    if let Some(p) = persist.as_mut() {
-                        p.leave_out.extend(&ids);
-                    }
-                    for vehicle in world.spawned().iter().filter(|v| ids.contains(&v.id)) {
-                        log_info!(
-                            "world: vehicle {} spawned from {name:?} at ({:.1}, {:.1}, {:.1}): {} body(ies), {} component(s)",
-                            vehicle.id,
-                            pos[0],
-                            pos[1],
-                            pos[2],
-                            vehicle.definition.bodies.len(),
-                            vehicle.definition.components
-                        );
-                    }
-                }
-                if args.move_spawned {
-                    world.circle_spawned();
-                    log_info!("world: the spawned vehicles fly a circle around where they were put");
-                }
+                };
                 Some(world)
             }
             Err(e) => {
@@ -936,6 +881,137 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        None if replay.is_none() && generate::possible(&rom) => {
+            // A save's map is the save's, as in the original.
+            let asked = map;
+            map = match map_for(save_dir.as_deref(), asked.clone(), false) {
+                Ok(map) => map,
+                Err(e) => {
+                    log_error!("save: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if map != asked {
+                let line = |map: &SavedMap| map.to_string().replace('\n', ", ");
+                log_warn!(
+                    "save: \"{}\" is of another map than the configuration's, and is made again: {}; the configuration's ({}) is for a new world, under another save_name",
+                    cfg.save_name,
+                    line(&map),
+                    line(&asked)
+                );
+                map.put_into(&mut cfg);
+            }
+            if !cfg.mods.is_empty() {
+                log_warn!("world: the {} mod(s) of the configuration are not used: tiles, vehicles and components are the game's own, and clients are not told of any mod", cfg.mods.len());
+            }
+            let began = Instant::now();
+            match generate::generate(&rom, &generate::Plan::of(&cfg, event_flags)) {
+                Ok(world) => {
+                    log_info!("world: made in {:.1} s: {}", began.elapsed().as_secs_f64(), world.summary());
+                    Some(world)
+                }
+                Err(e) => {
+                    log_error!("world: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
+    if made.is_none() && (args.ghost || args.skip_character_editor || !args.spawn.is_empty()) {
+        log_error!(
+            "--ghost, --skip-character-editor and --spawn need a world: give the game's files with --rom (there is no data/tiles in {}), or a recorded world with --world",
+            rom.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    if args.persist && made.is_some() && save_dir.is_none() {
+        log_warn!("save: save_name is empty in the configuration: the world is not kept");
+    }
+    let world = match made {
+        Some(mut world) => {
+            // A recording has the settings of the server it was made on; this
+            // server's are in its own configuration.
+            if let Err(e) = world.set_settings(&cfg.game_settings(event_flags)) {
+                log_error!("world: the game settings of the configuration cannot be sent: {e}");
+                return ExitCode::FAILURE;
+            }
+            // So is the money a new career starts with.
+            world.set_starting_currency(cfg.starting_currency);
+            // So is whether the world has wildlife (event 164).
+            if let Err(e) = world.set_wildlife_enabled(cfg.wildlife_enabled) {
+                log_error!("world: the configuration's wildlife_enabled cannot be sent: {e}");
+                return ExitCode::FAILURE;
+            }
+            if !cfg.wildlife_enabled {
+                log_info!("world: no wildlife (no fish): wildlife_enabled is off in the configuration");
+            }
+            if let Some(at) = args.spawn_at {
+                world.set_spawn_position(at);
+                log_info!("world: players spawn at ({:.1}, {:.1}, {:.1}) instead", at[0], at[1], at[2]);
+            }
+            if args.skip_character_editor {
+                world.set_characters_generated(true);
+                log_info!("world: new characters are marked as having had their looks chosen");
+            }
+            // Beside the save, and before anything is kept in it: which map
+            // it is of.
+            if let Some(Err(e)) = save_dir.as_ref().map(|dir| map.store(dir)) {
+                log_error!("save: which map this is could not be written down: {e}");
+            }
+            let config_menu = world.recorded(135).map(<[u8]>::to_vec);
+            if let Some(dir) = save_dir.as_ref().filter(|_| args.persist) {
+                let path = dir.join("world.bin");
+                let (stands, writable) = match std::fs::create_dir_all(dir) {
+                    Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods, &mut addon_world),
+                    Err(e) => {
+                        log_error!("save: {}: {e}; the world is not kept in this run", dir.display());
+                        (None, false)
+                    }
+                };
+                time_stands = stands;
+                if stands.is_some() {
+                    addon_saved = Some(read_addon_savedata(&path));
+                }
+                if writable {
+                    persist = Some(Persist { saver: sw_server::save::Saver::new(path), other: None, map: map.clone(), config_menu, leave_out: Vec::new() });
+                }
+            }
+            for (name, offset) in &args.spawn {
+                let definitions = match vehicles.load(name, catalog.as_mut()) {
+                    Ok(definitions) => definitions,
+                    Err(e) => {
+                        log_error!("--spawn {name}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(reason) = definitions.iter().find_map(|d| d.unweighed.as_ref()).filter(|_| catalog.is_some()) {
+                    log_warn!("--spawn {name}: its centre of mass is not known ({reason}); clients will show it off its place");
+                }
+                let [x, y, z] = world.spawn_position();
+                let pos = [x + offset[0], y + offset[1], z + offset[2]];
+                let ids = world.spawn_group(name, definitions, Transform { pos, ..Transform::default() });
+                if let Some(p) = persist.as_mut() {
+                    p.leave_out.extend(&ids);
+                }
+                for vehicle in world.spawned().iter().filter(|v| ids.contains(&v.id)) {
+                    log_info!(
+                        "world: vehicle {} spawned from {name:?} at ({:.1}, {:.1}, {:.1}): {} body(ies), {} component(s)",
+                        vehicle.id,
+                        pos[0],
+                        pos[1],
+                        pos[2],
+                        vehicle.definition.bodies.len(),
+                        vehicle.definition.components
+                    );
+                }
+            }
+            if args.move_spawned {
+                world.circle_spawned();
+                log_info!("world: the spawned vehicles fly a circle around where they were put");
+            }
+            Some(world)
+        }
         None => None,
     };
     let recorder = match &args.record {
@@ -969,17 +1045,22 @@ fn main() -> ExitCode {
             Err(e) => log_error!("save: {}: {e}; players' characters are not kept in this run", path.display()),
         }
     }
-    if world.is_some() {
+    if args.world.is_some() {
         log_warn!(
             "the world is a recorded one: what stands in it stays as recorded; the vehicles players spawn are simulated"
         );
+    } else if world.is_some() {
+        log_info!("the world is a new one: its creatures and people are left out");
     } else if replay.is_some() {
         log_warn!(
             "replay mode: every client is sent the recorded session of the original server and is alone in it; \
              the world is not simulated and nothing a client does is acted on"
         );
     } else {
-        log_warn!("the world is not ported yet: players can join but stay on the loading screen");
+        log_warn!(
+            "there is no world: players can join but stay on the loading screen. A world is made from the game's files (--rom: there is no data/tiles in {}) or taken from a recording (--world)",
+            rom.display()
+        );
         if args.spawn_after_ms.is_some() {
             log_warn!("--answer-spawn is on: clients will be told to spawn without a world and are expected to crash");
         }

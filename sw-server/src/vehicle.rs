@@ -1166,12 +1166,20 @@ impl Definition {
 pub struct Record {
     /// `V+208 on_map`.
     pub on_map: bool,
+    /// `V+209 player_created`: 1 when made, 0 for the vehicle of an
+    /// addon's component (`sub_1405F84D0`, `sub_14052C080`) and for a
+    /// tile's own (`sub_1404D0840`), which "clear all vehicles" and
+    /// `server.cleanVehicles` leave.
+    pub player_created: bool,
     /// `V+214 is_editable`.
     pub editable: bool,
     /// `V+215 is_invulnerable`.
     pub invulnerable: bool,
     /// `V+216 is_mission`: spawned by an addon's component.
     pub mission: bool,
+    /// `V+211 is_render_vehicle`: off for a tile's vehicle whose edit area
+    /// says `is_invisible_vehicle` (the beds: the tile has the picture).
+    pub render: bool,
     /// `V+288 addon_tags`, the component's tags as written.
     pub tags_full: String,
     /// `V+232`: the bounds of the addon component it was spawned of (min
@@ -1185,7 +1193,7 @@ pub struct Record {
 
 impl Default for Record {
     fn default() -> Record {
-        Record { on_map: true, editable: true, invulnerable: false, mission: false, tags_full: String::new(), bounds: [0.0; 6], transponder: None }
+        Record { on_map: true, player_created: true, editable: true, invulnerable: false, mission: false, render: true, tags_full: String::new(), bounds: [0.0; 6], transponder: None }
     }
 }
 
@@ -1490,7 +1498,7 @@ impl Vehicle {
             // what a player spawns.
             map_code: self.record.map_code(),
             is_static: self.definition.is_static,
-            is_render_vehicle: true,
+            is_render_vehicle: self.record.render,
             is_first_spawn: first,
             is_editable: self.record.editable,
             is_invulnerable: self.record.invulnerable,
