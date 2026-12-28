@@ -862,13 +862,13 @@ impl Physics {
     fn rig_let_go(&mut self, holder: Holder) {
         let Some(grip) = self.rigs.grips.get(&holder).cloned() else { return };
         if let Some(id) = grip.rod {
-            let piece = self.piece_body(holder);
             if let Some(rod) = self.rigs.rods.iter_mut().find(|r| r.id == id) {
                 self.space.wake(rod.body);
                 if grip.slider.is_some() && rod.holders.contains(&Some(holder)) {
                     // A well head's: only it is in `holders` with a slider.
                     self.space.set_collision_groups(rod.body, rods::GROUP, rods::MASK);
-                    if let Some(piece) = piece {
+                    // The piece it is on, which `attach` had it pass through.
+                    if let Some(piece) = grip.piece {
                         self.space.ignore_pair_off(rod.body, piece);
                     }
                 }
@@ -887,11 +887,6 @@ impl Physics {
             self.space.remove_joint(joint);
         }
         grip.rod = None;
-    }
-
-    fn piece_body(&self, holder: Holder) -> Option<BodyId> {
-        let at = self.bodies.iter().position(|b| b.vehicle == holder.vehicle)?;
-        Some(self.bodies[at].pieces.first()?.id)
     }
 
     /// Type 1, the connector (`sub_1403623D0` case 1): whether the rod it
@@ -1673,6 +1668,36 @@ mod tests {
         assert!((rig.volumes[0].vol[8] + rig.volumes[0].vol[9] - 50.0).abs() < 1e-3 && rig.volumes[0].vol[9] > 0.0, "{rig:?}");
         let oil = rig.volumes[1].vol[5];
         assert!(oil > 0.0 && (physics.oil.deposits[0].oil + oil - 1000.0).abs() < 1e-2, "{oil} {:?}", physics.oil.deposits);
+    }
+
+    /// A well head that is not on its vehicle's first piece lets go: its rod
+    /// meets that piece again.
+    #[test]
+    fn a_rod_let_go_meets_the_piece_it_was_held_on() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            let Some(head) = vehicle(&[("oil_rig_well_head", 0, 0, 0)], [0.0, 60.0, 0.0], true) else { return };
+            let slab: Vec<(&str, i32, i32, i32)> = (-6..=6).flat_map(|x| (-6..=6).map(move |z| ("01_block", x, 0, z))).collect();
+            let mut slab = vehicle(&slab, [0.0, 20.0, 0.0], true).unwrap();
+            slab.id = 6;
+            let mut vehicles = vec![head, slab];
+            let mut physics = Physics::new(None, Vec::new());
+            assert!(vehicles.iter_mut().all(|v| physics.add(v)));
+            let mut m = IDENTITY;
+            m[12..15].copy_from_slice(&[0.0, 21.0, 0.0]);
+            physics.add_rod(1, &m, 1, [0.0; 3]);
+            // The slab in the place of a second piece of the well head's
+            // vehicle.
+            let holder = Holder { vehicle: 5, part: 0 };
+            let place = Place { mount: Mount::new([0; 3], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3]), piece: physics.piece_of(6, 0).unwrap() };
+            physics.attach(&mut vehicles[0], holder, WELL_HEAD, &place, (5, 1, [0; 3]), [0.0; 3], 0, false);
+            assert!(physics.rigs.grips[&holder].slider.is_some());
+            physics.rig_let_go(holder);
+            for tick in 1..=120 {
+                physics.step(&mut vehicles, tick);
+            }
+            let rod = physics.rod_transforms()[0].1;
+            assert!(rod[13] > 20.0, "it fell through the slab: {rod:?}");
+        });
     }
 
     /// A swivel on one vehicle at the upper end of the rod that stands in

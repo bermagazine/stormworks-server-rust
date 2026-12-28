@@ -22,7 +22,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -243,6 +245,56 @@ struct SwSum {
     double moment[3];
 };
 
+// Which bodies and ghosts were told to pass through which. Bullet keeps the
+// addresses in each object's own list and leaves them there when the other
+// one is deleted: a body made later at that address would pass through too.
+class SwIgnored {
+public:
+    void set(btCollisionObject* object, btCollisionObject* other, bool ignore) {
+        object->setIgnoreCollisionCheck(other, ignore);
+        if (ignore) {
+            m_of[object].others.push_back(other);
+            m_of[other].by.push_back(object);
+        } else {
+            drop(object, &Ends::others, other);
+            drop(other, &Ends::by, object);
+        }
+    }
+
+    // `gone` is about to be deleted.
+    void forget(btCollisionObject* gone) {
+        const std::unordered_map<btCollisionObject*, Ends>::iterator at = m_of.find(gone);
+        if (at == m_of.end()) return;
+        const Ends ends = std::move(at->second);
+        m_of.erase(at);
+        for (size_t i = 0; i < ends.by.size(); i++) {
+            ends.by[i]->setIgnoreCollisionCheck(gone, false);
+            drop(ends.by[i], &Ends::others, gone);
+        }
+        for (size_t i = 0; i < ends.others.size(); i++) drop(ends.others[i], &Ends::by, gone);
+    }
+
+private:
+    // As often as it was told, like Bullet's own lists.
+    struct Ends {
+        std::vector<btCollisionObject*> others, by;
+    };
+
+    // One entry of `what` out of a list of `of`'s.
+    void drop(btCollisionObject* of, std::vector<btCollisionObject*> Ends::*list, btCollisionObject* what) {
+        const std::unordered_map<btCollisionObject*, Ends>::iterator at = m_of.find(of);
+        if (at == m_of.end()) return;
+        std::vector<btCollisionObject*>& all = at->second.*list;
+        const std::vector<btCollisionObject*>::iterator found = std::find(all.begin(), all.end(), what);
+        if (found == all.end()) return;
+        *found = all.back();
+        all.pop_back();
+        if (at->second.others.empty() && at->second.by.empty()) m_of.erase(at);
+    }
+
+    std::unordered_map<btCollisionObject*, Ends> m_of;
+};
+
 struct SwWorld {
     btDefaultCollisionConfiguration* configuration;
     btCollisionDispatcher* dispatcher;
@@ -271,6 +323,7 @@ struct SwWorld {
     // ghosts of wheels and characters.
     SwTrees* trees;
     std::vector<btCollisionObject*> ghosts;
+    SwIgnored ignored;
 };
 
 namespace rope {
@@ -1493,6 +1546,7 @@ void swb_body_free(SwWorld* w, SwBody* b) {
             if (a[k].owner == b) a.erase(a.begin() + k);
         }
     }
+    w->ignored.forget(b->body);
     w->world->removeRigidBody(b->body);
     delete b->body;
     for (size_t i = 0; i < b->children.size(); i++) delete b->children[i];
@@ -1579,8 +1633,8 @@ void swb_body_mass(const SwBody* b, double* out) {
 
 // The original's per-pair "ignore collision" (set_ignore_collision_check).
 void swb_body_ignore(SwWorld* w, SwBody* a, SwBody* b, int ignore) {
-    a->body->setIgnoreCollisionCheck(b->body, ignore != 0);
-    b->body->setIgnoreCollisionCheck(a->body, ignore != 0);
+    w->ignored.set(a->body, b->body, ignore != 0);
+    w->ignored.set(b->body, a->body, ignore != 0);
     clean_pairs(w, a->body);
 }
 
@@ -2086,6 +2140,7 @@ SwGhost* swb_ghost_capsule(SwWorld* w, double radius, double height, const doubl
 
 void swb_ghost_free(SwWorld* w, SwGhost* g) {
     if (!g) return;
+    w->ignored.forget(g->ghost);
     w->world->removeCollisionObject(g->ghost);
     for (size_t i = 0; i < w->ghosts.size(); i++) {
         if (w->ghosts[i] == g->ghost) {
@@ -2104,7 +2159,7 @@ void swb_ghost_set_pose(SwGhost* g, const double* pose) { g->ghost->setWorldTran
 
 // event_set_object_ghost_ignore_collisions (sub_1400F2E70): on the ghost's
 // side only.
-void swb_ghost_ignore(SwGhost* g, SwBody* b, int ignore) { g->ghost->setIgnoreCollisionCheck(b->body, ignore != 0); }
+void swb_ghost_ignore(SwWorld* w, SwGhost* g, SwBody* b, int ignore) { w->ignored.set(g->ghost, b->body, ignore != 0); }
 
 // What the ghost overlaps, as the original reads it back after a step
 // (sub_1400EF780): for every pair of the ghost's own cache the manifolds of

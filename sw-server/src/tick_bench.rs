@@ -15,8 +15,9 @@
 //! of the folder at sea (`file@<name>`: at the base; `files:` before a list
 //! joined by `+`: all of them). `SW_TICK_PRINT`: every vehicle's place,
 //! poses, state and logic values and every packet, tick by tick, as hashes,
-//! is written there. `SW_TICK_BULLET=1`: one run more with Bullet's own zones
-//! (its pairs then on one thread).
+//! is written there. `SW_TICK_GUARD=1`: as with `--lua-guard`.
+//! `SW_TICK_BULLET=1`: one run more with Bullet's own zones (its pairs then
+//! on one thread).
 
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -248,6 +249,10 @@ fn what_a_tick_costs() {
     sw_core::space::set_backend(sw_core::space::Backend::Bullet);
     let number = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (ticks, repeat) = (number("SW_TICK_TICKS", 900), number("SW_TICK_REPEAT", 3));
+    if number("SW_TICK_GUARD", 0) == 1 {
+        sw_script::TIME_LIMIT_MS.store(50, std::sync::atomic::Ordering::Relaxed);
+        sw_core::chip::LUA_GUARD.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let mut text = String::new();
     let print = std::env::var("SW_TICK_PRINT").ok();

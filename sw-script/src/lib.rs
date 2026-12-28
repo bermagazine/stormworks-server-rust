@@ -57,13 +57,14 @@ pub const CHANNELS: usize = 32;
 const HOOK_EVERY: u32 = 100;
 pub(crate) const SCRIPT_TIMEOUT_MS: u32 = 1000;
 thread_local! {
-    static CLOCK_ORIGIN: Instant = Instant::now();
+    /// From when this thread's clock runs, and what it had waited by then.
+    static CLOCK_ORIGIN: (Instant, std::time::Duration) = (Instant::now(), turn::waited());
 }
 
 /// The clock scripts' time is taken by: it stands while this thread waits
 /// for its turn ([`turn::waited`]).
 fn monotonic_millis() -> u32 {
-    CLOCK_ORIGIN.with(|origin| origin.elapsed().saturating_sub(turn::waited()).as_millis() as u32)
+    CLOCK_ORIGIN.with(|(origin, waited)| origin.elapsed().saturating_sub(turn::waited() - *waited).as_millis() as u32)
 }
 
 /// The wall-clock limit of one load or `onTick` call, in ms: the original's
@@ -916,7 +917,48 @@ mod tests {
         requests::serve(|port, request, reply| {
             if port == 7 {
                 let _ = reply.set([b"got ", request].concat());
+            } else if port == 9 {
+                ASKED.lock().unwrap().push(String::from_utf8_lossy(request).into_owned());
+                let _ = reply.set(Vec::new());
             }
+        });
+    }
+    static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Scripts run side by side ask in their order, however long each takes.
+    #[test]
+    fn requests_of_scripts_side_by_side_go_out_in_their_order() {
+        fake_server();
+        let mut scripts: Vec<Script> = (0..4)
+            .map(|k| plain(&format!("function onTick() local a = 0 for i = 1, {} do a = a + i end async.httpGet(9, '/{k}') end", (4 - k) * 30_000)))
+            .collect();
+        for _ in 0..10 {
+            let turns = turn::Turns::new(scripts.len());
+            std::thread::scope(|scope| {
+                for (k, script) in scripts.iter_mut().enumerate() {
+                    let turns = &turns;
+                    scope.spawn(move || turns.run_as(k, || run(script)));
+                }
+            });
+            drop(turns);
+            assert_eq!(std::mem::take(&mut *ASKED.lock().unwrap()), ["/0", "/1", "/2", "/3"]);
+        }
+    }
+
+    /// The clock of a thread that waited for turns before its first script
+    /// runs from then on like any other.
+    #[test]
+    fn time_waited_before_the_first_script_is_not_taken_off_later_ones() {
+        let turns = turn::Turns::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| turns.run_as(0, || std::thread::sleep(std::time::Duration::from_millis(400))));
+            scope.spawn(|| {
+                turns.run_as(1, || turn::ordered(|| ()));
+                assert!(turn::waited().as_millis() > 200);
+                let began = monotonic_millis();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(monotonic_millis() - began >= 90);
+            });
         });
     }
 

@@ -18,7 +18,14 @@ thread_local! {
 
 /// Runs `work`; an error when it panics.
 pub fn catch<R>(work: impl FnOnce() -> R) -> std::thread::Result<R> {
-    let before = CAUGHT.replace(true);
+    catch_for(true, work)
+}
+
+/// Runs a piece of the work of a thread of which [`here`] said `caught`: a
+/// panic in it ends the process at once if one there would, and otherwise
+/// (and in the tests) is an error to be passed on to that thread.
+pub fn catch_for<R>(caught: bool, work: impl FnOnce() -> R) -> std::thread::Result<R> {
+    let before = CAUGHT.replace(caught);
     let done = catch_unwind(AssertUnwindSafe(work));
     CAUGHT.set(before);
     done

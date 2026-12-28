@@ -55,6 +55,9 @@ struct Job {
     helpers: usize,
     next: AtomicUsize,
     busy: AtomicUsize,
+    /// Whether the caller's panics are taken as errors ([`crate::caught`]),
+    /// and whether a piece panicked.
+    caught: bool,
     panicked: std::sync::atomic::AtomicBool,
 }
 
@@ -63,7 +66,7 @@ impl Job {
     /// it is gone (see `Job::work`).
     unsafe fn new(count: usize, helpers: usize, work: &(dyn Fn(usize) + Sync)) -> Arc<Job> {
         let work: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(work) };
-        Arc::new(Job { work, count, helpers, next: AtomicUsize::new(0), busy: AtomicUsize::new(1), panicked: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Job { work, count, helpers, next: AtomicUsize::new(0), busy: AtomicUsize::new(1), caught: crate::caught::here(), panicked: std::sync::atomic::AtomicBool::new(false) })
     }
 }
 
@@ -88,8 +91,10 @@ fn work_on(job: &Job) {
         if i >= job.count {
             break;
         }
-        // The caller panics in its turn, and that one counts.
-        if crate::caught::catch(|| (job.work)(i)).is_err() {
+        // The caller panics in its turn, where the process lives on: the
+        // server ends at once, for other pieces may wait for what this one
+        // would have done.
+        if crate::caught::catch_for(job.caught, || (job.work)(i)).is_err() {
             job.panicked.store(true, Ordering::Relaxed);
         }
     }
@@ -121,7 +126,8 @@ fn worker(pool: &'static Pool, number: usize) {
 
 /// Runs `work(i)` for each `i` in `0..count`, on up to [`threads`]
 /// threads; returns when every piece is done. A piece that panics makes
-/// this panic once all are done.
+/// this panic once all are done (in the server the process ends at once,
+/// outside [`crate::caught::catch`]).
 pub fn each(count: usize, work: &(dyn Fn(usize) + Sync)) {
     each_on(threads(), count, work);
 }
@@ -330,6 +336,36 @@ mod tests {
             }
         }
         THREADS.store(0, Ordering::Relaxed);
+    }
+
+    /// A piece's panic is taken as the caller's would be, on whichever
+    /// thread it is.
+    #[test]
+    fn a_piece_is_caught_as_its_caller_is() {
+        use crate::caught::{catch, here};
+        let all = |caught: bool| {
+            let seen = AtomicUsize::new(0);
+            let look = |_: usize| {
+                assert_eq!(here(), caught);
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                seen.fetch_add(1, Ordering::Relaxed);
+            };
+            each_on(4, 40, &look);
+            crew(4, 3, &|_| share(20, &look), &|| {});
+            assert_eq!(seen.load(Ordering::Relaxed), 100);
+            assert_eq!(here(), caught);
+        };
+        all(false);
+        catch(|| all(true)).unwrap();
+        all(false);
+        // Passed on to the caller once all are done.
+        let done = AtomicUsize::new(0);
+        assert!(catch(|| each_on(4, 40, &|i| {
+            assert!(i != 7, "one piece");
+            done.fetch_add(1, Ordering::Relaxed);
+        }))
+        .is_err());
+        assert_eq!(done.load(Ordering::Relaxed), 39);
     }
 
     /// Every run and every piece shared out in one is done once, whoever

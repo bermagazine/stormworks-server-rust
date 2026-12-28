@@ -17,6 +17,10 @@
 //! by side makes turns of its own for them, and each waits for those before
 //! it and for the vehicles before its own.
 //!
+//! What needs that order but nothing of whose result is asked for in the
+//! tick - a script's HTTP request - waits for nobody: it is put aside
+//! ([`after`]) and done in the vehicles' order once the batch is.
+//!
 //! On Windows the generator of Lua is MSVC's `rand()` written out, one
 //! state a thread as the C library has it; a batch's threads draw from the
 //! state of the thread that made the batch, as they would have, ticking
@@ -35,6 +39,8 @@ pub struct Turns {
     seed: usize,
     /// The turn of the thread that made the batch, when it has one.
     outer: Option<(*const Turns, usize)>,
+    /// What was put aside, and by whose turn.
+    after: Mutex<Vec<(usize, Box<dyn FnOnce() + Send>)>>,
 }
 
 thread_local! {
@@ -85,6 +91,16 @@ pub fn ordered<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Runs `work` once the batch is done, after what the vehicles before this
+/// thread's put aside and what its own did before (at once outside a batch).
+pub fn after(work: impl FnOnce() + Send + 'static) {
+    match MINE.with(Cell::get) {
+        None => work(),
+        // SAFETY: as in `wait_for_turn`.
+        Some((turns, k)) => unsafe { &*turns }.after.lock().unwrap_or_else(|e| e.into_inner()).push((k, Box::new(work))),
+    }
+}
+
 fn wait_for_turn() {
     let mut mine = MINE.with(Cell::get);
     while let Some((turns, k)) = mine {
@@ -119,7 +135,7 @@ impl Turns {
             0 => unsafe { sw_lua_rand_own() as usize },
             seed => seed,
         };
-        Turns { state: Mutex::new((0, vec![false; count])), moved: Condvar::new(), seed, outer: MINE.with(Cell::get) }
+        Turns { state: Mutex::new((0, vec![false; count])), moved: Condvar::new(), seed, outer: MINE.with(Cell::get), after: Mutex::default() }
     }
 
     /// Ticks the `k`-th vehicle of the batch on this thread: [`ordered`]
@@ -143,6 +159,21 @@ impl Turns {
         let seed = SEED.with(|s| s.replace(self.seed));
         let _done = Done(self, k, before, seed);
         work()
+    }
+}
+
+/// The batch is over: what was put aside, now or, when the batch was made
+/// within another's turn, once that one is done.
+impl Drop for Turns {
+    fn drop(&mut self) {
+        let mut all = std::mem::take(self.after.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if std::thread::panicking() {
+            return;
+        }
+        all.sort_by_key(|(k, _)| *k);
+        for (_, work) in all {
+            after(work);
+        }
     }
 }
 
@@ -217,6 +248,49 @@ mod tests {
             let wanted: Vec<(usize, usize)> = (0..4).flat_map(|k| (0..4).map(move |j| (k, j))).collect();
             assert_eq!(*drawn.lock().unwrap(), wanted);
         }
+    }
+
+    /// What is put aside is done in the order of the vehicles and, within
+    /// one, of its parts, when all are done; and nobody waits for it.
+    #[test]
+    fn what_is_put_aside_is_done_in_order_once_the_batch_is() {
+        static DONE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        let aside = |k: usize, j: usize| after(move || DONE.lock().unwrap().push((k, j)));
+        for _ in 0..20 {
+            let turns = Turns::new(4);
+            std::thread::scope(|scope| {
+                for k in 0..4usize {
+                    let turns = &turns;
+                    scope.spawn(move || {
+                        turns.run_as(k, || {
+                            aside(k, 0);
+                            let parts = Turns::new(3);
+                            std::thread::scope(|scope| {
+                                for j in 0..3usize {
+                                    let parts = &parts;
+                                    scope.spawn(move || {
+                                        parts.run_as(j, || {
+                                            std::thread::sleep(Duration::from_micros(((12 - 3 * k - j) * 50) as u64));
+                                            aside(k, 2 * j + 1);
+                                            aside(k, 2 * j + 2);
+                                        })
+                                    });
+                                }
+                            });
+                            drop(parts);
+                            aside(k, 7);
+                            assert_eq!(waited(), Duration::ZERO);
+                        })
+                    });
+                }
+            });
+            assert!(DONE.lock().unwrap().is_empty());
+            drop(turns);
+            let wanted: Vec<(usize, usize)> = (0..4).flat_map(|k| (0..8).map(move |j| (k, j))).collect();
+            assert_eq!(std::mem::take(&mut *DONE.lock().unwrap()), wanted);
+        }
+        after(|| DONE.lock().unwrap().push((9, 9)));
+        assert_eq!(*DONE.lock().unwrap(), [(9, 9)]);
     }
 
     /// The time a thread waits for its turn is told apart.

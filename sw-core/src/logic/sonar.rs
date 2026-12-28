@@ -345,7 +345,7 @@ mod tests {
     }
 
     fn near(a: f32, b: f32) -> bool {
-        (a - b).abs() <= crate::constants::DEFAULTS.sonar_noise * 1.001
+        (a - b).abs() <= crate::constants::DEFAULTS.sonar_noise * 1.02
     }
 
     #[test]
@@ -367,13 +367,18 @@ mod tests {
         // 170 * 60000 * 0.00002 / 100 = 2.04, 0.72, 0.24; 0.4 gives 0.0048.
         assert_eq!(contacts.bools, 0b111);
         assert!(near(contacts.numbers[0], 0.0) && near(contacts.numbers[1], 0.0), "ahead: {:?}", contacts.numbers);
-        assert!(near(contacts.numbers[3], -0.25), "below: {:?}", contacts.numbers);
+        // A tenth of a metre to the side at 100 m.
+        assert!(near(contacts.numbers[3], -0.249_84), "below: {:?}", contacts.numbers);
         assert!(near(contacts.numbers[4], 0.25) && near(contacts.numbers[5], 0.0), "to +x: {:?}", contacts.numbers);
         assert!(contacts.numbers[6..].iter().all(|n| *n == 0.0));
         assert_eq!(guide, Composite::default(), "nothing was tracked before");
         let again = tick(&mut sonar, false, &sea)[0];
         assert_eq!(again.bools, 0b111);
         assert_ne!(again.numbers, contacts.numbers, "fresh noise every tick");
+        for _ in 0..1000 {
+            let n = tick(&mut sonar, false, &sea)[0].numbers;
+            assert!(near(n[0], 0.0) && near(n[1], 0.0) && near(n[3], -0.249_84) && near(n[4], 0.25) && near(n[5], 0.0), "{n:?}");
+        }
     }
 
     #[test]

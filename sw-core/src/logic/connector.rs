@@ -614,7 +614,7 @@ fn squared(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// `sub_1403BFC10` signs it.
 fn column(rotation: &[i32; 9], column: usize, flip: bool) -> [i32; 3] {
     let s = if flip { -1 } else { 1 };
-    [rotation[3 * column] * s, rotation[3 * column + 1] * s, rotation[3 * column + 2] * s]
+    [0, 1, 2].map(|k| rotation[3 * column + k].wrapping_mul(s))
 }
 
 /// Puts the tracks of each body together (`sub_1403BFC10`, run for each
@@ -653,14 +653,16 @@ pub fn link_tracks(connectors: &mut [Connector], definitions: &[(std::sync::Arc<
         let same = |j: usize, connectors: &[Connector]| {
             let o = &connectors[j];
             let (oy, oz) = (column(&o.rotation, 1, o.mirror & 2 != 0), column(&o.rotation, 2, o.mirror & 4 != 0));
-            definitions[j].0 == definitions[i].0 && oy == y && (oz == d || oz == d.map(|v| -v))
+            definitions[j].0 == definitions[i].0 && oy == y && (oz == d || oz == d.map(i32::wrapping_neg))
         };
         let walk = |sign: i32, connectors: &mut [Connector]| {
             let (mut at, mut count) = (c.voxel, 0);
             // A turn of noughts, which a client can send, leads from a cell
-            // to itself: the original goes on for ever.
-            while d != [0; 3] {
-                let next = [0, 1, 2].map(|k| at[k] + sign * d[k]);
+            // to itself: the original goes on for ever. One so large that
+            // its sums come round leads there in a few steps, but no line is
+            // longer than all tracks there are.
+            while d != [0; 3] && count < cells.len() as i32 {
+                let next = [0, 1, 2].map(|k| at[k].wrapping_add(sign.wrapping_mul(d[k])));
                 match cells.get(&(c.body, next)) {
                     Some(&j) if same(j, connectors) => {
                         connectors[j].head = i as u32;
@@ -1243,6 +1245,22 @@ mod tests {
         let chain = flipped.connectors()[0].chain.unwrap();
         assert_eq!((chain.upper, chain.lower, chain.flipped), (0.125, -0.375, true));
         assert_eq!((chain.start, chain.end), ([0.0, 0.0, 0.125], [0.0, 0.0, -0.375]));
+    }
+
+    /// Turns a client can send that lead a track's line back to its start:
+    /// all noughts, and one whose steps come round (a mod's track of four
+    /// cells). The line ends, and the head is in no other's.
+    #[test]
+    fn a_line_of_tracks_that_comes_round_ends() {
+        let mut catalog = slider_catalog();
+        let mut long = catalog.get("track").unwrap().as_ref().clone();
+        long.voxels = (-2..2).map(|z| Voxel { position: [0, 0, z], ..long.voxels[0].clone() }).collect();
+        catalog.insert("long_track", long);
+        for (name, turn) in [("track", "0,0,0,0,0,0,0,0,0"), ("track", "1,0,0,0,1,0,0,0,0"), ("long_track", "1,0,0,0,1,0,0,0,1073741824")] {
+            let logic = Logic::of(&plan(&format!("<vehicle><bodies><body><components><c d=\"{name}\"><o r=\"{turn}\"><vp/></o></c></components></body></bodies></vehicle>")), &mut catalog);
+            let c = logic.connectors();
+            assert!(c.len() == 1 && c[0].head == 0 && c[0].chain.is_some(), "{turn}: {c:?}");
+        }
     }
 
     #[test]

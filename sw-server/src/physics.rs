@@ -1401,6 +1401,8 @@ impl Physics {
     /// vehicle: what it tells, and what its sensors left for the next tick.
     fn vehicle_tick(&self, vehicle: &mut Vehicle, tick: u32, plan: &Plan) -> (Vec<(Vec<u16>, Event)>, crate::sensing::Left) {
         let _timed = sw_core::prof::zone(sw_core::prof::Zone::LogicVehicle);
+        #[cfg(test)]
+        connection::tests::in_a_tick(vehicle.id);
         match (plan.full, plan.at, &plan.frames) {
             (Some(at), _, Some(frames)) | (None, Some(at), Some(frames)) => {
                 let own = &self.bodies[at].ids;
@@ -1619,11 +1621,19 @@ impl Physics {
             // What the zones on the other threads took, for this one's.
             let spent: std::sync::Mutex<Vec<sw_core::prof::Spent>> = std::sync::Mutex::new(Vec::new());
             let here = std::thread::current().id();
+            /// A run whose vehicle panicked: the rest of it is done, so that
+            /// nobody waits for them and the panic is passed on.
+            struct Rest<'a>(&'a sw_script::turn::Turns, std::ops::Range<usize>);
+            impl Drop for Rest<'_> {
+                fn drop(&mut self) {
+                    self.1.clone().for_each(|k| self.0.run_as(k, || ()));
+                }
+            }
             sw_core::workers::crew(threads, runs.len(), &|r| {
                 let world = &world;
                 let (_, from, to) = runs[r];
-                for i in from..to {
-                    let k = i - start;
+                let mut rest = Rest(&turns, from - start..to - start);
+                while let Some(k) = rest.1.next() {
                     // Every vehicle takes its turn, one without logic
                     // too: the turns go on only past those done.
                     turns.run_as(k, || {

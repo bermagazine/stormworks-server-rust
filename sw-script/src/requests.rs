@@ -93,8 +93,9 @@ impl UnderWay {
         let Some(maker) = MAKER.get().filter(|_| self.0.len() < MOST_UNDER_WAY) else { return };
         if let Some((port, request)) = asked.take() {
             let reply = Reply::default();
-            maker(port, &request, reply.clone());
-            self.0.push((port, request, reply));
+            self.0.push((port, request.clone(), reply.clone()));
+            // In the vehicles' and their microprocessors' order.
+            crate::turn::after(move || maker(port, &request, reply));
         }
     }
 

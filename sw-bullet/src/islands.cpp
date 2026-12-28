@@ -10,10 +10,12 @@
 // contacts and constraints in Bullet's order. A group shares no moving
 // body with another, and what its solving writes is its own: its bodies'
 // velocities and companion ids, its contacts' impulses, its constraints.
-// Standing bodies are only read. A kinematic body is not (its companion id
-// is written) and may be in several islands: groups with one in common go
-// one after the other on one thread. Each thread has a solver of its own,
-// which keeps nothing from group to group but its memory.
+// Bodies that no island moves may be in several. Those that stand and have
+// no mass are only read; a kinematic one, and one that stands and has a mass
+// (a bomb put on nothing), gets a solver body as the moving ones do, its
+// companion id and velocities written: groups with one in common go one
+// after the other on one thread. Each thread has a solver of its own, which
+// keeps nothing from group to group but its memory.
 //
 // Bullet's sorts look the island up through both bodies at every
 // comparison, and its callback goes through all constraints for every
@@ -58,11 +60,21 @@ struct Group {
     int body, bodies, manifold, manifolds, constraint, constraints;
 };
 
-// A kinematic body of a contact or a constraint in a group.
+// A body of a contact or a constraint in a group that is written to and may
+// be in other groups (written_by_many).
 struct Shared {
     const btCollisionObject* body;
     int group;
 };
+
+// getOrInitSolverBody makes a solver body of every kinematic body and of
+// every one with a mass; of these only the moving ones are of one island.
+bool written_by_many(const btCollisionObject* o) {
+    if (!o->isStaticOrKinematicObject()) return false;
+    if (o->isKinematicObject()) return true;
+    const btRigidBody* body = btRigidBody::upcast(o);
+    return body && body->getInvMass() != 0;
+}
 
 // Fewer contacts and constraints than this are solved before another
 // thread would have woken up.
@@ -151,8 +163,8 @@ bool swb_islands_solve(SwIslands* s, btDiscreteDynamicsWorld* world, const btCon
     s->groups.clear();
     s->shared.clear();
     const auto share = [&](const btCollisionObject* a, const btCollisionObject* b) {
-        if (a->isKinematicObject()) s->shared.push_back(Shared{a, (int)s->groups.size()});
-        if (b->isKinematicObject()) s->shared.push_back(Shared{b, (int)s->groups.size()});
+        if (written_by_many(a)) s->shared.push_back(Shared{a, (int)s->groups.size()});
+        if (written_by_many(b)) s->shared.push_back(Shared{b, (int)s->groups.size()});
     };
     Group group = {0, 0, 0, 0, 0, 0};
     const auto close = [&]() {

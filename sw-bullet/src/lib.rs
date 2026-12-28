@@ -231,7 +231,7 @@ mod ffi {
         pub fn swb_ghost_capsule(w: *mut SwWorld, radius: f64, height: f64, pose: *const f64, group: c_int, mask: c_int, user: u64) -> *mut SwGhost;
         pub fn swb_ghost_free(w: *mut SwWorld, g: *mut SwGhost);
         pub fn swb_ghost_set_pose(g: *mut SwGhost, pose: *const f64);
-        pub fn swb_ghost_ignore(g: *mut SwGhost, b: *mut SwBody, ignore: c_int);
+        pub fn swb_ghost_ignore(w: *mut SwWorld, g: *mut SwGhost, b: *mut SwBody, ignore: c_int);
         pub fn swb_ghost_contacts(w: *mut SwWorld, g: *mut SwGhost, out: *mut SwGhostContact, capacity: c_int) -> c_int;
         pub fn swb_ray_all(w: *mut SwWorld, from: *const f64, to: *const f64, group: c_int, mask: c_int, out: *mut SwRayHit, capacity: c_int) -> c_int;
         pub fn swb_ray_solid(w: *mut SwWorld, from: *const f64, to: *const f64, group: c_int, mask: c_int, out: *mut SwRayHit, capacity: c_int) -> c_int;
@@ -1486,7 +1486,7 @@ impl World {
         let raw = unsafe { ffi::swb_ghost_sphere(self.raw, radius, pose.raw().as_ptr(), groups.0, groups.1, self.ghosts.len() as c_int) };
         for body in ignore {
             if let Some(b) = self.body(*body) {
-                unsafe { ffi::swb_ghost_ignore(raw, b, 1) }
+                unsafe { ffi::swb_ghost_ignore(self.raw, raw, b, 1) }
             }
         }
         self.ghosts.push(raw);
@@ -1504,7 +1504,7 @@ impl World {
     /// A ghost does not see a body, or does again.
     pub fn ghost_ignores(&mut self, ghost: Ghost, body: Body, on: bool) {
         if let (Some(raw), Some(b)) = (self.ghost(ghost), self.body(body)) {
-            unsafe { ffi::swb_ghost_ignore(raw, b, c_int::from(on)) }
+            unsafe { ffi::swb_ghost_ignore(self.raw, raw, b, c_int::from(on)) }
         }
     }
 
@@ -2334,6 +2334,173 @@ mod tests {
             // They met each other, and some came to rest.
             assert!(touching > 1000 && slept > 0, "{touching} {slept}");
         }
+    }
+
+    /// Two islands far apart in their order, each joined to the same body
+    /// that stands and has a mass (a bomb put on nothing, with two put on
+    /// it, and others put down between them): the solver writes to that
+    /// body, so both go on one thread.
+    #[test]
+    fn islands_joined_to_one_standing_body_with_a_mass_are_solved_as_bullet_does() {
+        let run = |threads: usize| {
+            let mut world = World::new(180);
+            world.set_collision_threads(threads);
+            let mut watched = Vec::new();
+            let bomb = |world: &mut World, at: [f64; 3], flags: i32| {
+                let body = world.add_box([0.15, 0.1, 0.1], 1.0, Pose::at(at), None, 0.5, 1);
+                world.set_collision_flags(body, flags);
+                body
+            };
+            let stands = bomb(&mut world, [0.0, 900.0, 0.0], 5);
+            for side in [0.3, -0.3] {
+                let hung = bomb(&mut world, [side, 900.0, 0.0], 4);
+                world.add_fixed(hung, stands, [Frame::at([0.0; 3]), Frame::at([side, 0.0, 0.0])]).unwrap();
+                watched.push(hung);
+                for k in 0..200u32 {
+                    let at = [10.0 + 3.0 * f64::from(k % 20), 900.0, side.signum() * (3.0 + 3.0 * f64::from(k / 20))];
+                    let pair = [0.0, 0.5].map(|x| world.add_box([0.2; 3], 20.0, Pose::at([at[0] + x, at[1], at[2]]), None, 0.5, 10));
+                    world.add_hinge(pair[0], pair[1], [Frame::at([0.25, 0.0, 0.0]), Frame::at([-0.25, 0.0, 0.0])], true).unwrap();
+                    watched.extend(pair);
+                }
+            }
+            watched.push(stands);
+            (0..200)
+                .map(|_| {
+                    world.step();
+                    format!("{:?}", watched.iter().map(|&b| world.state(b)).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        let one = run(1);
+        for threads in [2, 4, 8] {
+            let many = run(threads);
+            assert_eq!(one.iter().zip(&many).filter(|(a, b)| a != b).count(), 0, "{threads} threads");
+        }
+    }
+
+    /// What a body or a ghost was told to pass through is forgotten with
+    /// it: of the many made after it, one of which gets its address, none
+    /// falls through the plate, and the ghost meets all of them.
+    #[test]
+    fn a_body_made_later_is_not_ignored_for_one_that_is_gone() {
+        for ghostly in [false, true] {
+            let mut world = World::new(180);
+            let plate = world.add_box([100.0, 0.5, 100.0], 0.0, Pose::at([0.0; 3]), None, 0.5, 1);
+            let ghost = world.add_ghost(60.0, Pose::at([0.0; 3]), (32, ALL_FILTER), &[]);
+            let first = world.add_box([0.25; 3], 10.0, Pose::at([0.0, 5.0, 0.0]), None, 0.5, 2);
+            // As often as it was told, and one time told otherwise.
+            for on in [true, true, false, true] {
+                if ghostly {
+                    world.ghost_ignores(ghost, first, on);
+                } else {
+                    world.ignore(plate, first, on);
+                }
+            }
+            world.step();
+            world.remove_body(first);
+            let place = |k: u32| [f64::from(k % 20) * 2.0 - 20.0, 0.76, f64::from(k / 20) * 2.0 - 20.0];
+            let made: Vec<Body> = (0..400u32).map(|k| world.add_box([0.25; 3], 10.0, Pose::at(place(k)), None, 0.5, 100 + u64::from(k))).collect();
+            world.step();
+            let met: std::collections::BTreeSet<u64> = world.ghost_contacts(ghost).iter().map(|c| c.user).filter(|u| *u >= 100).collect();
+            assert_eq!(met.len(), made.len(), "ghost {ghostly}");
+            for _ in 0..60 {
+                world.step();
+            }
+            assert_eq!(made.iter().filter(|&&b| world.state(b).unwrap().position[1] < 0.5).count(), 0, "ghost {ghostly}");
+        }
+        // Told otherwise as often, or the one that ignores gone: as before.
+        let mut world = World::new(180);
+        let [a, b, c] = [0.0, 0.1, 0.2].map(|x| world.add_box([0.5; 3], 10.0, Pose::at([x, 5.0, 0.0]), None, 0.5, 1));
+        let touching = |world: &mut World| {
+            world.step();
+            world.contacts().len()
+        };
+        for (one, other) in [(a, b), (b, c), (a, c), (a, b)] {
+            world.ignore(one, other, true);
+        }
+        assert_eq!(touching(&mut world), 0);
+        world.ignore(b, a, false);
+        assert_eq!(touching(&mut world), 0);
+        world.remove_body(c);
+        assert_eq!(touching(&mut world), 0);
+        world.ignore(a, b, false);
+        assert!(touching(&mut world) > 0);
+    }
+
+    /// Two bodies that no force moves, found apart in a sub-step, are looked
+    /// at again in the next when one of them may have been pushed: a plate
+    /// with a mass, kinematic or standing, some cm over the ground, and a
+    /// heavy box deep in it from above. The same for ghosts on ground that turns
+    /// its contacts' normals, where a sub-step may drop all points of the
+    /// tick before and only the next find the new ones.
+    #[test]
+    fn pairs_that_may_meet_within_a_step_are_not_left_out() {
+        for (flags, k) in [1, 2].into_iter().flat_map(|flags| (0..16).map(move |k| (flags, k))) {
+            let over = 0.003 * f64::from(k);
+            let run = |threads: usize| {
+                let mut world = World::new(180);
+                world.set_collision_threads(threads);
+                world.add_mesh(&FLOOR, Some((STATIC_FILTER, ALL_FILTER)), 0.8, GROUND).unwrap();
+                let plate = world.add_box([2.0, 0.25, 2.0], 5.0, Pose::at([0.0, 0.29 + over, 0.0]), Some((STATIC_FILTER, ALL_FILTER)), 0.8, 2);
+                world.set_collision_flags(plate, flags);
+                world.add_box([0.5; 3], 5000.0, Pose::at([0.0, 0.84 + over, 0.0]), None, 0.8, 3);
+                (0..10)
+                    .map(|_| {
+                        world.step();
+                        (format!("{:?} {:?}", world.state(plate), world.contacts()), world.contacts().iter().any(|c| c.users == [GROUND, 2] || c.users == [2, GROUND]))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (one, four) = (run(1), run(4));
+            assert!(one.iter().any(|(_, met)| *met), "flags {flags}");
+            assert_eq!(one, four, "flags {flags}, {over} m");
+        }
+
+        let height = |x: f64, z: f64| 0.25 * (0.7 * x).sin() * (0.5 * z).cos();
+        let mut corners = Vec::new();
+        for i in 0..64 {
+            for j in 0..64 {
+                let (x, z) = (f64::from(i) - 32.0, f64::from(j) - 32.0);
+                let p = |x: f64, z: f64| [x, height(x, z), z];
+                corners.extend([p(x, z), p(x, z + 1.0), p(x + 1.0, z + 1.0), p(x, z), p(x + 1.0, z + 1.0), p(x + 1.0, z)]);
+            }
+        }
+        let scene = |threads: usize| {
+            let mut world = World::new(180);
+            world.set_collision_threads(threads);
+            world.set_oriented_ground(true);
+            world.add_mesh(&corners, Some((STATIC_FILTER, ALL_FILTER)), 0.8, GROUND).unwrap();
+            let ghosts: Vec<Ghost> = (0..40)
+                .map(|k| {
+                    if k % 2 == 0 {
+                        world.add_capsule_ghost(0.2, 1.0, Pose::IDENTITY, (0x220, 0x9F), 300 + k)
+                    } else {
+                        world.add_ghost(0.25, Pose::IDENTITY, (0x220, 0x9F), &[])
+                    }
+                })
+                .collect();
+            (world, ghosts)
+        };
+        let ((mut one, ghosts), (mut four, _)) = (scene(1), scene(4));
+        let mut seen = 0;
+        for tick in 0..3000 {
+            for (k, &ghost) in ghosts.iter().enumerate() {
+                let (t, c) = (f64::from(tick), k as f64);
+                let (x, z) = ((t * 0.002 + c).sin() * 30.0, (t * 0.0014 + 2.0 * c).cos() * 30.0);
+                let over = if k % 2 == 0 { 0.6 } else { 0.15 };
+                let pose = Pose::at([x, height(x, z) + over + 0.12 * (t * 0.03 + c).sin(), z]);
+                one.set_ghost_pose(ghost, pose);
+                four.set_ghost_pose(ghost, pose);
+            }
+            one.step();
+            four.step();
+            for &ghost in &ghosts {
+                let (a, b) = (one.ghost_contacts(ghost), four.ghost_contacts(ghost));
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "tick {tick}, {ghost:?}");
+                seen += a.len();
+            }
+        }
+        assert!(seen > 1000, "{seen}");
     }
 
     /// Pairs gone through by several threads (parallel.cpp: the longest

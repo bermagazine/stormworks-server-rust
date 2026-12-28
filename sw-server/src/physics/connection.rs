@@ -457,15 +457,13 @@ impl Connections {
         self.links.len()
     }
 
-    /// Whether a vehicle has a connector, dock or reactor grip with another
-    /// that [`Connections::before_tick`] and [`Connections::after_tick`]
-    /// pass values through from one vehicle's tick to the next.
     /// Every pair of vehicles whose ticks [`Connections::before_tick`] and
     /// [`Connections::after_tick`] hand something from one to the other:
     /// a reactor grip that holds a part of the other, a connector's or a
     /// dock's link that bridges their torque islands, a hardpoint that
     /// launches the other's attachment in this tick (`launching`: its input
-    /// says so before the tick), or their electric networks - unless
+    /// says so before the tick), or, a cable's too, their electric networks -
+    /// unless
     /// both have infinite batteries (`infinite`): then every store slot
     /// lends nothing (`Grid::lend`), the shared store has no capacity and no
     /// tick writes it back (`Grid::end`), and what is handed over is
@@ -473,7 +471,7 @@ impl Connections {
     /// only hands nothing over in the loop (`pass_connections` before it).
     pub(super) fn joined_pairs<'a>(&'a self, infinite: impl Fn(u32) -> bool + 'a, launching: impl Fn((u32, u32)) -> bool + 'a) -> impl Iterator<Item = (u32, u32)> + 'a {
         let grips = self.grips.iter().filter(|g| g.guests.is_some()).map(|g| (g.a.0, g.b.0));
-        let links = self.links.iter().chain(&self.docks).filter(move |l| l.torque || (l.launches && (launching(l.a) || launching(l.b))) || (l.electric.is_some() && !(infinite(l.a.0) && infinite(l.b.0))));
+        let links = self.links.iter().chain(&self.docks).chain(&self.ropes).filter(move |l| l.torque || (l.launches && (launching(l.a) || launching(l.b))) || (l.electric.is_some() && !(infinite(l.a.0) && infinite(l.b.0))));
         grips.chain(links.map(|l| (l.a.0, l.b.0)))
     }
 
@@ -1382,7 +1380,7 @@ fn lock_grip(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::physics::tests::floored;
     use sw_proto::Transform;
@@ -1405,6 +1403,82 @@ mod tests {
         assert!(definition.hull.is_some(), "not weighed: {:?}", definition.unweighed);
         let logic = definition.logic.take();
         Vehicle { transform: Transform { pos, ..Transform::default() }, definition, logic, ..crate::vehicle::tests::small(id) }
+    }
+
+    /// Whether the vehicles of `a_fault_in_a_joined_run_is_passed_on` have
+    /// theirs now.
+    static FAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Called in every vehicle's tick.
+    pub(in crate::physics) fn in_a_tick(vehicle: u32) {
+        match vehicle {
+            987_001 if FAULT.load(std::sync::atomic::Ordering::Relaxed) => panic!("a fault in a vehicle's tick"),
+            987_003 => sw_script::turn::ordered(|| ()),
+            _ => {}
+        }
+    }
+
+    /// A static vehicle with a battery and a hook for electric cables, and
+    /// `rope`, a rope link of its document.
+    fn cabled(rom: &std::path::Path, id: u32, x: i32, rope: &str) -> Vehicle {
+        let text = format!(
+            "<vehicle is_static=\"true\"><bodies><body unique_id=\"{id}\"><components><c d=\"battery_medium\"><o {UP}><vp x=\"{x}\" y=\"9\"/></o></c>\
+             <c d=\"rope_hook_composite\"><o {UP}><vp x=\"{x}\" y=\"5\"/></o></c></components></body></bodies><logic_node_links>{rope}\
+             <logic_node_link type=\"4\"><voxel_pos_0 x=\"{x}\" y=\"5\"/><voxel_pos_1 x=\"{x}\" y=\"10\" z=\"1\"/></logic_node_link></logic_node_links></vehicle>"
+        );
+        let mut v = vehicle(&text, rom, [0.0, 50.0, 0.0], id);
+        v.group_id = 7;
+        v
+    }
+
+    const CABLE: &str = "<logic_node_link type=\"8\"><voxel_pos_0 y=\"6\"/><voxel_pos_1 x=\"30\" y=\"6\"/></logic_node_link>";
+
+    /// Two vehicles that only an electric cable joins hand each other their
+    /// networks' store: one thread ticks them, in their order. With
+    /// infinite batteries nothing goes across.
+    #[test]
+    fn an_electric_cable_joins_two_vehicles_ticks() {
+        let Some(rom) = rom() else { return };
+        let mut vehicles = vec![cabled(&rom, 1, 0, CABLE), cabled(&rom, 2, 30, ""), cabled(&rom, 3, 60, "")];
+        let mut physics = Physics::new(None, Vec::new());
+        assert!(vehicles.iter_mut().all(|v| physics.add(v)));
+        for tick in 1..=3 {
+            physics.tick_logic(&mut vehicles, tick);
+            physics.step(&mut vehicles, tick);
+        }
+        assert!(physics.connections.has_rope_electric());
+        assert_eq!(physics.joined_groups(&vehicles), [0, 0, 2]);
+        for v in &mut vehicles {
+            v.logic.as_mut().unwrap().set_infinite_batteries(true);
+        }
+        assert_eq!(physics.joined_groups(&vehicles), [0, 1, 2]);
+    }
+
+    /// A panic in the tick of the first of two joined vehicles, while a
+    /// third on another thread waits for its turn after both: the tick ends
+    /// and panics as well (the server's own threads end the process at
+    /// once).
+    #[test]
+    fn a_fault_in_a_joined_run_is_passed_on() {
+        let Some(rom) = rom() else { return };
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut vehicles = vec![cabled(&rom, 987_001, 0, CABLE), cabled(&rom, 987_002, 30, ""), cabled(&rom, 987_003, 60, "")];
+            let mut physics = Physics::new(None, Vec::new());
+            assert!(vehicles.iter_mut().all(|v| physics.add(v)));
+            for tick in 1..=3 {
+                physics.tick_logic(&mut vehicles, tick);
+                physics.step(&mut vehicles, tick);
+            }
+            let groups = physics.joined_groups(&vehicles);
+            assert_eq!(groups, [0, 0, 2]);
+            let mut batch = |tick| physics.tick_batch(&mut vehicles, 0, &groups, tick, &mut 0, &mut Vec::new(), 4);
+            assert_eq!(batch(4), 3);
+            FAULT.store(true, std::sync::atomic::Ordering::Relaxed);
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| batch(5)));
+            let _ = ended.send(done.is_err());
+        });
+        assert_eq!(end.recv_timeout(std::time::Duration::from_secs(60)), Ok(true), "the tick did not end, or was taken for done");
     }
 
     /// A static plate with a fuel assembly on it and, a vehicle of its own

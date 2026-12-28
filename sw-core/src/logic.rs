@@ -3911,7 +3911,7 @@ impl Logic {
 /// together.
 fn run_chips<const TELL: bool>(chips: &mut [Chip], bools: &[bool], numbers: &[f32], composites: &[Composite], purse: Option<&mut crate::chip::Purse>) -> (bool, u64) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    let purses: Vec<_> = purse.iter().flat_map(|p| chips.iter().map(|_| std::sync::Mutex::new(p.part()))).collect();
+    let purses: Vec<_> = purse.iter().flat_map(|p| p.parts(chips.len())).map(std::sync::Mutex::new).collect();
     let turns = sw_script::turn::Turns::new(chips.len());
     let (changed, took) = (AtomicBool::new(false), AtomicU64::new(0));
     crate::workers::share_mut(chips, |j, chip| {

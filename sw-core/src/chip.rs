@@ -72,6 +72,19 @@ pub struct Purse {
     /// all ran in it.
     spent: i64,
     last: Option<i64>,
+    /// Of one of [`Purse::parts`]: what is owed with all parts together.
+    together: Together,
+}
+
+/// What the parts of a purse owe together: nothing of what a purse is, any
+/// two are equal.
+#[derive(Debug, Clone, Default)]
+struct Together(Option<std::sync::Arc<std::sync::atomic::AtomicI64>>);
+
+impl PartialEq for Together {
+    fn eq(&self, _: &Together) -> bool {
+        true
+    }
 }
 
 impl Purse {
@@ -101,14 +114,23 @@ impl Purse {
 
     /// Whether every script will get its turn in this tick whatever the
     /// order, even if they take twice as long as in the last one: then the
-    /// microprocessors may run side by side, each with a [`Purse::part`].
+    /// microprocessors may run side by side, each with one of
+    /// [`Purse::parts`].
     pub fn has_room(&self) -> bool {
         self.turn == 0 && self.last.is_some_and(|last| self.owed + 2 * last < self.burst())
     }
 
-    /// What is owed now, for one microprocessor's scripts.
-    pub fn part(&self) -> Purse {
-        Purse { owed: self.owed, wide: self.wide, ..Purse::default() }
+    /// The purse for each of `count` microprocessors side by side. What one
+    /// takes all of them owe: scripts that suddenly take far longer than in
+    /// the last tick are put off as they are one after the other, but for
+    /// those already begun on the other threads.
+    pub fn parts(&self, count: usize) -> Vec<Purse> {
+        let together = Together(Some(std::sync::Arc::new(self.owed.into())));
+        vec![Purse { wide: self.wide, together, ..Purse::default() }; count]
+    }
+
+    fn owes(&self) -> i64 {
+        self.together.0.as_ref().map_or(self.owed, |all| all.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Takes back the parts of the microprocessors, in their order.
@@ -126,15 +148,19 @@ impl Purse {
         if one < self.turn || self.put_off.is_some() {
             return false;
         }
-        if self.owed >= self.burst() {
+        if self.owes() >= self.burst() {
             self.put_off = Some(one);
         }
         self.put_off.is_none()
     }
 
     fn took(&mut self, time: std::time::Duration) {
-        self.owed += time.as_micros() as i64;
-        self.spent += time.as_micros() as i64;
+        let time = time.as_micros() as i64;
+        self.spent += time;
+        match &self.together.0 {
+            Some(all) => _ = all.fetch_add(time, std::sync::atomic::Ordering::Relaxed),
+            None => self.owed += time,
+        }
     }
 
     /// Runs one script outside a microcontroller, a mod's part's: in its

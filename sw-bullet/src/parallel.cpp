@@ -38,6 +38,7 @@
 #include "btBulletCollisionCommon.h"
 #include "BulletCollision/BroadphaseCollision/btOverlappingPairCache.h"
 #include "BulletCollision/CollisionDispatch/btCollisionDispatcher.h"
+#include "BulletDynamics/Dynamics/btRigidBody.h"
 #include "LinearMath/btPoolAllocator.h"
 
 #ifdef _MSC_VER
@@ -307,9 +308,10 @@ public:
             pair_log = &m_logs[i];
             pair_took = Kept::of(pairs[i]).took;
             swb_dispatch_parallel = true;
+            const bool was_empty = keeps_empty(pairs[i]);
             const unsigned long long began = __rdtsc();
             (*nearCallback)(pairs[i], *this, dispatchInfo);
-            const unsigned empty = keeps_empty(pairs[i]) ? m_step : 0;
+            const unsigned empty = was_empty && keeps_empty(pairs[i]) ? m_step : 0;
             Kept::set(pairs[i], Kept{(unsigned)btMin((__rdtsc() - began) >> 4, 1ull << 30), empty});
             swb_dispatch_parallel = false;
             pair_took = 0;
@@ -384,9 +386,9 @@ private:
     // What a pair keeps of the last sub-step it was gone through in, in a
     // field that Bullet has no use of and copies with the pair: how long it
     // took, and the step if neither of its bodies moves within a step and
-    // they did not touch - until the next step they then do not, and going
-    // through it again would change nothing (a player's capsules and ghosts
-    // among a base's meshes).
+    // they did not touch, neither before nor after - until the next step
+    // they then do not, and going through it again would change nothing (a
+    // player's capsules and ghosts among a base's meshes).
     struct Kept {
         unsigned took, empty_in;
         static Kept of(const btBroadphasePair& pair) {
@@ -396,10 +398,19 @@ private:
         static void set(btBroadphasePair& pair, Kept k) { pair.m_internalInfo1 = (void*)(uintptr_t)((unsigned long long)k.empty_in << 32 | k.took); }
     };
 
+    // Whether a step leaves a body where it is. One that stands or is
+    // kinematic, with a mass, may still be pushed out of what it touches
+    // (the solver's split impulse).
+    static bool stays(const btCollisionObject* o) {
+        if (!o->isStaticOrKinematicObject()) return false;
+        const btRigidBody* body = o->hasContactResponse() ? btRigidBody::upcast(o) : 0;
+        return !body || body->getInvMass() == 0;
+    }
+
     static bool keeps_empty(const btBroadphasePair& pair) {
-        const btCollisionObject* a = static_cast<const btCollisionObject*>(pair.m_pProxy0->m_clientObject);
-        const btCollisionObject* b = static_cast<const btCollisionObject*>(pair.m_pProxy1->m_clientObject);
-        if (!a->isStaticOrKinematicObject() || !b->isStaticOrKinematicObject()) return false;
+        if (!stays(static_cast<const btCollisionObject*>(pair.m_pProxy0->m_clientObject)) ||
+            !stays(static_cast<const btCollisionObject*>(pair.m_pProxy1->m_clientObject)))
+            return false;
         if (!pair.m_algorithm) return true;
         static thread_local btManifoldArray manifolds;
         manifolds.resizeNoInitialize(0);

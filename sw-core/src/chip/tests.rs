@@ -1105,11 +1105,10 @@ fn a_purse_taken_in_parts_is_the_same_purse() {
         };
         (0..12).for_each(|script| run(&mut whole, script));
         if parted.has_room() {
-            let own: Vec<Purse> = (0..3).map(|chip| {
-                let mut own = parted.part();
-                (0..4).for_each(|k| run(&mut own, chip * 4 + k));
-                own
-            }).collect();
+            let mut own = parted.parts(3);
+            for (chip, own) in (0..).zip(&mut own) {
+                (0..4).for_each(|k| run(own, chip * 4 + k));
+            }
             own.iter().for_each(|own| parted.take_back(own));
             parts += 1;
         } else {
@@ -1120,15 +1119,50 @@ fn a_purse_taken_in_parts_is_the_same_purse() {
     }
     assert!(parts > 100 && alone > 100, "{parts} {alone}");
     // What one part puts off is counted among all scripts.
-    let (mut purse, mut second) = (Purse::default(), Purse::default());
+    let mut purse = Purse::default();
     purse.begin(true);
-    let mut first = purse.part();
-    (0..4).for_each(|_| assert!(first.lets()));
+    let mut own = purse.parts(2);
+    (0..4).for_each(|_| assert!(own[0].lets()));
     for _ in 0..3 {
-        if second.lets() {
-            second.took(Duration::from_millis(13));
+        if own[1].lets() {
+            own[1].took(Duration::from_millis(13));
         }
     }
-    [first, second].iter().for_each(|own| purse.take_back(own));
+    own.iter().for_each(|own| purse.take_back(own));
     assert!(purse.is_behind() && purse.put_off == Some(6));
+}
+
+/// Scripts that cost little in the last tick and much in this one get no
+/// more time side by side than one after the other, but for those that were
+/// begun at once on other threads; the first put off is the next to run.
+#[test]
+fn microprocessors_side_by_side_share_one_vehicles_time() {
+    use std::time::Duration;
+    let mut purse = Purse::default();
+    let run = |own: &mut Purse, time: Duration| {
+        let lets = own.lets();
+        if lets {
+            own.took(time);
+        }
+        lets
+    };
+    for _ in 0..3 {
+        purse.begin(true);
+        (0..200).for_each(|_| assert!(run(&mut purse, Duration::from_micros(10))));
+    }
+    purse.begin(true);
+    assert!(purse.has_room());
+    let mut own = purse.parts(200);
+    // Four threads begin one each before any is done.
+    assert!(own[..4].iter_mut().all(Purse::lets));
+    own[..4].iter_mut().for_each(|own| own.took(Duration::from_millis(10)));
+    assert_eq!(own[4..].iter_mut().map(|own| run(own, Duration::from_millis(10))).filter(|ran| *ran).count(), 0);
+    own.iter().for_each(|own| purse.take_back(own));
+    assert!(purse.is_behind() && purse.put_off == Some(4) && purse.seen == 200 && purse.owed >= 40_000);
+    let next = (0..).find(|_| {
+        purse.begin(true);
+        assert!(!purse.has_room());
+        (0..200).map(|k| (k, purse.lets())).find(|(_, lets)| *lets).is_some_and(|(k, _)| k == 4)
+    });
+    assert!(next.is_some_and(|ticks| ticks < 5), "{next:?}");
 }
