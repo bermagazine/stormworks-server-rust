@@ -24,12 +24,15 @@
 //! ([`WorldSave::of`]) and written on a thread of its own ([`Saver`]).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use sw_core::definition::Catalog;
 use sw_core::item::Item;
 use sw_core::logic::weapon::Ammunition;
 use sw_core::logic::{ButtonState, Logic};
+use sw_core::path_graph::PlacedNode;
 use sw_script::addon::TileInventory;
+use sw_script::playlist::Zone;
 use sw_proto::{Object, PoolItem, Transform};
 
 use crate::vehicle::{Definition, FromWorkbench, Record, Vehicle, VehicleState};
@@ -98,17 +101,43 @@ pub fn store(path: &Path, characters: &[(u64, Object)]) -> std::io::Result<()> {
 
 /// Writes a file so that it is either the old one or the new one, never a
 /// part of the new: next to it first (`<file>.new`), onto the disk, then
-/// renamed over it.
+/// renamed over it. Whose it is and who may read it stay as they were: the
+/// configuration has the server's password in it.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".new");
     let temporary = Path::new(&temporary);
     let mut file = std::fs::File::create(temporary)?;
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(path) {
+        use std::os::unix::fs::{fchown, MetadataExt};
+        // Another's stays another's only where root writes it.
+        let _ = fchown(&file, Some(old.uid()), Some(old.gid()));
+        file.set_permissions(old.permissions())?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(temporary, path)
+}
+
+/// Writes the addons' `g_savedata` beside a save's world file
+/// (`addons.bin`): none at all takes away what an earlier save left there.
+/// Without addons in this run (`None`) what the server's own save has stays
+/// for later, and goes along into one of another name.
+pub fn store_addons(world: &Path, own: &Path, saved: Option<&[(String, sw_script::savedata::Saved)]>) -> std::io::Result<()> {
+    let path = world.with_file_name("addons.bin");
+    let bytes = match saved {
+        Some([]) => None,
+        Some(saved) => Some(sw_script::savedata::encode(saved)),
+        None if world == own => return Ok(()),
+        None => std::fs::read(own.with_file_name("addons.bin")).ok(),
+    };
+    match bytes {
+        Some(bytes) => write_whole(&path, &bytes),
+        None => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -120,10 +149,12 @@ const WORLD_EXT_MAGIC: u32 = 0x5357_4631; // "SWF1", fuel-only stocks, day lengt
 const WORLD_EXT_V2_MAGIC: u32 = 0x5357_4632; // "SWF2", complete tile inventories, day length, then rods.
 const WORLD_EXT_V3_MAGIC: u32 = 0x5357_4633; // "SWF3", as SWF2 with the vehicles' records before the rods.
 const WORLD_EXT_V4_MAGIC: u32 = 0x5357_4634; // "SWF4", as SWF3 with the vehicles' ammunition and the researched components after the records.
+const WORLD_EXT_V5_MAGIC: u32 = 0x5357_4635; // "SWF5", as SWF4 with the addons' part of the world before the rods.
 
 /// The events of the world a player changes and the server keeps for who
 /// joins later (`Sessions::menu`): the environment (65: the fish, the oil
-/// and mineral deposits, as `Sessions::world_to_keep` puts them in), the
+/// and mineral deposits, the volcanoes, as `Sessions::world_to_keep` puts
+/// them in; 66, the oil on the sea, is added there when there is any), the
 /// time of day (87), the date (88: the original's save has `day`, `month`,
 /// `year` of its clock, `sub_1401B3DA0`; the month is the season of the
 /// weather's temperature), whether it goes on (89), the weather (90), the
@@ -132,6 +163,9 @@ const WORLD_EXT_V4_MAGIC: u32 = 0x5357_4634; // "SWF4", as SWF3 with the vehicle
 /// custom menu settings (135).
 pub const KEPT_EVENTS: [u32; 11] = [65, 87, 88, 89, 90, 93, 98, 122, 125, 128, 135];
 const MENU_EVENT: u32 = 135;
+/// The event of the oil on the sea (half a megabyte): kept only when a
+/// world has or had some.
+pub const OIL_SPILL_EVENT: u32 = 66;
 /// The menu settings' number in the file: what it was up to v1.15.27, so
 /// that saves made then still read.
 const MENU_EVENT_IN_FILE: u32 = 136;
@@ -177,9 +211,40 @@ pub struct WorldSave {
     /// changed the configuration since gets the configuration's. Written
     /// immediately before the final drill-rods section.
     pub day_length: Option<(u32, u32)>,
+    /// What addons made of the world; `None` when none were loaded and in
+    /// a file written before it was kept.
+    pub addon_world: Option<AddonWorld>,
     /// The components researched by name that event 128 does not list
     /// ([`World::researched`]).
     pub researched: Vec<String>,
+}
+
+/// The addons' part of the world that the original's `scene.xml` keeps
+/// (1.15.33): every zone, those of the environment locations too
+/// (`<cargo>`, `sub_14052B160`), the path nodes (`tiles/addon_nodes`) and
+/// the counter of `server.getMapID` (`scene@script_ui_id_counter`). With
+/// it the environment locations are not spawned again (`sub_140613030`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AddonWorld {
+    pub map_ids: i64,
+    pub zones: Arc<Vec<Zone>>,
+    pub nodes: Arc<Vec<PlacedNode>>,
+    /// The ids the saved vehicles had, in their order: the vehicles come
+    /// back with new ones, and a zone's parent is found by its old one.
+    pub vehicles: Vec<u32>,
+}
+
+impl AddonWorld {
+    /// The zones' parents by their vehicles' new ids (`sub_14052D320`); a
+    /// vehicle that is gone is no parent.
+    fn renumber(&mut self, new: &[(u32, u32)]) {
+        if self.zones.iter().any(|z| z.parent_vehicle_id != 0) {
+            for zone in Arc::make_mut(&mut self.zones).iter_mut().filter(|z| z.parent_vehicle_id != 0) {
+                zone.parent_vehicle_id = new.iter().find(|(old, _)| *old == zone.parent_vehicle_id).map_or(0, |(_, id)| *id);
+            }
+        }
+        self.vehicles.clear();
+    }
 }
 
 /// A drill rod as it is kept: its object's transform (rows, its centre
@@ -279,6 +344,7 @@ impl WorldSave {
             // (`Sessions::world_to_keep`).
             rods: Vec::new(),
             day_length: None,
+            addon_world: None,
             researched: world.researched().to_vec(),
         }
     }
@@ -313,7 +379,7 @@ impl WorldSave {
         }
         // Keep the tail self-identifying so the old untagged fuel-only and
         // live rods/day-length(/records) tails remain unambiguous when read.
-        b.u32(WORLD_EXT_V4_MAGIC);
+        b.u32(WORLD_EXT_V5_MAGIC);
         // Keep old callers that only set `tile_fuel` writable during the
         // format transition; complete rows are authoritative when present.
         let legacy_rows: Vec<_> = if self.tile_inventory.is_empty() {
@@ -361,6 +427,7 @@ impl WorldSave {
         for name in &self.researched {
             b.bytes(name.as_bytes());
         }
+        b.option(self.addon_world.as_ref(), Out::addon_world);
         // Last section in world.bin by design: tools and old loaders can
         // locate the complete rods payload at EOF.
         b.u32(self.rods.len() as u32);
@@ -428,11 +495,12 @@ impl WorldSave {
         let (mut tile_fuel, mut tile_inventory, mut rods, mut day_length) = (Vec::new(), Vec::new(), Vec::new(), None);
         let mut records: Option<Vec<Option<Record>>> = None;
         let (mut ammunition, mut researched) = (Vec::new(), Vec::new());
+        let mut addon_world: Option<AddonWorld> = None;
         // Whether the money was still counted up to 2^32 - 1 as it was written.
         let mut unsigned_money = true;
         if !r.0.is_empty() {
             let first = u32::from_le_bytes(r.0.get(..4).ok_or("cut short in world extension")?.try_into().expect("4 bytes"));
-            if matches!(first, WORLD_EXT_V4_MAGIC | WORLD_EXT_V3_MAGIC | WORLD_EXT_V2_MAGIC) {
+            if matches!(first, WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC | WORLD_EXT_V3_MAGIC | WORLD_EXT_V2_MAGIC) {
                 r.u32()?;
                 for _ in 0..r.count()? {
                     let tile = (r.i32()?, r.i32()?);
@@ -444,7 +512,7 @@ impl WorldSave {
                 if first != WORLD_EXT_V2_MAGIC {
                     records = Some(read_records(&mut r)?);
                 }
-                if first == WORLD_EXT_V4_MAGIC {
+                if matches!(first, WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC) {
                     unsigned_money = false;
                     for _ in 0..r.count()? {
                         let bytes = r.bytes()?;
@@ -454,6 +522,9 @@ impl WorldSave {
                     for _ in 0..r.count()? {
                         researched.push(String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "a component's name that is not text")?);
                     }
+                }
+                if first == WORLD_EXT_V5_MAGIC {
+                    addon_world = r.option(In::addon_world)?;
                 }
                 rods = read_rods(&mut r)?;
                 if !r.0.is_empty() {
@@ -505,6 +576,10 @@ impl WorldSave {
                 }
             }
         }
+        // The ids of the vehicles read, in their order.
+        if let Some(addons) = &mut addon_world {
+            addons.vehicles = read_at.iter().filter_map(|at| addons.vehicles.get(*at).copied()).collect();
+        }
         if let Some(records) = records {
             for (v, at) in vehicles.iter_mut().zip(&read_at) {
                 v.record = records.get(*at).cloned().flatten();
@@ -521,7 +596,7 @@ impl WorldSave {
                 value.copy_from_slice(&most.to_le_bytes());
             }
         }
-        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched }, bad))
+        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched, addon_world }, bad))
     }
 
     /// Puts what was kept into a world set up from the recording, before
@@ -534,7 +609,7 @@ impl WorldSave {
         // One that is done by now is not begun again.
         world.set_research(self.events.iter().find(|e| e.type_id == 125).cloned());
         for event in &self.events {
-            if !KEPT_EVENTS.contains(&event.type_id) || event.type_id == 125 {
+            if !KEPT_EVENTS.contains(&event.type_id) && event.type_id != OIL_SPILL_EVENT || event.type_id == 125 {
                 continue;
             }
             if event.type_id == MENU_EVENT && self.config_menu.as_deref() != menu_now {
@@ -574,11 +649,17 @@ impl WorldSave {
         // The vehicles of one spawn, saved one after the other, come back
         // as one group: (definitions, what of the save each is).
         let mut group: Vec<(Definition, &SavedVehicle)> = Vec::new();
+        // The old id of each of the group's vehicles, and of all their new.
+        let (mut old, mut renumbered) = (Vec::new(), Vec::new());
+        let old_ids = self.addon_world.as_ref().map_or(&[][..], |a| &a.vehicles[..]);
         for (at, saved) in self.vehicles.iter().enumerate() {
             let text = sw_proto::pack::unpack(&saved.definition).and_then(|t| String::from_utf8(t).ok());
             // A vehicle saved before documents were cut may be several now.
             match text.map(|t| Definition::cut(&t, catalog.as_deref_mut())) {
-                Some(Ok(definitions)) => group.extend(definitions.into_iter().map(|d| (d, saved))),
+                Some(Ok(definitions)) => {
+                    old.extend(definitions.iter().map(|_| old_ids.get(at).copied()));
+                    group.extend(definitions.into_iter().map(|d| (d, saved)));
+                }
                 Some(Err(reason)) => done.notes.push(format!("vehicle {:?} left out: {reason}", saved.name)),
                 None => done.notes.push(format!("vehicle {:?} left out: its document does not unpack", saved.name)),
             }
@@ -587,8 +668,14 @@ impl WorldSave {
                 continue;
             }
             if !group.is_empty() {
+                let before = done.vehicles.len();
                 restore_group(world, std::mem::take(&mut group), &mut done);
+                renumbered.extend(old.drain(..).zip(&done.vehicles[before..]).filter_map(|(old, new)| Some((old?, *new))));
             }
+        }
+        done.addon_world = self.addon_world.clone();
+        if let Some(addons) = &mut done.addon_world {
+            addons.renumber(&renumbered);
         }
         done
     }
@@ -649,6 +736,9 @@ fn restore_group(world: &mut World, group: Vec<(Definition, &SavedVehicle)>, don
 pub struct Restored {
     /// The ids of the vehicles that came back.
     pub vehicles: Vec<u32>,
+    /// The addons' part of the world, for the addons' load
+    /// (`Sessions::set_addon_world`).
+    pub addon_world: Option<AddonWorld>,
     /// What did not come back, and other things worth a line in the log.
     pub notes: Vec<String>,
 }
@@ -698,6 +788,11 @@ impl Saver {
         let path = self.path.clone();
         self.running = Some(std::thread::spawn(move || write_world(&path, &save)));
         true
+    }
+
+    /// Whether a writing is still going on.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
     }
 
     /// How the last writing went, once it is done.
@@ -805,6 +900,34 @@ impl Out {
             self.i32(a.ammo_damage);
             self.u32(a.loaded);
             a.stored.iter().for_each(|n| self.u32(*n));
+        }
+    }
+    fn addon_world(&mut self, a: &AddonWorld) {
+        self.0.extend(a.map_ids.to_le_bytes());
+        self.u32(a.vehicles.len() as u32);
+        a.vehicles.iter().for_each(|id| self.u32(*id));
+        self.u32(a.zones.len() as u32);
+        for z in a.zones.iter() {
+            self.u32(z.component_id);
+            self.i32(z.kind);
+            self.u32(z.parent_vehicle_id);
+            z.parent_transform.iter().for_each(|v| self.f32(*v));
+            self.bytes(z.name.as_bytes());
+            self.bytes(z.tags_full.as_bytes());
+            z.transform.iter().for_each(|v| self.f64(*v));
+            self.i32(z.zone_type);
+            z.bounds.iter().for_each(|v| self.f64(*v));
+            self.f32(z.radius);
+            self.u32(z.tags.len() as u32);
+            z.tags.iter().for_each(|t| self.bytes(t.as_bytes()));
+            self.u8(u8::from(z.show_on_map));
+        }
+        self.u32(a.nodes.len() as u32);
+        for n in a.nodes.iter() {
+            n.at.iter().for_each(|v| self.f32(*v));
+            self.bytes(n.tags.as_bytes());
+            self.u32(n.links.len() as u32);
+            n.links.iter().for_each(|l| self.u32(*l));
         }
     }
     fn vehicle(&mut self, v: &SavedVehicle) {
@@ -932,6 +1055,48 @@ impl<'a> In<'a> {
             kept.push(Ammunition { body, component, ammo_type, ammo_damage, loaded, stored: [self.u32()?, self.u32()?, self.u32()?, self.u32()?, self.u32()?] });
         }
         Ok(kept)
+    }
+    fn floats<const N: usize>(&mut self) -> Result<[f32; N], String> {
+        let mut all = [0.0; N];
+        for v in &mut all {
+            *v = self.f32()?;
+        }
+        Ok(all)
+    }
+    fn doubles<const N: usize>(&mut self) -> Result<[f64; N], String> {
+        let mut all = [0.0; N];
+        for v in &mut all {
+            *v = self.f64()?;
+        }
+        Ok(all)
+    }
+    fn text(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "text that is not text".into())
+    }
+    fn list<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T, String>) -> Result<Vec<T>, String> {
+        (0..self.count()?).map(|_| read(self)).collect()
+    }
+    fn addon_world(&mut self) -> Result<AddonWorld, String> {
+        let map_ids = i64::from_le_bytes(self.take()?);
+        let vehicles = self.list(In::u32)?;
+        let zones = self.list(|r| {
+            Ok(Zone {
+                component_id: r.u32()?,
+                kind: r.i32()?,
+                parent_vehicle_id: r.u32()?,
+                parent_transform: r.floats()?,
+                name: r.text()?,
+                tags_full: r.text()?,
+                transform: r.doubles()?,
+                zone_type: r.i32()?,
+                bounds: r.doubles()?,
+                radius: r.f32()?,
+                tags: r.list(In::text)?,
+                show_on_map: r.u8()? != 0,
+            })
+        })?;
+        let nodes = self.list(|r| Ok(PlacedNode { at: r.floats()?, tags: r.text()?, links: r.list(In::u32)? }))?;
+        Ok(AddonWorld { map_ids, zones: Arc::new(zones), nodes: Arc::new(nodes), vehicles })
     }
     fn vehicle(&mut self) -> Result<SavedVehicle, String> {
         let name = String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "a name that is not text")?;
@@ -1267,10 +1432,11 @@ mod tests {
         let encoded = saved.encode();
         assert_eq!(WorldSave::decode(&encoded).unwrap().0.events, saved.events);
         // SWF3: the same without the counts of the ammunition and of the
-        // researched components, both 0, before the rods' count.
+        // researched components, both 0, and the addons' "none", before the
+        // rods' count.
         let body = &encoded[WORLD_MAGIC.len() + 4..encoded.len() - 4];
-        let tag = body.windows(4).rposition(|w| w == WORLD_EXT_V4_MAGIC.to_le_bytes()).unwrap();
-        let mut old = body[..body.len() - 8].to_vec();
+        let tag = body.windows(4).rposition(|w| w == WORLD_EXT_V5_MAGIC.to_le_bytes()).unwrap();
+        let mut old = body[..body.len() - 9].to_vec();
         old[tag..tag + 4].copy_from_slice(&WORLD_EXT_V3_MAGIC.to_le_bytes());
         let read = WorldSave::decode(&frame(&old)).unwrap().0;
         assert_eq!(read.events, [currency(i32::MAX as u32, 12)]);
@@ -1362,6 +1528,98 @@ mod tests {
         <c d=\"launcher\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"1\"/></o></c>\
         </components></body></bodies></vehicle>";
 
+    fn zone(parent_vehicle_id: u32) -> Zone {
+        let component = sw_script::playlist::Component { kind: 10, id: 7, name: "type=mission_zone,size=small".into(), display_name: "pad".into(), show_on_map: true, ..Default::default() };
+        Zone { parent_vehicle_id, ..Zone::new(&component, &sw_script::addon::translation([1000.0, 2.0, 3.0]), |_, _| None) }
+    }
+
+    /// The zones, path nodes and map id counter are read back as they were;
+    /// put into a world, a zone's vehicle is the one that came back.
+    #[test]
+    fn the_addons_part_of_the_world_comes_back() {
+        let (world, _) = played();
+        let mut saved = WorldSave::of(&world, 7, false, None, &[]);
+        let ids: Vec<u32> = { let mut ids: Vec<u32> = world.records().map(|v| v.id).collect(); ids.sort_unstable(); ids };
+        let last = *ids.last().unwrap();
+        let node = PlacedNode { at: [1.5, -2.5], tags: "ocean_path".into(), links: vec![0, 4] };
+        saved.addon_world = Some(AddonWorld { map_ids: 41, zones: Arc::new(vec![zone(0), zone(last), zone(9999)]), nodes: Arc::new(vec![node.clone()]), vehicles: ids });
+        let (read, bad) = WorldSave::decode(&saved.encode()).unwrap();
+        assert_eq!((&read, bad), (&saved, 0));
+
+        let mut fresh = base();
+        // One more vehicle first, so that the ids differ.
+        let panel = Definition::parse(PANEL, Some(&mut catalog())).unwrap();
+        fresh.spawn_vehicle("other", panel, Transform::default());
+        let done = read.restore(&mut fresh, Some(&mut catalog()), None);
+        let addons = done.addon_world.unwrap();
+        let new = *done.vehicles.last().unwrap();
+        assert_ne!(new, last);
+        assert_eq!(addons.zones.iter().map(|z| z.parent_vehicle_id).collect::<Vec<_>>(), [0, new, 0]);
+        assert_eq!((addons.map_ids, &addons.nodes[..]), (41, &[node][..]));
+
+        // The first vehicle does not read: the last is still the zone's.
+        let encoded = saved.encode();
+        let mut body = encoded[WORLD_MAGIC.len() + 4..encoded.len() - 4].to_vec();
+        let mut first = Out::default();
+        first.vehicle(&saved.vehicles[0]);
+        let at = body.windows(first.0.len()).position(|w| w == first.0).unwrap();
+        body[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (read, bad) = WorldSave::decode(&frame(&body)).unwrap();
+        assert_eq!((read.vehicles.len(), bad), (saved.vehicles.len() - 1, 1));
+        let done = read.restore(&mut base(), Some(&mut catalog()), None);
+        assert_eq!(done.addon_world.unwrap().zones[1].parent_vehicle_id, *done.vehicles.last().unwrap());
+    }
+
+    /// The addons' file beside a world is this save's: an older one's does
+    /// not stay when the addons have nothing to keep, and a run without
+    /// addons keeps its own.
+    #[test]
+    fn the_addons_file_is_of_the_save_it_is_beside() {
+        let dir = std::env::temp_dir().join(format!("sw-addons-bin-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("own")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let (own, other) = (dir.join("own/world.bin"), dir.join("other/world.bin"));
+        let read = |world: &Path| std::fs::read(world.with_file_name("addons.bin")).ok().map(|b| sw_script::savedata::decode(&b).unwrap().len());
+        let lua = sw_script::mlua::Lua::new();
+        let saved = sw_script::savedata::write(&lua, &lua.create_table().unwrap()).unwrap();
+        store_addons(&own, &own, Some(&[("one".into(), saved)])).unwrap();
+        assert_eq!((read(&own), read(&other)), (Some(1), None));
+        store_addons(&own, &own, None).unwrap();
+        store_addons(&other, &own, None).unwrap();
+        assert_eq!((read(&own), read(&other)), (Some(1), Some(1)));
+        store_addons(&own, &own, Some(&[])).unwrap();
+        store_addons(&other, &own, None).unwrap();
+        assert_eq!((read(&own), read(&other)), (None, None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Who may read a file is not changed by writing it anew.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_anew_is_as_private_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("sw-private-{}", std::process::id()));
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_whole(&path, b"new").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file of before the addons' part (`SWF4`) reads as one without it.
+    #[test]
+    fn a_save_without_zones_still_reads() {
+        let (world, _) = played();
+        let saved = WorldSave::of(&world, 7, false, None, &[]);
+        let encoded = saved.encode();
+        let mut body = encoded[WORLD_MAGIC.len() + 4..encoded.len() - 4].to_vec();
+        let tag = body.windows(4).rposition(|w| w == WORLD_EXT_V5_MAGIC.to_le_bytes()).unwrap();
+        body[tag..tag + 4].copy_from_slice(&WORLD_EXT_V4_MAGIC.to_le_bytes());
+        // The addons' "none", before the rods' count.
+        assert_eq!(body.remove(body.len() - 5), 0);
+        assert_eq!(WorldSave::decode(&frame(&body)).unwrap(), (saved, 0));
+    }
+
     #[test]
     fn both_untagged_world_tail_formats_remain_readable() {
         let empty = WorldSave {
@@ -1376,6 +1634,7 @@ mod tests {
             tile_inventory: Vec::new(),
             rods: Vec::new(),
             day_length: None,
+            addon_world: None,
             researched: Vec::new(),
         };
         let encoded = empty.encode();
@@ -1411,7 +1670,7 @@ mod tests {
         assert!(read.tile_fuel.is_empty());
         assert_eq!(read.rods, [SavedRod { transform, segments: 7 }]);
         assert_eq!(read.day_length, Some((30, 1)));
-        assert_eq!(body_len, 47, "the v4 tagged writer appends a 25-byte empty tail");
+        assert_eq!(body_len, 48, "the v5 tagged writer appends a 26-byte empty tail");
 
         // The anti-steal tail (deploy-next16, a3f0648): rods, the day
         // lengths, then the vehicles' records - here none for no vehicles.
@@ -1477,7 +1736,7 @@ mod tests {
         // The same save as deploy-next16 writes it: after the tiles, the
         // rods, the day's length and the records, with no warehouse rows.
         let body = &encoded[WORLD_MAGIC.len() + 4..encoded.len() - 4];
-        let tag = body.windows(4).rposition(|w| w == WORLD_EXT_V4_MAGIC.to_le_bytes()).unwrap();
+        let tag = body.windows(4).rposition(|w| w == WORLD_EXT_V5_MAGIC.to_le_bytes()).unwrap();
         let mut live = body[..tag].to_vec();
         live.extend(1u32.to_le_bytes());
         for v in [0.5f64; 16] {
@@ -1525,7 +1784,7 @@ mod tests {
         let body_start = WORLD_MAGIC.len() + 4;
         let body_len = u32::from_le_bytes(data[WORLD_MAGIC.len()..body_start].try_into().unwrap()) as usize;
         // Omit the tagged inventory/day/records/rods extension.
-        let old_body_len = data[body_start..body_start + body_len].windows(4).rposition(|w| w == WORLD_EXT_V4_MAGIC.to_le_bytes()).unwrap();
+        let old_body_len = data[body_start..body_start + body_len].windows(4).rposition(|w| w == WORLD_EXT_V5_MAGIC.to_le_bytes()).unwrap();
         let old_body = &data[body_start..body_start + old_body_len];
         let mut old = WORLD_MAGIC.to_vec();
         old.extend((old_body_len as u32).to_le_bytes());
@@ -1557,9 +1816,9 @@ mod tests {
         let len = u32::from_le_bytes(body[WORLD_MAGIC.len()..WORLD_MAGIC.len() + 4].try_into().unwrap()) as usize;
         // Without the vehicle count, tile-state count and tagged extension
         // (tag, rows' count, day length none, the counts of the records, the
-        // ammunition, the researched components and the rods): this older
-        // file ends at its vehicle list.
-        let mut inner = body[WORLD_MAGIC.len() + 4..WORLD_MAGIC.len() + 4 + len - 33].to_vec();
+        // ammunition and the researched components, addons none, the rods'
+        // count): this older file ends at its vehicle list.
+        let mut inner = body[WORLD_MAGIC.len() + 4..WORLD_MAGIC.len() + 4 + len - 34].to_vec();
         inner.extend(2u32.to_le_bytes());
         inner.extend(3u32.to_le_bytes());
         inner.extend([9, 9, 9]);

@@ -1778,6 +1778,16 @@ impl Vehicle {
         all
     }
 
+    /// Event 31 `set_vehicle_gun` applied: the count of a gun part, kept in
+    /// the state block too, from which each tick takes the weapons.
+    pub fn set_ammo(&mut self, body: u32, component: u32, ammo: i32) {
+        let Some(logic) = self.logic.as_mut() else { return };
+        logic.weapons_mut().set_ammo(body, component, ammo);
+        if let Some(state) = self.state.as_mut() {
+            logic.write_weapon_state(&state.places, &mut state.block);
+        }
+    }
+
     /// One tick of the vehicle's logic. The class-53 mineral converter
     /// sends event 29 when a recipe changes hopper levels. Other component
     /// state reaches clients through the world's scheduler

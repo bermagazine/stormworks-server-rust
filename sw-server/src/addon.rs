@@ -14,10 +14,11 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use sw_script::addon::{Access, AiRecord, AiSet, TileInventory};
-use sw_script::addon::{AddonInfo, Addons, Arg, VehicleComponents, ComponentData, ComponentKey, ComponentList, ComponentSpawn, ComponentValues, VehicleSet, FishHotspot, FishKind, Host, Matrix, VehicleFlag, Note, Player, Setting, SpawnedComponent, VehicleButton, VehicleButtonQuery, VehicleButtonValue, VehicleData, ObjectData};
+use sw_script::addon::{AddonInfo, Addons, Arg, VehicleComponents, ComponentData, ComponentKey, ComponentList, ComponentSpawn, ComponentValues, VehicleSet, FishHotspot, FishKind, Host, Matrix, VehicleFlag, Note, Player, Setting, SeatControls, SpawnedComponent, Tile, Told, VehicleButtonValue, VehicleData, ObjectData, Volcano};
 use sw_script::playlist::Component;
 
 use super::{send_event, Peer, PeerState, Sessions};
@@ -28,6 +29,11 @@ use sw_proto::{Event, Object, PoolItem, Transform};
 /// for the next tick (an addon that spawns a vehicle in each
 /// `onVehicleSpawn` must not hold the tick up for ever).
 const CALLBACKS_PER_TICK: usize = 256;
+
+/// The callbacks the original queues itself (`game+416`, types 0 to 7 of
+/// `sub_14052E1D0`, 1.15.33); every other one it calls at once.
+const QUEUED: [&str; 8] =
+    ["onVehicleSpawn", "onVehicleLoad", "onVehicleUnload", "onVehicleTeleport", "onVehicleDespawn", "onObjectLoad", "onObjectUnload", "onGroupSpawn"];
 
 /// Scene slot +656: sub_1405B0EC0 -> sub_140483230 (1.15.27).
 /// The two original grids are 256x256 at (0,0,0) and 96x96 at
@@ -115,6 +121,10 @@ fn placed_matrix(at: Matrix, old: [f64; 3], id: u32, others: impl Iterator<Item 
 /// The name of a peer-ring record whose join has not been accepted
 /// (`sub_140172150`).
 const UNNAMED_CLIENT: &str = "unnamed client";
+/// The name of the server's own peer 0 (`sub_140171740`).
+const OWN_PEER: &str = "Server";
+/// What follows each message of an addon's failure (`sub_1404FAE30`).
+const RELOAD_HINT: &[u8] = b"If your game has recently updated; ?reload_scripts may fix errors in the default scripts!";
 
 /// A peer's admin and auth flags as the original's record holds them
 /// (`peer+162`, `peer+163`): set from the lists only at `c2s_set_loaded`
@@ -173,7 +183,16 @@ struct State {
     dlc: [bool; 3],
     started: Instant,
     /// The zones of the world (`game+763032`).
-    zones: Vec<sw_script::playlist::Zone>,
+    zones: Arc<Vec<sw_script::playlist::Zone>>,
+    /// The path nodes the environment locations placed (`grid+264`), and
+    /// the graph made of them after the `onCreate`s (`sub_140613030`).
+    nodes: Arc<Vec<sw_core::path_graph::PlacedNode>>,
+    paths: Option<sw_core::path_graph::PathGraph>,
+    /// A tick has passed: the volcanoes have found their tiles (`+144`,
+    /// 0x140547AD0) and `getVolcanos` lists them.
+    volcanoes_found: bool,
+    /// Ticks until the server's own peer joins; 0 once it has.
+    own_join_in: u8,
     /// What the vehicle setters queued (the ring at `game+496`), in order.
     sets: Vec<QueuedSet>,
     /// The `network_name` (`obj+1224`) of the objects addons spawned
@@ -270,6 +289,7 @@ impl Listed {
     fn of(list: ComponentList) -> Listed {
         match list {
             ComponentList::Seat => Listed::Seat,
+            ComponentList::Button => Listed::Button,
             ComponentList::Sign => Listed::Sign,
             ComponentList::Dial => Listed::Dial,
             ComponentList::Tank => Listed::Water,
@@ -330,7 +350,8 @@ fn component_name(plan: &sw_core::blueprint::ComponentPlan, d: &sw_core::definit
 }
 
 /// A component's table (its class's vt+1176): the name, its origin voxel
-/// and the class's values; `None` where the values are not modelled.
+/// and the class's values: those of a new component where this server has
+/// none of its own for it.
 fn component_data(
     catalog: &mut sw_core::definition::Catalog,
     vehicle: &crate::vehicle::Vehicle,
@@ -357,42 +378,48 @@ fn component_data(
         Listed::RopeHook => ComponentValues::Plain,
         // `sub_140271940`: by the definition's `button_type` (`def+3444`).
         Listed::Button => {
-            let sw_core::logic::Kind::Button(button) = part(logic?)? else { return None };
+            let (on, value, value2) = match logic.and_then(part) {
+                Some(sw_core::logic::Kind::Button(b)) => (b.button_is_on, b.output_float, b.output_float_2),
+                _ => (false, 0.0, 0.0),
+            };
             ComponentValues::Button(match d.button_type {
-                5 => VehicleButtonValue::Value(button.output_float),
-                6 => VehicleButtonValue::Values(button.output_float, button.output_float_2),
-                _ => VehicleButtonValue::On(button.button_is_on),
+                5 => VehicleButtonValue::Value(value),
+                6 => VehicleButtonValue::Values(value, value2),
+                _ => VehicleButtonValue::On(on),
             })
         }
-        Listed::Dial => match part(logic?)? {
-            sw_core::logic::Kind::Indicator { value_f32, value_f32_2, .. } => ComponentValues::Dial(value_f32, value_f32_2),
-            _ => return None,
+        Listed::Dial => match logic.and_then(part) {
+            Some(sw_core::logic::Kind::Indicator { value_f32, value_f32_2, .. }) => ComponentValues::Dial(value_f32, value_f32_2),
+            _ => ComponentValues::Dial(0.0, 0.0),
         },
         Listed::Water => {
             // `sub_14030C9B0`: litres are the units times 10; a gas slot
             // 60 times more.
-            let (v, fluid_type) = logic?.drive().fluids.tank(body, index as u32)?;
+            let (v, fluid_type) = match logic.and_then(|l| l.drive().fluids.tank(body, index as u32)) {
+                Some((v, fluid_type)) => (*v, fluid_type),
+                None => (sw_core::fluid::Volume::empty(0.0), 0),
+            };
             const GAS: [bool; 13] = [false, false, false, true, true, false, false, true, false, false, true, true, true];
             let values = std::array::from_fn(|k| if GAS[k] { v.vol[k] * 60.0 * 10.0 } else { v.vol[k] * 10.0 });
             ComponentValues::Tank { value: v.total * 10.0, values, capacity: v.cap * 10.0, fluid_type }
         }
         Listed::Battery => {
-            let logic = logic?;
-            let sw_core::logic::Kind::Cell { cell } = part(logic)? else { return None };
-            let drive = logic.drive();
-            let slot = drive.power.slots.get(drive.cells.get(cell as usize)?.a as usize)?;
+            let slot = logic.and_then(|logic| {
+                let sw_core::logic::Kind::Cell { cell } = part(logic)? else { return None };
+                let drive = logic.drive();
+                drive.power.slots.get(drive.cells.get(cell as usize)?.a as usize)
+            });
             // `sub_1403151B0`: the charge over (capacity - 10) / capacity,
             // at most 1, and 0 for what is not above 0.
-            let charge = slot.p_charge / ((slot.p_capacity - 10.0) / slot.p_capacity);
+            let charge = slot.map_or(0.0, |slot| slot.p_charge / ((slot.p_capacity - 10.0) / slot.p_capacity));
             ComponentValues::Battery(if charge > 0.0 { charge.min(1.0) } else { 0.0 })
         }
         Listed::Steam => {
-            let steam = logic?.steam();
-            let c = steam.at(body, position).and_then(|p| steam.parts.get(p as usize)).and_then(|p| steam.c.get(p.c as usize));
+            let c = logic.map(|l| l.steam()).and_then(|steam| steam.at(body, position).and_then(|p| steam.parts.get(p as usize)).and_then(|p| steam.c.get(p.c as usize)));
             ComponentValues::Hopper(c.map(|c| (c.counts, c.capacity)))
         }
         Listed::Weapon => {
-            let (ammo, capacity) = logic?.weapons().ammo_of(body, index as u32)?;
+            let (ammo, capacity) = logic.and_then(|l| l.weapons().ammo_of(body, index as u32)).unwrap_or_default();
             ComponentValues::Weapon(ammo, capacity)
         }
     };
@@ -415,6 +442,12 @@ fn set_event_head(vehicle: u32, body: u32, voxel: [i32; 3]) -> Vec<u8> {
 /// The game as an addon's functions see it.
 pub(super) struct Game<'a> {
     pub(super) s: &'a mut Sessions,
+}
+
+/// The CRT's `rand()`.
+fn rand(seed: &mut u32) -> u32 {
+    *seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+    (*seed >> 16) & 0x7FFF
 }
 
 /// The name in a playlist's `playlist.xml` (`<playlist ... name="...">`).
@@ -475,45 +508,6 @@ fn player_look_direction(look: [f32; 2]) -> [f32; 3] {
         direction.iter_mut().for_each(|v| *v /= length);
         direction
     }
-}
-
-/// The button table available from the original's component getter, limited
-/// to components with an explicit supported `custom_name`.
-///
-/// The original searches all components before calling their vtable +1176;
-/// if the first coordinate/name match is not a button, or has only a
-/// localized default name, this partial model returns no table. Its API
-/// status remains P and those misses are not exact `nil, false` claims.
-fn custom_vehicle_button(
-    definition: &crate::vehicle::Definition,
-    logic: Option<&sw_core::logic::Logic>,
-    query: VehicleButtonQuery,
-) -> Option<VehicleButton> {
-    let logic = logic?;
-    for (body_index, components) in definition.component_plans.iter().enumerate() {
-        for (component_index, component) in components.iter().enumerate() {
-            let custom_name = component.custom_name.as_deref().filter(|name| !name.is_empty());
-            let matches = match &query {
-                VehicleButtonQuery::Name(wanted) => custom_name.is_some_and(|name| name.as_bytes() == wanted.as_slice()),
-                VehicleButtonQuery::Position(wanted) => component.position == *wanted,
-            };
-            if !matches {
-                continue;
-            }
-            let name = custom_name?;
-            let part = logic.parts().iter().find(|part| part.body as usize == body_index && part.component as usize == component_index)?;
-            let sw_core::logic::Kind::Button(button) = part.kind else {
-                return None;
-            };
-            let value = match button.kind {
-                5 => VehicleButtonValue::Value(button.output_float),
-                6 => VehicleButtonValue::Values(button.output_float, button.output_float_2),
-                _ => VehicleButtonValue::On(button.button_is_on),
-            };
-            return Some(VehicleButton { name: name.to_owned(), position: component.position, value });
-        }
-    }
-    None
 }
 
 /// The place and rotation a matrix stands for (its scale is let go).
@@ -816,8 +810,7 @@ fn component_object(id: i32, component: &Component, at: Matrix) -> Option<Object
 impl Sessions {
     /// The host's `rand()` (MSVC's), the one its weapons draw from.
     fn host_rand(&mut self) -> u32 {
-        self.host_seed = self.host_seed.wrapping_mul(214_013).wrapping_add(2_531_011);
-        (self.host_seed >> 16) & 0x7FFF
+        rand(&mut self.host_seed)
     }
 
     /// The vehicles of an addon's vehicle component, from its file, at
@@ -850,10 +843,6 @@ impl Sessions {
         let name = file.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let ids = self.spawn_vehicles_with(&name, definitions, transform_of(&at), &records)?;
         let group = self.world.as_ref()?.record(ids[0]).map_or(ids[0], |v| v.group_id);
-        for one in &ids {
-            self.addon_vehicle_spawned(*one, None, 0);
-        }
-        self.addon_group_spawned(ids[0], None, 0);
         Some((ids, group))
     }
 
@@ -862,6 +851,60 @@ impl Sessions {
     /// Playlists without a script are left out. Returns how many addons
     /// there are.
     pub fn load_playlists(&mut self, cfg: &ServerConfig, server_dir: &Path) -> usize {
+        let list = self.read_playlists(cfg, server_dir);
+        self.set_playlists(cfg, list)
+    }
+
+    /// `?reload_scripts` (1.15.33: `sub_140613750`): every addon's
+    /// `onDestroy`, then the playlists read anew from their folders and run
+    /// with the `g_savedata` they had before it, `onCreate(false)`. What
+    /// they made in the world stays. The callbacks waiting that the original
+    /// calls at once are the old scripts' still, those it queues itself
+    /// ([`QUEUED`]) the new ones'.
+    pub fn reload_playlists(&mut self, cfg: &ServerConfig, server_dir: &Path) -> usize {
+        for _ in 0..CALLBACKS_PER_TICK {
+            let Some(pending) = self.addons.as_mut().map(|h| &mut h.state.pending) else { return 0 };
+            let Some((callback, args)) = pending.iter().position(|(callback, _)| !QUEUED.contains(callback)).and_then(|at| pending.remove(at)) else { break };
+            let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
+            self.addon_notes(notes);
+        }
+        let Some(saved) = self.addons.as_ref().map(|h| h.addons.savedata()) else { return 0 };
+        self.stop_addons();
+        let list = self.read_playlists(cfg, server_dir);
+        let mut addons = Addons::new();
+        for (info, source) in list {
+            addons.add_playlist(info, &source);
+        }
+        addons.set_saved(saved);
+        if let Some(host) = self.addons.as_mut() {
+            host.addons = addons;
+            host.state.http = crate::http::Requests::default();
+        }
+        self.run_loaded(false, None)
+    }
+
+    /// Runs the addons' texts, makes the environment locations of a world
+    /// that has none yet (with `new`), calls the addons' `onCreate` and
+    /// makes the path graph, in this order (`sub_140613030`, 1.15.33; seen
+    /// on it: a text finds no zone, `onCreate` all of them and no graph).
+    /// Returns how many addons there are.
+    fn run_loaded(&mut self, is_world_create: bool, new: Option<&ServerConfig>) -> usize {
+        let notes = self.with_addons(|addons, game| addons.run_texts(game));
+        self.addon_notes(notes);
+        if let Some(cfg) = new {
+            self.environment(cfg);
+        }
+        let notes = self.with_addons(|addons, game| addons.create(game, is_world_create));
+        self.addon_notes(notes);
+        self.make_paths();
+        let host = self.addons.as_ref().map(|h| (&h.addons, h.state.zones.len()));
+        let (count, off, zones) = host.map_or((0, 0, 0), |(a, z)| (a.len(), a.list().iter().filter(|a| a.off().is_some()).count(), z));
+        self.info(format!("addons: {count} loaded, {} running, {zones} zone(s) in the world", count - off));
+        count
+    }
+
+    /// The playlists of the configuration, each with its script's text.
+    fn read_playlists(&mut self, cfg: &ServerConfig, server_dir: &Path) -> Vec<(AddonInfo, Vec<u8>)> {
         let mut list = Vec::new();
         for path in &cfg.playlists {
             let folder = server_dir.join(path);
@@ -880,10 +923,11 @@ impl Sessions {
             };
             let source = std::fs::read(folder.join("script.lua")).unwrap_or_default();
             let name = playlist.name.clone().unwrap_or_else(|| path.clone());
-            let info = AddonInfo { name, path: path.clone(), file_store: playlist.file_store, locations: playlist.locations, folder: Some(folder.clone()) };
+            // Store 3 is a path as it is (`sub_140531DF0`, 1.15.33).
+            let info = AddonInfo { name, path: path.replace('\\', "/"), file_store: 3, locations: playlist.locations, folder: Some(folder.clone()) };
             list.push((info, source));
         }
-        self.set_playlists(cfg, list)
+        list
     }
 
     /// Runs these addons - name, folder, the text of `script.lua` - with
@@ -893,30 +937,34 @@ impl Sessions {
         self.set_playlists(cfg, list)
     }
 
-    /// Makes a new world's addons of these playlists: their environment
-    /// locations are spawned (the zones), then each script's text is run
-    /// and its `onCreate(true)` called (`sub_1405BE9E0`, the branch without
-    /// a saved scene). Returns how many addons there are.
+    /// Makes a world's addons of these playlists and runs them
+    /// ([`Sessions::run_loaded`]). Returns how many addons there are.
     pub fn set_playlists(&mut self, cfg: &ServerConfig, list: Vec<(AddonInfo, Vec<u8>)>) -> usize {
         self.initialize_currency(cfg.starting_currency);
         let mut addons = Addons::new();
-        let tiles = self.world.as_ref().map_or_else(Vec::new, |w| w.tiles());
-        let mut zones = Vec::new();
+        // A saved world's zones and path nodes are the save's, and its
+        // environment locations are not spawned again (`sub_140613030`); a
+        // save of before they were kept has none, and they are made anew.
+        let kept = self.addon_world.take();
+        let new = kept.is_none().then_some(cfg);
+        if let Some(kept) = &kept {
+            self.info(format!("addons: {} zone(s) and {} path node(s) as saved; environment locations are only made in a new world", kept.zones.len(), kept.nodes.len()));
+        }
+        let crate::save::AddonWorld { map_ids, zones, nodes, .. } = kept.unwrap_or_default();
         for (info, source) in list {
-            let (made, left) = crate::playlist::environment_zones(&info, &tiles, cfg.dlc_arid, cfg.dlc_space);
-            if left > 0 {
-                self.info(format!("addon {:?}: {left} component(s) of its environment locations are not spawned (only their zones are)", info.name));
-            }
-            zones.extend(made);
             addons.add_playlist(info, &source);
         }
         let state = State {
             pending: VecDeque::new(),
-            map_ids: 0,
+            map_ids,
             settings: settings(cfg),
             dlc: [cfg.dlc_weapons, cfg.dlc_arid, cfg.dlc_space],
             started: Instant::now(),
             zones,
+            nodes,
+            paths: None,
+            volcanoes_found: false,
+            own_join_in: 3,
             sets: Vec::new(),
             object_names: sw_core::hash::HashMap::default(),
             ai: sw_core::hash::HashMap::default(),
@@ -930,16 +978,73 @@ impl Sessions {
         // text ran, and `onCreate(false)`.
         let saved = self.addon_saved.take();
         let is_world_create = saved.is_none();
-        if let Some(saved) = saved {
-            addons.set_saved(saved);
+        match saved {
+            Some(saved) => addons.set_saved(saved),
+            None => addons.number_as_new(),
         }
         self.addons = Some(Box::new(AddonHost { addons, state }));
-        let notes = self.with_addons(|addons, game| addons.load(game, is_world_create));
-        self.addon_notes(notes);
-        let host = self.addons.as_ref().map(|h| (&h.addons, h.state.zones.len()));
-        let (count, off, zones) = host.map_or((0, 0, 0), |(a, z)| (a.len(), a.list().iter().filter(|a| a.off().is_some()).count(), z));
-        self.info(format!("addons: {count} loaded, {} running, {zones} zone(s) in the world", count - off));
-        count
+        self.run_loaded(is_world_create, new)
+    }
+
+    /// Spawns the environment locations of the addons' playlists
+    /// (`sub_1405446B0`, 1.15.33). Of each component every addon is told at
+    /// once, `onSpawnAddonComponent` with the id 0 of what is no object
+    /// (`sub_14052C080`).
+    fn environment(&mut self, cfg: &ServerConfig) {
+        let Some(host) = &self.addons else { return };
+        let mut made = crate::playlist::Environment::default();
+        let mut seed = self.host_seed;
+        let tiles = self.world.as_ref().map_or_else(Vec::new, |w| w.tiles());
+        let mut left = Vec::new();
+        for addon in host.addons.list() {
+            let floor = |x: f64, z: f64| self.world.as_ref().and_then(|w| w.sea_floor_height_at(x, z));
+            made.spawn(&addon.info, addon.place(), &tiles, [cfg.dlc_arid, cfg.dlc_space], &floor, &mut || rand(&mut seed));
+            if made.left > 0 {
+                left.push((addon.info.name.clone(), made.left));
+            }
+        }
+        self.host_seed = seed;
+        for (name, left) in left {
+            self.info(format!("addon {name:?}: {left} component(s) of its environment locations are not spawned (only their zones and path nodes are)"));
+        }
+        if let Some(host) = &mut self.addons {
+            host.state.nodes = Arc::new(made.nodes);
+        }
+        let mut zones = made.zones.into_iter();
+        for (kind, name, place) in made.told {
+            if let (10, Some(host)) = (kind, &mut self.addons) {
+                Arc::make_mut(&mut host.state.zones).extend(zones.next());
+            }
+            let args = [Arg::Int(0), Arg::Text(name), Arg::Text(sw_script::playlist::component_type_name(kind).to_owned()), Arg::Int(place as i64)];
+            let notes = self.with_addons(|addons, game| addons.fire(game, "onSpawnAddonComponent", &args));
+            self.addon_notes(notes);
+        }
+    }
+
+    /// The path graph of the first grid (`sub_1404D8A00`), 256 x 256 cells
+    /// about the origin, once for a world.
+    fn make_paths(&mut self) {
+        let Some(host) = self.addons.as_mut().filter(|h| h.state.paths.is_none()) else { return };
+        let tiles = self.world.as_ref().map_or_else(Default::default, |w| w.tiles().into_iter().filter(|t| on_first_grid(t.0, t.1)).map(|t| (t.0, t.1)).collect());
+        host.state.paths = Some(sw_core::path_graph::PathGraph::new(&host.state.nodes, &tiles, (0, 0), (256, 256)));
+    }
+
+    /// The addons' part of a saved world (zones, path nodes, the map id
+    /// counter), before the addons are loaded.
+    pub fn set_addon_world(&mut self, saved: crate::save::AddonWorld) {
+        self.addon_world = Some(saved);
+    }
+
+    /// The addons' part of the world for the save: what the loaded addons
+    /// have, else what an earlier save had. `leave_out` are the vehicles
+    /// that are not saved.
+    pub(super) fn addon_world_to_keep(&self, leave_out: &[u32]) -> Option<crate::save::AddonWorld> {
+        let mut vehicles: Vec<u32> = self.world.as_ref()?.records().map(|v| v.id).filter(|id| !leave_out.contains(id)).collect();
+        vehicles.sort_unstable();
+        let Some(host) = &self.addons else {
+            return self.addon_world.clone().map(|kept| crate::save::AddonWorld { vehicles, ..kept });
+        };
+        Some(crate::save::AddonWorld { map_ids: host.state.map_ids, zones: host.state.zones.clone(), nodes: host.state.nodes.clone(), vehicles })
     }
 
     /// The addons' `g_savedata` of a saved world: the addons loaded next
@@ -1087,6 +1192,14 @@ impl Sessions {
         true
     }
 
+    /// A command of the server's own: from peer -1 (`server.command`) or
+    /// its peer 0.
+    fn own_addon_command(&mut self, text: &str, peer: i64) {
+        let mut args = vec![Arg::Text(text.to_owned()), Arg::Int(peer), Arg::Bool(true), Arg::Bool(true)];
+        args.extend(text.split(' ').map(|w| Arg::Text(w.to_owned())));
+        self.addon_event("onCustomCommand", args);
+    }
+
     /// `onVehicleSpawn(vehicle_id, peer_id, x, y, z, cost, group_id)`; the
     /// peer is -1 when no player spawned it. The cost is what the spawn
     /// took of the money ([`Sessions::charge_spawn`]), a number (`(double)`
@@ -1114,6 +1227,24 @@ impl Sessions {
     /// vehicles (`sub_1405FF0A0` 4), with the same cost
     /// (`sub_1404DB9A0`).
     pub(super) fn addon_group_spawned(&mut self, vehicle_id: u32, peer: Option<u16>, cost: i32) {
+        self.addon_group_event(vehicle_id, peer, cost);
+        let group = self.world.as_ref().and_then(|w| w.record(vehicle_id)).map(|v| v.group_id);
+        if let Some(group) = group {
+            self.addon_group_loaded(group);
+        }
+    }
+
+    /// What `server.spawnVehicle` and `spawnAddonVehicle` made: here the
+    /// group's callback is the first (`sub_1405F8290`, 1.15.33).
+    fn addon_host_spawned(&mut self, ids: &[u32], group: u32) {
+        self.addon_group_event(ids[0], None, 0);
+        for one in ids {
+            self.addon_vehicle_spawned(*one, None, 0);
+        }
+        self.addon_group_loaded(group);
+    }
+
+    fn addon_group_event(&mut self, vehicle_id: u32, peer: Option<u16>, cost: i32) {
         if self.addons.is_none() {
             return;
         }
@@ -1122,6 +1253,12 @@ impl Sessions {
         let group = v.group_id;
         let args = vec![Arg::Int(i64::from(group)), Arg::Int(peer.map_or(-1, i64::from)), Arg::Num(x), Arg::Num(y), Arg::Num(z), Arg::Num(f64::from(cost))];
         self.addon_event("onGroupSpawn", args);
+    }
+
+    fn addon_group_loaded(&mut self, group: u32) {
+        if self.addons.is_none() {
+            return;
+        }
         // The original queues `onVehicleLoad(vehicle_id)` (type 1,
         // `sub_1404D9DD0`) when its own load of a vehicle is done
         // (`sub_1404E45B0`), which the streamer starts for vehicles near a
@@ -1139,9 +1276,25 @@ impl Sessions {
         if self.addons.is_none() {
             return;
         }
+        self.own_peer_joins();
         self.drain_addon_events();
-        let notes = self.with_addons(|addons, game| addons.fire(game, "onTick", &[Arg::Int(1)]));
+        let players = self.peer_ring().count();
+        let mut told = Vec::new();
+        let notes = self.with_addons(|addons, game| {
+            let (notes, lines) = addons.tick(game, players);
+            told = lines;
+            notes
+        });
         self.addon_notes(notes);
+        if let Some(host) = &mut self.addons {
+            host.state.volcanoes_found = true;
+        }
+        for Told { path, messages } in told {
+            for message in messages {
+                self.tell_everyone(&Event::ChatMessage { text: message.into_bytes(), sender: path.clone().into_bytes() });
+                self.tell_everyone(&Event::ChatMessage { text: RELOAD_HINT.to_vec(), sender: b"[Server]".to_vec() });
+            }
+        }
         // `sub_1404A3530`: the http requests, between the `onTick`s and
         // the setters' records; each answer to every addon at once.
         let answers = self.addons.as_mut().map_or_else(Vec::new, |h| h.state.http.tick());
@@ -1328,9 +1481,7 @@ impl Sessions {
                 let mut b = set_event_head(record.vehicle, body, voxel);
                 b.extend_from_slice(&ammo.to_le_bytes());
                 items.push(PoolItem { type_id: 31, body: b });
-                if let Some(logic) = vehicle.logic.as_mut() {
-                    logic.weapons_mut().set_ammo(body, index as u32, ammo);
-                }
+                vehicle.set_ammo(body, index as u32, ammo);
             }
         }
         for item in items {
@@ -1363,15 +1514,25 @@ impl Sessions {
         notes
     }
 
-    /// What went wrong in the addons goes to the log; the first error of
-    /// each callback of an addon also to everybody's chat, under the
-    /// addon's name, as the original tells it.
+    /// The server's own peer joins in the third tick: `onPlayerJoin` with
+    /// steam id 0, "Server", peer 0, an admin (seen on the original).
+    fn own_peer_joins(&mut self) {
+        let Some(host) = self.addons.as_mut() else { return };
+        if host.state.own_join_in == 0 {
+            return;
+        }
+        host.state.own_join_in -= 1;
+        if host.state.own_join_in == 0 {
+            let args = [Arg::Int(0), Arg::Text(OWN_PEER.to_owned()), Arg::Int(0), Arg::Bool(true), Arg::Bool(true)];
+            let notes = self.with_addons(|addons, game| addons.fire(game, "onPlayerJoin", &args));
+            self.addon_notes(notes);
+        }
+    }
+
+    /// What went wrong in the addons goes to the log, the first error of
+    /// each callback of an addon only.
     fn addon_notes(&mut self, notes: Vec<Note>) {
         for note in notes {
-            if note.first {
-                let line = Event::ChatMessage { text: note.text.clone().into_bytes(), sender: note.name.clone().into_bytes() };
-                self.tell_everyone(&line);
-            }
             let text = format!("addon {:?}: {}", note.name, note.text);
             if note.switched_off {
                 self.warn(text);
@@ -1425,7 +1586,11 @@ impl Host for Game<'_> {
     /// "unnamed client" with the connection's steam id; the flags and the
     /// character come at `c2s_set_loaded`.
     fn players(&self) -> Vec<Player> {
-        self.s
+        // The server's own peer is the first (seen on the original): an
+        // admin without a character, at the origin.
+        let own = Player { name: OWN_PEER.to_owned(), admin: true, auth: true, position: Some([0.0; 3]), ..Player::default() };
+        let others = self
+            .s
             .peer_ring()
             .map(|(peer_id, steam_id, peer)| match peer {
                 Some(p) => {
@@ -1443,8 +1608,8 @@ impl Host for Game<'_> {
                     }
                 }
                 None => Player { peer_id, name: UNNAMED_CLIENT.to_owned(), steam_id, ..Player::default() },
-            })
-            .collect()
+            });
+        std::iter::once(own).chain(others).collect()
     }
 
     fn player_look_direction(&self, peer: u16) -> Option<[f32; 3]> {
@@ -1527,9 +1692,68 @@ impl Host for Game<'_> {
         found
     }
 
-    fn vehicle_button(&self, vehicle_id: u32, query: VehicleButtonQuery) -> Option<VehicleButton> {
-        let vehicle = self.s.world.as_ref()?.spawned().iter().find(|vehicle| vehicle.id == vehicle_id)?;
-        custom_vehicle_button(&vehicle.definition, vehicle.logic.as_ref(), query)
+    fn set_vehicle_seat(&mut self, vehicle_id: u32, key: ComponentKey, controls: SeatControls) {
+        // `sub_140606AA0` by name, `sub_140606CC0` by voxel: a loaded
+        // vehicle's seat gets its inputs at once - its first two axes are
+        // the second and the first given - and keeps them until somebody
+        // else writes them.
+        let s = &mut *self.s;
+        let (Some(world), Some(catalog)) = (s.world.as_mut(), s.catalog.as_mut()) else { return };
+        let Some(vehicle) = world.spawned_mut().iter_mut().find(|v| v.id == vehicle_id) else { return };
+        let Some((body, index)) = find_listed(catalog, &vehicle.definition, Listed::Seat, &key) else { return };
+        let voxel = vehicle.definition.component_plans[body as usize][index].position;
+        let Some(logic) = vehicle.logic.as_mut() else { return };
+        let Some(seat) = logic.seat_at(body, voxel) else { return };
+        let [first, second, third, fourth] = controls.axes;
+        let hotkeys = controls.buttons.iter().enumerate().fold(0, |keys, (k, held)| keys | u64::from(*held) << k);
+        logic.set_seat_controls(seat, [second, first, third, fourth], hotkeys, controls.trigger);
+    }
+
+    fn spawn_vehicle_rope(&mut self, a: (u32, [i32; 3]), b: (u32, [i32; 3]), length: f32, kind: u32) {
+        // `sub_140609990`: both vehicles must be; loaded or not.
+        let s = &mut *self.s;
+        let Some(world) = s.world.as_mut() else { return };
+        if world.record(a.0).is_none() || world.record(b.0).is_none() {
+            return;
+        }
+        let hung = s.physics.as_mut().is_some_and(|p| p.script_rope(world.spawned_mut(), [a, b], length, kind));
+        if !hung {
+            // The record as it is made (`create_rope`): no bodies.
+            s.tell_everyone(&Event::CreateRope { vehicle_a: a.0, body_a: 0, voxel_a: a.1, vehicle_b: b.0, body_b: 0, voxel_b: b.1, kind, flags: [false; 4] });
+        }
+    }
+
+    fn oil_spill(&self, at: [f64; 3]) -> f32 {
+        self.s.oil_spill().at(at)
+    }
+
+    fn set_oil_spill(&mut self, at: [f64; 3], amount: f32) {
+        self.s.oil_spill_mut().set(at, amount);
+    }
+
+    fn volcanos(&self) -> Vec<Volcano> {
+        // None before the first tick's end, not in its `onTick` either
+        // (seen on 1.15.33).
+        if self.s.volcanoes().is_empty() || !self.s.addons.as_ref().is_some_and(|h| h.state.volcanoes_found) {
+            return Vec::new();
+        }
+        let tiles = self.s.world.as_ref().map_or_else(Vec::new, |w| w.tiles());
+        let name = |tile: (i32, i32)| tiles.iter().find(|t| (t.0, t.1) == tile).map(|t| t.2.clone()).unwrap_or_default();
+        self.s.volcanoes().iter().map(|v| Volcano { tile_name: name(v.tile), at: v.position, tile: v.tile }).collect()
+    }
+
+    fn spawn_volcano(&mut self, at: &Matrix) -> bool {
+        self.s.spawn_volcano(at)
+    }
+
+    fn path(&mut self, from: [f32; 2], to: [f32; 2], required: &[String], avoided: &[String]) -> Vec<[f32; 2]> {
+        // `sub_140606F20`: over the first grid's graph; before it is made
+        // over one without nodes.
+        let Some(host) = self.s.addons.take() else { return Vec::new() };
+        let (s, none) = (&mut *self.s, Default::default());
+        let way = host.state.paths.as_ref().unwrap_or(&none).path(from, to, required, avoided, || s.host_rand());
+        self.s.addons = Some(host);
+        way
     }
 
     fn set_vehicle_transform(&mut self, vehicle_id: u32, at: Matrix) -> bool {
@@ -1605,15 +1829,14 @@ impl Host for Game<'_> {
         let ids = s.spawn_vehicles(name, definitions, transform_of(&at))?;
         let id = ids[0];
         let group = s.world.as_ref()?.record(id).map_or(id, |v| v.group_id);
-        for one in &ids {
-            s.addon_vehicle_spawned(*one, None, 0);
-        }
-        s.addon_group_spawned(id, None, 0);
+        s.addon_host_spawned(&ids, group);
         Some((id, group))
     }
 
     fn spawn_addon_vehicle(&mut self, addon: usize, component: &Component, file: &std::path::Path, at: Matrix) -> Option<(Vec<u32>, u32)> {
-        self.s.spawn_component_vehicles(addon, component, file, at)
+        let (ids, group) = self.s.spawn_component_vehicles(addon, component, file, at)?;
+        self.s.addon_host_spawned(&ids, group);
+        Some((ids, group))
     }
 
     fn vehicle_data(&self, vehicle_id: u32) -> Option<VehicleData> {
@@ -1629,9 +1852,7 @@ impl Host for Game<'_> {
             editable: v.record.editable,
             invulnerable: v.record.invulnerable,
             is_static: v.definition.is_static,
-            // `V+192`: a workbench spawn's is its map icon's custom name or
-            // empty (`sub_1405FF0A0`); UNVERIFIED for the others, which
-            // keep the name they were spawned by (an addon's file's).
+            // `V+192`.
             name: Some(record_name(v).to_owned()),
             // `V+168`: the document's authors.
             authors: v.definition.authors.clone(),
@@ -1912,45 +2133,15 @@ impl Host for Game<'_> {
     }
 
     fn random_free_cell(&mut self, from: [f64; 3], min: f32, max: f32) -> Option<[f64; 3]> {
-        // `sub_140483620` on the first grid (256 x 256 cells about the
-        // origin): every cell of the square of `int(|max / 1000|)` cells
-        // about `from`'s that has no tile, at an f32 distance between `min`
-        // and `max`, in X then Z order; one of them by `rand() % count`
-        // (both cut to 16 bits).
         let world = self.s.world.as_ref()?;
-        let tiles: sw_core::hash::HashSet<(i32, i32)> = world.tiles().into_iter().filter(|(_, _, name)| !name.is_empty()).map(|(x, z, _)| (x, z)).collect();
-        let cx = (from[0] * 0.001 + 0.5).floor() as i32;
-        let cz = (from[2] * 0.001 + 0.5).floor() as i32;
-        let radius = (max / 1000.0).abs() as i32;
-        let mut cells = Vec::new();
-        for x in cx - radius..=cx + radius {
-            for z in cz - radius..=cz + radius {
-                if !(-128..128).contains(&x) || !(-128..128).contains(&z) || tiles.contains(&(x, z)) {
-                    continue;
-                }
-                let dz = (from[2] - f64::from(z as f32 * 1000.0)) as f32;
-                let dx = (from[0] - f64::from(x as f32 * 1000.0)) as f32;
-                let d = dz * dz + dx * dx;
-                if max * max >= d && d >= min * min {
-                    cells.push((x, z));
-                }
-            }
-        }
-        if cells.is_empty() {
-            return None;
-        }
-        let pick = (self.s.host_rand() as u16) % (cells.len() as u16);
-        let (x, z) = cells[usize::from(pick)];
+        let tiles = world.tiles().into_iter().filter(|(_, _, name)| !name.is_empty()).map(|(x, z, _)| (x, z)).collect();
+        let (x, z) = crate::playlist::random_free_cell(&tiles, from, min, max, &[], || self.s.host_rand())?;
         Some([f64::from(x) * 1000.0, 0.0, f64::from(z) * 1000.0])
     }
 
     fn spawn_component(&mut self, spawn: &ComponentSpawn) -> Option<SpawnedComponent> {
         let component = spawn.component;
         let mut spawned = SpawnedComponent::default();
-        // `onSpawnAddonComponent` is called at once by the original
-        // (`sub_1405AC6E0`), before what the spawn queued (the vehicles'
-        // `onVehicleSpawn`): it goes before those here.
-        let before = self.s.addons.as_ref().map_or(0, |h| h.state.pending.len());
         let parent = (spawn.parent_vehicle != 0 && self.vehicle_transform(spawn.parent_vehicle).is_some()).then_some(spawn.parent_vehicle);
         match component.kind {
             0 | 10 => {
@@ -1958,13 +2149,18 @@ impl Host for Game<'_> {
                 if let Some(parent) = parent {
                     zone.parent_vehicle_id = parent;
                 }
-                self.state().zones.push(zone);
+                Arc::make_mut(&mut self.state().zones).push(zone);
             }
             3 => {
                 let file = spawn.vehicle_file.as_ref()?;
                 // No vehicle: the record stays, the table has none and no
                 // callback follows (`sub_1404D7C80`, `LABEL_100`).
                 let Some((ids, group)) = self.s.spawn_component_vehicles(spawn.addon, component, file, spawn.at) else { return Some(spawned) };
+                // `sub_140600D70` (1.15.33), before the component's own.
+                for one in &ids {
+                    self.s.addon_vehicle_spawned(*one, None, 0);
+                }
+                self.s.addon_group_event(ids[0], None, 0);
                 spawned = SpawnedComponent { id: ids[0], group_id: group, vehicle_ids: ids };
             }
             1 | 4 | 5 | 6 => {
@@ -2027,9 +2223,9 @@ impl Host for Game<'_> {
             Arg::Text(sw_script::playlist::component_type_name(component.kind).to_owned()),
             Arg::Int(spawn.addon as i64),
         ];
-        if let Some(host) = self.s.addons.as_mut() {
-            let at = before.min(host.state.pending.len());
-            host.state.pending.insert(at, ("onSpawnAddonComponent", args));
+        self.s.addon_event("onSpawnAddonComponent", args);
+        if component.kind == 3 {
+            self.s.addon_group_loaded(spawned.group_id);
         }
         Some(spawned)
     }
@@ -2037,7 +2233,7 @@ impl Host for Game<'_> {
     fn fix_to_vehicle(&mut self, component_id: u32, kind: i32, object_id: u32, vehicle_id: u32) {
         match kind {
             0 | 10 => {
-                if let Some(zone) = self.state().zones.iter_mut().rev().find(|z| z.component_id == component_id) {
+                if let Some(zone) = Arc::make_mut(&mut self.state().zones).iter_mut().rev().find(|z| z.component_id == component_id) {
                     zone.parent_vehicle_id = vehicle_id;
                 }
             }
@@ -2082,10 +2278,11 @@ impl Host for Game<'_> {
         self.s.world.as_ref()?.sea_floor_height_at(at[0], at[2])
     }
 
-    fn tile(&self, at: [f64; 3]) -> Option<(String, bool)> {
+    fn tile(&self, at: [f64; 3]) -> Option<Tile> {
         let cell = ((at[0] / sw_core::ground::TILE).round() as i32, (at[2] / sw_core::ground::TILE).round() as i32);
         let (x, y, name) = self.s.world.as_ref()?.tiles().into_iter().find(|(x, y, _)| (*x, *y) == cell)?;
-        Some((name, self.s.owned.contains(&(x, y))))
+        let (sea_floor, cost) = self.s.tile_facts.get(&(x, y)).copied().unwrap_or((-6.0, 0));
+        Some(Tile { name, sea_floor, cost, purchased: self.s.owned.contains(&(x, y)) })
     }
 
     fn tile_transform(&self, at: [f64; 3], name: &str, range: f32) -> Option<[f64; 3]> {
@@ -2094,7 +2291,7 @@ impl Host for Game<'_> {
 
     fn start_tile(&self) -> Option<(String, [f64; 3])> {
         let at = self.s.world.as_ref()?.spawn_position();
-        Some((self.tile(at).map_or_else(String::new, |(name, _)| name), at))
+        Some((self.tile(at).map_or_else(String::new, |t| t.name), at))
     }
 
     fn settings(&self) -> Vec<(&'static str, Setting)> {
@@ -2195,9 +2392,7 @@ impl Host for Game<'_> {
         // (`sub_1400CF520`), then `sub_1404DAD50(.., 0xFFFF, 1, 1)`.
         // The original calls every addon at once, the calling one too;
         // here they are told after the call, with the tick's callbacks.
-        let mut args = vec![Arg::Text(text.to_owned()), Arg::Int(-1), Arg::Bool(true), Arg::Bool(true)];
-        args.extend(text.split(' ').map(|w| Arg::Text(w.to_owned())));
-        self.s.addon_event("onCustomCommand", args);
+        self.s.own_addon_command(text, -1);
     }
 
     fn kill_character(&mut self, object_id: u32) {
@@ -2301,12 +2496,13 @@ impl Host for Game<'_> {
     }
 
     fn save(&mut self, name: Option<&str>) {
-        // `?save [name]` queued as the host's own (`game+1472`); this
-        // server keeps the one save its configuration names.
-        if let Some(name) = name {
-            self.s.info(format!("addons: server.save({name:?}): the world is saved to this server's own save"));
+        // `sub_140515620`: "?save", or "?save " and the name, as the host's
+        // own chat line (`game+1472`), so that a name with a space in it is
+        // no save but a command for the addons.
+        match name {
+            Some(name) if name.contains(' ') => self.s.own_addon_command(&format!("?save {name}"), 0),
+            name => self.s.ask_for_save(name),
         }
-        self.s.save_asked = true;
     }
 
     fn tile_inventory(&mut self, at: [f64; 3]) -> TileInventory {
@@ -2334,7 +2530,8 @@ impl Host for Game<'_> {
         // made, 0 for an addon component's vehicle and the map's) goes,
         // with `onVehicleDespawn(id, -1)`. Here: every record not an
         // addon component's.
-        let ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| !v.record.mission).map(|v| v.id).collect());
+        let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| !v.record.mission).map(|v| v.id).collect());
+        ids.sort_unstable();
         for id in ids {
             self.s.despawn_vehicle(id);
         }
@@ -2425,9 +2622,12 @@ impl Host for Game<'_> {
         // `sub_1405AA570`: every record of the ring at `game+48`, in its
         // order, whose `V+192` has exactly those bytes (its length, then
         // `memcmp`). `V+192` as `getVehicleData` has it: a workbench
-        // spawn's map icon name or empty; UNVERIFIED for the others, which
-        // keep the name they were spawned by.
-        self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| record_name(v).as_bytes() == name).map(|v| v.id).collect())
+        // spawn's map icon name or empty. The ring's order is the one they
+        // were made in, loaded or not (seen on the original); its map's own
+        // vehicles are among them, which have no record here.
+        let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| record_name(v).as_bytes() == name).map(|v| v.id).collect());
+        ids.sort_unstable();
+        ids
     }
 
     fn ai(&self, object_id: u32) -> Option<AiRecord> {
@@ -2593,8 +2793,9 @@ impl Host for Game<'_> {
     }
 
     fn clear_oil_spill(&mut self) {
-        // There are no spill grids here (they stay empty); every addon's
-        // `onClearOilSpill`, after this call rather than at once.
+        // `sub_140605780`; every addon's `onClearOilSpill`, after this call
+        // rather than at once.
+        self.s.oil_spill_mut().clear();
         self.s.addon_event("onClearOilSpill", Vec::new());
     }
 
@@ -2626,14 +2827,19 @@ impl Host for Game<'_> {
 }
 
 /// A vehicle record's `V+192` name: a workbench spawn's is its map icon's
-/// custom name or empty (`sub_1405FF0A0`); UNVERIFIED for the others,
-/// which keep the name they were spawned by (an addon's file's).
+/// custom name or empty (`sub_140654240`, 1.15.33), the only place that
+/// writes it: any other vehicle has none.
 fn record_name(v: &crate::vehicle::Vehicle) -> &str {
     if v.workbench.is_some() {
         &v.definition.icon_name
     } else {
-        &v.name
+        ""
     }
+}
+
+/// Whether a cell is on the main world's grid.
+fn on_first_grid(x: i32, z: i32) -> bool {
+    (-128..128).contains(&x) && (-128..128).contains(&z)
 }
 
 /// The animal of an animal component's `animal_type` (`sub_1404D7C80`
@@ -2771,7 +2977,7 @@ impl Sessions {
     /// The admin functions of addons (`sub_140173580` kick, `sub_1401737A0`
     /// ban, `sub_140173A20` / `sub_140173C30` admin, `sub_140173EE0` /
     /// `sub_140174160` auth) on the peer of that id, if there is one.
-    fn player_access(&mut self, peer_id: u16, change: Access) {
+    pub(super) fn player_access(&mut self, peer_id: u16, change: Access) {
         let Some(index) = self.peers.iter().position(|p| p.peer_id == peer_id) else { return };
         let account = self.peers[index].account_id;
         let name = String::from_utf8_lossy(&self.peers[index].name).into_owned();
@@ -2822,7 +3028,7 @@ impl Sessions {
                 format!("De-Authed {name}")
             }
         };
-        self.info(format!("addons: {text}"));
+        self.info(format!("access: {text}"));
         self.tell_everyone(&Event::ChatMessage { text: text.into_bytes(), sender: b"[Server]".to_vec() });
     }
 
@@ -2842,34 +3048,6 @@ mod tests {
     use crate::handshake::tests::{good_handshake, AnyTicket};
     use crate::session::{Outgoing, PeerId};
     use sw_proto::{ClientRequest, Message, Pool, PoolItem, Request, Requests};
-
-    #[test]
-    fn vehicle_button_queries_real_rom_custom_names_by_name_and_component_position() {
-        let Ok(rom) = std::env::var("SW_GAME_ROM") else {
-            eprintln!("SW_GAME_ROM is not set: ROM button names are not checked");
-            return;
-        };
-        let rom = std::path::PathBuf::from(rom);
-        let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
-        for (file, wanted) in [
-            ("preset_tractor.xml", "Start/Stop"),
-            ("space_rocket.xml", "SRB Fire"),
-        ] {
-            // The XML custom name is the field read by sub_14023D4F0;
-            // both original host lookups reach the button serializer at
-            // sub_140271940 after sub_1405B3060 / sub_1405B3120 select it.
-            let path = rom.join("data/preset_vehicles_advanced").join(file);
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let definition = crate::vehicle::Definition::parse(&text, Some(&mut catalog)).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let logic = definition.logic.as_ref();
-            let by_name = custom_vehicle_button(&definition, logic, VehicleButtonQuery::Name(wanted.as_bytes().to_vec()))
-                .unwrap_or_else(|| panic!("{file}: no button named {wanted:?}"));
-            assert_eq!(by_name.name, wanted, "{file}");
-            let by_position = custom_vehicle_button(&definition, logic, VehicleButtonQuery::Position(by_name.position))
-                .unwrap_or_else(|| panic!("{file}: no custom-named button at {:?}", by_name.position));
-            assert_eq!(by_position, by_name, "{file}");
-        }
-    }
 
     #[test]
     fn player_look_direction_uses_yaw_pitch_and_the_characters_current_angles() {
@@ -3009,7 +3187,12 @@ mod tests {
         let mut s = Sessions::new();
         s.set_world(crate::world::tests::sample());
         let listed = |s: &mut Sessions| {
-            Game { s }.players().into_iter().map(|p| (p.peer_id, p.name, p.steam_id, p.admin, p.auth)).collect::<Vec<_>>()
+            let mut all = Game { s }.players();
+            // The server's own peer is always the first.
+            let own = all.remove(0);
+            assert_eq!((own.peer_id, own.name.as_str(), own.steam_id, own.admin, own.auth), (0, "Server", 0, true, true));
+            assert_eq!((own.position, own.object_id), (Some([0.0; 3]), None));
+            all.into_iter().map(|p| (p.peer_id, p.name, p.steam_id, p.admin, p.auth)).collect::<Vec<_>>()
         };
 
         s.connection_opened(1, 42);
@@ -3020,17 +3203,62 @@ mod tests {
         tick(&mut s, &cfg, 1, 42, &[named("alice")]);
         assert_eq!(s.peer(1).unwrap().state, PeerState::Handshaken);
         assert_eq!(listed(&mut s), [(1, "alice".into(), 42, false, false), (2, "bob".into(), 43, false, false)]);
-        assert_eq!(Game { s: &mut s }.players()[0].object_id, None);
+        assert_eq!(Game { s: &mut s }.players()[1].object_id, None);
 
         tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
         assert_eq!(listed(&mut s), [(1, "alice".into(), 42, true, true), (2, "bob".into(), 43, false, false)]);
-        assert!(Game { s: &mut s }.players()[0].object_id.is_some());
+        assert!(Game { s: &mut s }.players()[1].object_id.is_some());
 
         assert!(s.connection_closed(2, &AnyTicket, sw_net::DisconnectReason::Timeout));
         s.connection_opened(3, 44);
         assert_eq!(listed(&mut s), [(1, "alice".into(), 42, true, true), (3, "unnamed client".into(), 44, false, false)]);
         assert!(!s.connection_closed(3, &AnyTicket, sw_net::DisconnectReason::Timeout));
         assert_eq!(listed(&mut s).len(), 1);
+    }
+
+    /// The server's own peer is told to the addons as a player that joins
+    /// in the third tick, once (seen on the original).
+    #[test]
+    fn the_servers_own_peer_joins_in_the_third_tick() {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        let script = b"ticks = 0 joins = 0 function onTick() ticks = ticks + 1 end\n\
+            function onPlayerJoin(steam, name, peer, admin, auth) joins = joins + 1 at = ticks\n\
+              who = name .. steam .. peer .. tostring(admin) .. tostring(auth)\n\
+              pos, found = server.getPlayerPos(0) found = found and pos[1] == 1 and pos[13] == 0 and 1 or 0\n\
+              character = server.getPlayerCharacterID(0) end";
+        s.set_addons(&cfg, vec![("Own".into(), "missions/own".into(), script.to_vec())]);
+        for _ in 0..6 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        assert_eq!(["joins", "at", "found", "character", "ticks"].map(|n| global_number(&s, n)), [1.0, 2.0, 1.0, -1.0, 6.0]);
+        assert_eq!(global_text(&s, "who").as_deref(), Some("Server00truetrue"));
+    }
+
+    /// Everybody in the game reads why an addon's `onTick` ended, once.
+    #[test]
+    fn a_failed_on_tick_is_told_in_the_chat() {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.set_addons(&cfg, vec![("Bad".into(), "missions/bad".into(), b"function onChatMessage() bad = 1 end function onTick() if bad then server.getPlayerName() end end".to_vec())]);
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let lines = |out: &[Outgoing]| -> Vec<(String, String)> {
+            let chat = items_to(out, 1).into_iter().filter(|i| i.type_id == 1).collect();
+            let text = |t: Vec<u8>| String::from_utf8(t).unwrap();
+            Pool::Items(chat).events().unwrap().into_iter().filter_map(|e| if let Event::ChatMessage { text: t, sender } = e { Some((text(sender), text(t))) } else { None }).collect()
+        };
+        let mut heard = Vec::new();
+        let out = tick(&mut s, &cfg, 1, 42, &[say(1, "now")]);
+        heard.extend(lines(&out));
+        for _ in 0..4 {
+            heard.extend(lines(&tick(&mut s, &cfg, 1, 42, &[])));
+        }
+        heard.retain(|(sender, _)| sender != "alice");
+        let hint = String::from_utf8(RELOAD_HINT.to_vec()).unwrap();
+        assert_eq!(heard, [("missions/bad".to_owned(), " 1: Wrong number of args".to_owned()), ("[Server]".to_owned(), hint)]);
     }
 
     /// An addon of a PvP server: its onTick takes every player of
@@ -3056,7 +3284,8 @@ mod tests {
         tick(&mut s, &cfg, 1, 42, &[]);
         tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
         assert_eq!(global_number(&s, "fetched"), 1.0);
-        assert_eq!(global_text(&s, "order").as_deref(), Some("tttjt"));
+        // The server's own peer joins before the third.
+        assert_eq!(global_text(&s, "order").as_deref(), Some("ttjtjt"));
 
         // A client that goes before it has loaded is told of as it leaves.
         s.connection_opened(2, 43);
@@ -3222,7 +3451,8 @@ mod tests {
         // what happened in the tick).
         let greeting = Event::ChatMessage { text: b"alice joined after 6 ticks".to_vec(), sender: b"[Server]".to_vec() };
         assert!(items_to(&out, 1).contains(&greeting.to_item().unwrap()), "{:?}", items_to(&out, 1));
-        assert_eq!(global_number(&s, "joined"), 1.0);
+        // And the server's own peer.
+        assert_eq!(global_number(&s, "joined"), 2.0);
         // A command the server does not have goes to the addon, and is not
         // answered as unknown.
         let out = tick(&mut s, &cfg, 1, 42, &[say(1, "?tp 10 20 30")]);
@@ -3236,14 +3466,16 @@ mod tests {
         assert!(!items.iter().any(|i| i.type_id == 1 && String::from_utf8_lossy(&i.body).contains("not supported")));
         assert_eq!(s.peer(1).and_then(|p| p.character()).map(Object::position), Some([10.0, 20.0, 30.0]));
         assert_eq!(global_number(&s, "ticks"), 8.0);
-        // An addon that fails in onTick is told in chat once, under its
-        // name, and its onTick is not called again.
+        // An addon that fails in onTick is told of in chat once, under its
+        // folder's name and with the server's hint, and its onTick is not
+        // called again.
         let failing = "n = 0 function onTick() n = n + 1 local x = nil .. 'x' end";
         s.set_addons(&cfg, vec![("Broken".into(), "missions/broken".into(), failing.as_bytes().to_vec())]);
         let out = tick(&mut s, &cfg, 1, 42, &[]);
         let told: Vec<PoolItem> = items_to(&out, 1).into_iter().filter(|i| i.type_id == Event::ChatMessage { text: vec![], sender: vec![] }.to_item().unwrap().type_id).collect();
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(String::from_utf8_lossy(&told[0].body).contains("Broken"));
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(String::from_utf8_lossy(&told[0].body).contains("missions/broken"));
+        assert!(String::from_utf8_lossy(&told[1].body).contains("?reload_scripts"));
         for _ in 0..3 {
             assert!(items_to(&tick(&mut s, &cfg, 1, 42, &[]), 1).iter().all(|i| i.type_id != told[0].type_id));
         }
@@ -3482,6 +3714,8 @@ mod tests {
         let info = AddonInfo { name: "Dock".into(), path: "d".into(), file_store: 4, locations: vec![location], folder: Some(folder.clone()) };
         let script = b"log = {}\n\
             function onVehicleLoad(v) log[#log + 1] = 'load ' .. v end\n\
+            function onVehicleSpawn(v) made = (made or '') .. 'vehicle ' end\n\
+            function onGroupSpawn(g) made = (made or '') .. 'group ' end\n\
             function onCreate() id, ok, ids, group = server.spawnAddonVehicle(matrix.translation(10, 20, 30), 0, 5)\n\
               bad, bad_ok, bad_ids, bad_group = server.spawnAddonVehicle(matrix.translation(0, 0, 0), 0, 6)\n\
               n = #ids end";
@@ -3497,6 +3731,8 @@ mod tests {
         // `onVehicleLoad` until a player comes near (`crate::streamer`).
         tick(&mut s, &cfg, 1, 42, &[]);
         assert!(log_of(&s).is_empty());
+        // The group is told first here, as the original does.
+        assert_eq!(global_text(&s, "made").as_deref(), Some("group vehicle "));
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -3643,7 +3879,7 @@ mod tests {
         tick(&mut s, &cfg, 1, 42, &[]);
         let log = log_of(&s);
         let component = log.iter().position(|l| l == &format!("component {vehicle} the boat vehicle 0")).expect("the vehicle's component callback");
-        assert!(log.iter().position(|l| l == &format!("vehicle {vehicle}")).unwrap() > component, "{log:?}");
+        assert!(log.iter().position(|l| l == &format!("vehicle {vehicle}")).unwrap() < component, "{log:?}");
         assert_eq!(log[0], "component 0 camp zone zone 0");
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -3781,6 +4017,39 @@ mod tests {
         assert!(items.iter().any(|i| i.type_id == 29));
         let keypad_events = items.iter().filter(|i| i.type_id == 27).count();
         assert!(keypad_events >= 1, "{keypad_events}");
+    }
+
+    /// `setVehicleWeapon` on a drum of the game: the count asked for, as
+    /// the original has it some ticks later too (event 31).
+    #[test]
+    fn a_drums_ammunition_is_what_a_script_set() {
+        let Some(rom) = std::env::var_os("SW_GAME_ROM").map(std::path::PathBuf::from) else {
+            eprintln!("SW_GAME_ROM is not set: the drum is not tried");
+            return;
+        };
+        let text = r#"<vehicle data_version="3" bodies_id="2"><authors/><bodies><body unique_id="1"><components>
+            <c><o r="1,0,0,0,1,0,0,0,1" sc="6"><vp x="0"/></o></c><c><o r="1,0,0,0,1,0,0,0,1" sc="6"><vp x="1"/></o></c>
+            <c d="gun_drum_xsmall"><o r="1,0,0,0,1,0,0,0,1" sc="6" custom_name="Ammo" property_ammo_type="6"><vp y="1"/><logic_slots><slot/><slot/><slot/><slot/><slot/></logic_slots></o></c>
+            </components></body></bodies><logic_node_links/></vehicle>"#;
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.catalog = Some(sw_core::definition::Catalog::new(rom.join("data/definitions")));
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let definitions = crate::vehicle::Definition::cut(text, s.catalog.as_mut()).unwrap();
+        let id = s.spawn_vehicles("drum", definitions, Transform { pos: [0.0, 5.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0] }).unwrap()[0];
+        s.stream_now();
+        let script = format!(
+            "t = 0 function onTick() t = t + 1 local w = server.getVehicleWeapon({id}, 'Ammo')\n\
+              if t == 1 then full, capacity = w.ammo, w.capacity server.setVehicleWeapon({id}, 'Ammo', 7) end\n\
+              if t == 2 then next = w.ammo end if t == 20 then later = w.ammo end end"
+        );
+        s.set_addons(&cfg, vec![("Drum".into(), "missions/drum".into(), script.into_bytes())]);
+        for _ in 0..20 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        assert_eq!(["full", "capacity", "next", "later"].map(|n| global_number(&s, n)), [100.0, 100.0, 7.0, 7.0]);
     }
 
     /// `httpGet` (`sub_1404C14E0` -> `sub_1405B0600`): the request goes to
@@ -4264,7 +4533,8 @@ mod tests {
 
     /// `onVehicleLoad` / `onVehicleUnload` and what `getVehicleSimulating`
     /// and `getVehicleLocal` say, as the streamer loads and lets go a
-    /// vehicle an addon spawned before any player was there.
+    /// vehicle an addon spawned before any player was there; the one made
+    /// before it, far away and never loaded, stays the first of the list.
     #[test]
     fn an_addons_vehicle_is_loaded_when_a_player_comes_and_let_go_when_he_leaves() {
         let cfg = ServerConfig::default();
@@ -4277,8 +4547,10 @@ mod tests {
             "log = {{}}\n\
              function onVehicleLoad(v) log[#log + 1] = 'load ' .. v end\n\
              function onVehicleUnload(v) log[#log + 1] = 'unload ' .. v end\n\
-             function onCreate() id = server.spawnVehicle(matrix.translation({x}, {y}, {}), 'small') end\n\
+             function onCreate() server.spawnVehicle(matrix.translation({x}, {y}, {}), 'small')\n\
+               id = server.spawnVehicle(matrix.translation({x}, {y}, {}), 'small') end\n\
              function onTick() sim, found = server.getVehicleSimulating(id) here = server.getVehicleLocal(id) end",
+            z + 9000.0,
             z + 10.0
         );
         let dir = std::env::temp_dir().join(format!("sw-addon-streamed-{}", std::process::id()));
@@ -4298,8 +4570,9 @@ mod tests {
         for _ in 0..64 {
             tick(&mut s, &cfg, 1, 42, &[]);
         }
-        assert_eq!(log_of(&s), ["load 1"]);
+        assert_eq!(log_of(&s), ["load 2"]);
         assert_eq!((global(&s, "sim"), global(&s, "here")), (yes.clone(), yes.clone()));
+        assert_eq!(Game { s: &mut s }.vehicles_by_name(b""), [1, 2]);
         // She goes 3 km off: it is let go.
         let away = [x + 3000.0, y, z];
         let stand = requests(1, vec![Request::SetAuthoritativeTransform { position: away, vec_28: away, parent_ids: [0, 0] }]);
@@ -4307,7 +4580,7 @@ mod tests {
         for _ in 0..62 {
             tick(&mut s, &cfg, 1, 42, &[]);
         }
-        assert_eq!(log_of(&s), ["load 1", "unload 1"]);
+        assert_eq!(log_of(&s), ["load 2", "unload 2"]);
         assert_eq!((global(&s, "sim"), global(&s, "found"), global(&s, "here")), (no.clone(), yes, no));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4534,5 +4807,239 @@ mod tests {
         kept.apply_access(AccessChange::Ban(9));
         kept.apply_access(AccessChange::AddAdmin(43));
         assert_eq!((kept.admins.as_slice(), kept.blacklist.as_slice()), (&[43][..], &[9][..]));
+    }
+
+    /// The zones, the map id counter and the path nodes go into the save
+    /// and come back; the environment locations are not made again. In a new
+    /// world they come between the scripts' texts and `onCreate`, each
+    /// component told of at once, and there is no way over the nodes before
+    /// `onCreate` is done (seen on 1.15.33).
+    #[test]
+    fn what_addons_made_of_the_world_comes_back_from_a_save() {
+        let xml = r#"<playlist folder_path="data/missions/z" file_store="4" name="Zones"><locations><locations>
+            <l id="1" tile="data/tiles/island12.xml" name="BASE" is_env_mod="true" env_mod_spawn_num="1"><components>
+            <c component_type="10" id="3" display_name="Env" cargo_zone_import_cargo_type="env"><spawn_transform 30="5"/></c>
+            <c component_type="11" id="4" name="way"><spawn_transform 30="100"/><graph_links><l value="5"/></graph_links></c>
+            <c component_type="11" id="5" name="way"><spawn_transform 30="200"/></c>
+            </components></l>
+            <l id="2" tile="data/tiles/island12.xml" name="more"><components><c component_type="0" id="6" name="made"/></components></l>
+            </locations></locations></playlist>"#;
+        let script = b"text = #server.getZones() heard = ''\n\
+            function onSpawnAddonComponent(id, name, kind, index) heard = heard .. id .. name .. kind .. index .. '/' .. #server.getZones() .. ' ' end\n\
+            function way() return #server.pathfind(matrix.translation(90, 0, 0), matrix.translation(210, 0, 0), 'way', 'none') end\n\
+            function onCreate(new) is_new = new and 1 or 0 zones = #server.getZones() id = server.getMapID() early = way() before = heard\n\
+            if new then server.spawnThisAddonLocation('more', matrix.translation(50, 0, 0)) end after = #server.getZones() end\n\
+            function onTick() ways = way() end";
+        let cfg = ServerConfig::default();
+        let list = || {
+            let locations = crate::playlist::parse(xml).unwrap().locations;
+            vec![(AddonInfo { name: "Zones".into(), path: "z".into(), file_store: 4, locations, folder: None }, script.to_vec())]
+        };
+        let read = |s: &Sessions, name: &str| s.addons().unwrap().list()[0].global_number(name);
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.set_playlists(&cfg, list());
+        assert!(s.addons().unwrap().list()[0].first_errors().is_empty(), "{:?}", s.addons().unwrap().list()[0].first_errors());
+        s.run_addons();
+        assert_eq!(["text", "is_new", "zones", "after", "early", "ways"].map(|n| read(&s, n)), [0.0, 1.0, 1.0, 2.0, 1.0, 2.0].map(Some));
+        let told = |s: &Sessions, name: &str| addon_global_string(&s.addons().unwrap().list()[0], name);
+        assert_eq!(told(&s, "before"), "0Envzone0/1 0zone0/1 0zone0/1 ");
+        assert_eq!(told(&s, "heard"), "0Envzone0/1 0zone0/1 0zone0/1 0zone0/2 ");
+        let first = read(&s, "id").unwrap();
+        let kept = s.world_to_keep(None, &[]).unwrap();
+        let (kept, _) = crate::save::WorldSave::decode(&kept.encode()).unwrap();
+
+        let mut world = crate::world::tests::sample();
+        let back = kept.restore(&mut world, None, None);
+        let mut s = Sessions::new();
+        s.set_world(world);
+        s.set_addon_world(back.addon_world.unwrap());
+        // Without addons a save keeps them for later.
+        assert_eq!(s.world_to_keep(None, &[]).unwrap().addon_world.unwrap().zones.len(), 2);
+        s.set_addon_savedata(Vec::new());
+        s.set_playlists(&cfg, list());
+        s.run_addons();
+        assert_eq!(["is_new", "zones", "after", "early", "ways"].map(|n| read(&s, n)), [0.0, 2.0, 2.0, 1.0, 2.0].map(Some));
+        assert_eq!(told(&s, "heard"), "");
+        assert_eq!(read(&s, "id"), Some(first + 1.0));
+    }
+
+    /// `?reload_scripts`: the text read again from its folder, with the
+    /// addon's `g_savedata` as it was before `onDestroy` and the zones there
+    /// were. Of the callbacks waiting the old text hears what the original
+    /// calls at once, the new one what it queues (`sub_14052E1D0`).
+    #[test]
+    fn the_scripts_are_read_again_from_their_folders() {
+        let folder = std::env::temp_dir().join(format!("sw-reload-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("one")).unwrap();
+        let write = |text: &str| std::fs::write(folder.join("one/script.lua"), text).unwrap();
+        write(
+            "g_savedata = {n = 1} function onCreate(new) g_savedata.n = 7 server.spawnThisAddonLocation('a', matrix.translation(1, 0, 0)) end\n\
+             function onToggleMap() g_savedata.map = 1 end function onVehicleLoad() g_savedata.map = 2 end function onDestroy() g_savedata.n = 9 end",
+        );
+        std::fs::write(
+            folder.join("one/playlist.xml"),
+            r#"<playlist name="One" file_store="4"><locations><locations><l id="1" name="a"><components><c component_type="0" id="2" name="here"/></components></l></locations></locations></playlist>"#,
+        )
+        .unwrap();
+        let cfg = ServerConfig { playlists: vec!["one".into()], ..ServerConfig::default() };
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        assert_eq!(s.load_playlists(&cfg, &folder), 1);
+        assert_eq!(s.addons.as_ref().unwrap().state.zones.len(), 1);
+        write(
+            "g_savedata = {n = 2} function onCreate(new) again = new and 0 or 1 n = g_savedata.n map = g_savedata.map end\n\
+             function onToggleMap() late = 1 end function onVehicleLoad(id) loaded = id end",
+        );
+        s.addon_event("onVehicleLoad", vec![Arg::Int(5)]);
+        s.addon_event("onToggleMap", vec![Arg::Int(1), Arg::Bool(true)]);
+        assert_eq!(s.reload_playlists(&cfg, &folder), 1);
+        s.run_addons();
+        let addon = &s.addons().unwrap().list()[0];
+        assert_eq!(["again", "n", "map", "loaded", "late"].map(|n| addon.global_number(n)), [Some(1.0), Some(7.0), Some(1.0), Some(5.0), None]);
+        assert_eq!(s.addons.as_ref().unwrap().state.zones.len(), 1);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The oil and the volcanoes of the world: what addons do to them is
+    /// told to who joins later and is in the save.
+    #[test]
+    fn oil_and_volcanoes_are_the_worlds() {
+        use sw_core::volcano::Volcano;
+        let cfg = ServerConfig { admins: vec![42], ..ServerConfig::default() };
+        let mut world = crate::world::tests::sample();
+        let volcano = Volcano { tile: (3, 4), position: [3000.0, 90.0, 4000.0], capable: true, ..Volcano::default() };
+        let blobs = [vec![0, 0], vec![0; 12], vec![0], Volcano::write_blob(&[volcano]), vec![], vec![]];
+        crate::world::tests::add_recorded(&mut world, Event::LoadEnvState { blobs }.to_item().unwrap());
+        for (x, y, name) in [(3, 4, "data/tiles/lava.xml"), (0, 1, "")] {
+            crate::world::tests::add_recorded(&mut world, Event::InitTile { x, y, name: name.into(), flag: false }.to_item().unwrap());
+        }
+        let mut s = Sessions::new();
+        s.set_world(world);
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let script = b"heard = 0 function onVolcano(at) heard = heard + at[13] end\n\
+            ticks = 0 early = server.getVolcanos()['data/tiles/lava.xml'] and 1 or 0\n\
+            function onTick() ticks = ticks + 1 local v = server.getVolcanos()['data/tiles/lava.xml']\n\
+            if v then first = first or ticks x, tile = v.x, v.tile_z end end\n\
+            server.setOilSpill(matrix.translation(20000, 0, 20000), 50) oil = server.getOilSpill(matrix.translation(20000, 0, 20000))\n\
+            woke = server.spawnVolcano(matrix.translation(2500, 0, 2500)) and 1 or 0\n\
+            function onCustomCommand() woke = server.spawnVolcano(matrix.translation(2500, 0, 2500)) and 1 or 0 end";
+        s.set_addons(&cfg, vec![("Nature".into(), "missions/nature".into(), script.to_vec())]);
+        // Its tile is not loaded: nobody is near.
+        assert_eq!((global_number(&s, "woke"), s.volcanoes()[0].triggered), (0.0, false));
+        s.tiles = None;
+        let out = tick(&mut s, &cfg, 1, 42, &[say(1, "?wake")]);
+        assert_eq!(["oil", "woke", "heard"].map(|n| global_number(&s, n)), [50.0, 1.0, 2500.0]);
+        let body: Vec<u8> = [3i32, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(items_to(&out, 1).contains(&PoolItem { type_id: 115, body }));
+        assert!(s.volcanoes()[0].triggered);
+        // They are listed from the second `onTick` on, as seen on 1.15.33.
+        tick(&mut s, &cfg, 1, 42, &[]);
+        assert_eq!(["early", "first", "x", "tile"].map(|n| global_number(&s, n)), [0.0, 2.0, 3000.0, 4.0]);
+        // No script here hears of the oil: nothing waits for one.
+        s.nature_step();
+        assert!(s.addons.as_ref().unwrap().state.pending.is_empty());
+        // Who joins now is told of both as they are.
+        tick(&mut s, &cfg, 2, 43, &[named("bob")]);
+        let out = tick(&mut s, &cfg, 2, 43, &[Message::SetLoaded]);
+        let items = items_to(&out, 2);
+        let mut later = Sessions::new();
+        let mut world = crate::world::tests::sample();
+        for item in items.into_iter().filter(|i| matches!(i.type_id, 65 | 66)) {
+            crate::world::tests::add_recorded(&mut world, item);
+        }
+        later.set_world(world);
+        assert!(later.volcanoes()[0].triggered);
+        assert!(later.oil_spill().at([20_000.0, 0.0, 20_000.0]) > 0.0);
+        // And so is a world started from the save.
+        let kept = s.world_to_keep(None, &[]).unwrap();
+        let mut world = crate::world::tests::sample();
+        kept.restore(&mut world, None, None);
+        let mut later = Sessions::new();
+        later.set_world(world);
+        assert!(later.oil_spill().at([20_000.0, 0.0, 20_000.0]) > 0.0);
+        // The menu's request 64 wakes one too; not for who may not.
+        s.menu_locked = true;
+        s.volcanoes[0].triggered = false;
+        let place: Vec<u8> = [2500.0f64, 0.0, 2500.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wake = |peer| requests(peer, vec![Request::Other { type_id: 64, body: place.clone() }]);
+        tick(&mut s, &cfg, 2, 43, &[wake(2)]);
+        assert!(!s.volcanoes()[0].triggered);
+        tick(&mut s, &cfg, 1, 42, &[wake(1)]);
+        assert!(s.volcanoes()[0].triggered);
+        // The addons hear of it with the volcano's place, not the asked one.
+        assert_eq!(global_number(&s, "heard"), 2500.0 + 3000.0);
+        // Bob was told of the oil: cleared since, whoever joins next is told
+        // that there is none.
+        s.oil_spill_mut().clear();
+        tick(&mut s, &cfg, 3, 44, &[named("carol")]);
+        let out = tick(&mut s, &cfg, 3, 44, &[Message::SetLoaded]);
+        let oil: Vec<PoolItem> = items_to(&out, 3).into_iter().filter(|i| i.type_id == 66).collect();
+        assert_eq!(oil.len(), 1);
+        assert!(oil[0].body[4..].iter().all(|b| *b == 0));
+    }
+
+    /// `server.save()` is `?save` (`sub_140515620`): the server's own save;
+    /// with a name, that one too, an empty one being `autosave_server`; two
+    /// words are none.
+    #[test]
+    fn a_script_asks_for_a_save() {
+        let cfg = ServerConfig::default();
+        for (call, asked) in [
+            ("server.save()", Some(None)),
+            ("server.save('other')", Some(Some("other"))),
+            ("server.save('')", Some(Some("autosave_server"))),
+            ("server.save('two words')", None),
+        ] {
+            let mut s = Sessions::new();
+            s.set_world(crate::world::tests::sample());
+            tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+            tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+            s.set_addons(&cfg, vec![("Saver".into(), "missions/saver".into(), format!("function onChatMessage() {call} end").into_bytes())]);
+            tick(&mut s, &cfg, 1, 42, &[say(1, "now")]);
+            assert_eq!(s.take_save_request(), asked.map(|name| name.map(str::to_owned)), "{call}");
+        }
+    }
+
+    /// `server.spawnVehicleRope` between two records without bodies is told
+    /// to everybody as it is; to a vehicle that is not, nothing happens.
+    /// `server.setVehicleSeat` reaches the seat's inputs.
+    #[test]
+    fn a_script_hangs_ropes_and_moves_a_seats_controls() {
+        let Some(rom) = std::env::var_os("SW_GAME_ROM").map(std::path::PathBuf::from) else {
+            eprintln!("SW_GAME_ROM is not set: no seats");
+            return;
+        };
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.catalog = Some(sw_core::definition::Catalog::new(rom.join("data/definitions")));
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let text = super::super::tests::built(&[("seat", 0, "", [0, 0, 0], "custom_name=\"Pilot\"")], &[]);
+        let spawn = |s: &mut Sessions, x: f64| {
+            let definitions = crate::vehicle::Definition::cut(&text, s.catalog.as_mut()).unwrap();
+            s.spawn_vehicles("seats", definitions, Transform { pos: [x, 5.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0] }).unwrap()[0]
+        };
+        let (a, b) = (spawn(&mut s, 0.0), spawn(&mut s, 5.0));
+        s.streamer.pass_next_tick();
+        for _ in 0..3 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        let script = format!(
+            "function onCustomCommand() server.spawnVehicleRope({a}, 0, 0, 0, {b}, 1, 0, 0, 12, 3) server.spawnVehicleRope({a}, 0, 0, 0, 999, 0, 0, 0, 12, 3)\n\
+             server.setVehicleSeat({a}, 'Pilot', 0.25, 0.5, -0.75, 2, true, false, false, false, false, false, true) end"
+        );
+        s.set_addons(&cfg, vec![("Ropes".into(), "missions/ropes".into(), script.into_bytes())]);
+        let out = tick(&mut s, &cfg, 1, 42, &[say(1, "?hang")]);
+        assert!(s.addons().unwrap().list()[0].first_errors().is_empty(), "{:?}", s.addons().unwrap().list()[0].first_errors());
+        let rope = Event::CreateRope { vehicle_a: a, body_a: 0, voxel_a: [0, 0, 0], vehicle_b: b, body_b: 0, voxel_b: [1, 0, 0], kind: 3, flags: [false; 4] };
+        let ropes: Vec<PoolItem> = items_to(&out, 1).into_iter().filter(|i| i.type_id == 184).collect();
+        assert_eq!(ropes, [rope.to_item().unwrap()]);
+        let vehicle = s.world().unwrap().spawned().iter().find(|v| v.id == a).unwrap();
+        let logic = vehicle.logic.as_ref().unwrap();
+        let seat = logic.seat_at(0, [0, 0, 0]).unwrap();
+        assert_eq!(logic.drive().seats[seat as usize].state.input.axis_input[..4], [0.5, 0.25, -0.75, 1.0]);
     }
 }

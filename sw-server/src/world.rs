@@ -650,12 +650,13 @@ impl World {
             .collect()
     }
 
-    /// The tiles of the recorded world: place in the grid and file.
+    /// The tiles of the recorded world: place in the grid and file. Asked
+    /// for at many a script's call: only the tiles' events are read.
     pub fn tiles(&self) -> Vec<(i32, i32, String)> {
         self.slots
             .iter()
             .filter_map(|slot| match slot {
-                Slot::Recorded(item) => Event::decode_body(item.type_id, &mut Reader::new(&item.body)),
+                Slot::Recorded(item) if item.type_id == 68 => Event::decode_body(item.type_id, &mut Reader::new(&item.body)),
                 _ => None,
             })
             .filter_map(|event| match event {

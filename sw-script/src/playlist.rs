@@ -89,6 +89,8 @@ pub struct Component {
     pub flare_lit: bool,
     /// `+352` `vehicle_button_name`.
     pub vehicle_button_name: String,
+    /// `+232` `graph_links`: the ids of the path nodes a node leads to.
+    pub graph_links: Vec<u32>,
 }
 
 impl Default for Component {
@@ -123,6 +125,7 @@ impl Default for Component {
             flare_hue: 0.0,
             flare_lit: true,
             vehicle_button_name: String::new(),
+            graph_links: Vec::new(),
         }
     }
 }
@@ -138,7 +141,28 @@ impl Component {
     pub fn transform_f64(&self) -> Matrix {
         self.transform.map(f64::from)
     }
+
+    /// Where a component put at `m` stands (`sub_14052C080`, 1.15.33): its
+    /// `spawn_local_offset` further, turned as `m` is, and an
+    /// `is_sea_floor_object` as high above the sea's floor there
+    /// (`sub_14022B3B0`) as it was above 0.
+    pub fn placed(&self, m: Matrix, floor: impl Fn(f64, f64) -> Option<f32>) -> Matrix {
+        let [ox, oy, oz] = self.local_offset.map(f64::from);
+        let mut at = m;
+        at[12] = m[0] * ox + m[4] * oy + m[8] * oz + m[12];
+        at[13] = m[1] * ox + m[5] * oy + m[9] * oz + m[13];
+        at[14] = m[2] * ox + m[6] * oy + m[10] * oz + m[14];
+        if self.sea_floor {
+            at[13] += f64::from(floor(at[12], at[14]).unwrap_or(0.0));
+        }
+        at
+    }
 }
+
+/// The z about which the northern tiles are looked for (the f64
+/// 0x40FBD50000000000 in 1.15.33's `sub_140602680`, `sub_140603410` and
+/// `sub_140545600`).
+pub const NORTH: f64 = 114_000.0;
 
 /// `sub_140492050`: the tiles whose locations are placed from the far
 /// north of the map.
@@ -217,12 +241,12 @@ impl Zone {
     /// The zone a component of a location spawned at `tile` (the
     /// instance's matrix: identity turned, at the tile) makes
     /// (`sub_1404D7C80` with its last argument 1).
-    pub fn new(component: &Component, tile: &Matrix) -> Zone {
-        Zone::at(component, crate::addon::multiply(tile, &component.transform_f64()))
+    pub fn new(component: &Component, tile: &Matrix, floor: impl Fn(f64, f64) -> Option<f32>) -> Zone {
+        Zone::at(component, component.placed(crate::addon::multiply(tile, &component.transform_f64()), floor))
     }
 
-    /// The zone a component makes at `transform` as it is
-    /// (`sub_1404D7C80` with its last argument 0, `server.spawnAddonComponent`).
+    /// The zone a component makes at the place found for it
+    /// (`record+152`, [`Component::placed`]).
     pub fn at(component: &Component, transform: Matrix) -> Zone {
         Zone {
             component_id: component.id,
@@ -339,7 +363,7 @@ mod tests {
 
     fn zone_at(x: f64, z: f64, bounds: [f64; 6], name: &str) -> Zone {
         let component = Component { kind: 0, bounds, name: name.into(), display_name: "pad".into(), ..Component::default() };
-        Zone::new(&component, &crate::addon::translation([x, 0.0, z]))
+        Zone::new(&component, &crate::addon::translation([x, 0.0, z]), |_, _| None)
     }
 
     #[test]
@@ -359,9 +383,25 @@ mod tests {
         // A quarter turn about y (rotationY layout: x goes to -z).
         let mut component = Component { bounds: [-10.0, -1.0, -1.0, 10.0, 1.0, 1.0], ..Component::default() };
         component.transform = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-        let zone = Zone::new(&component, &crate::addon::IDENTITY);
+        let zone = Zone::new(&component, &crate::addon::IDENTITY, |_, _| None);
         assert!(zone.contains([0.0, 0.0, -9.0]));
         assert!(!zone.contains([9.0, 0.0, 0.0]));
+    }
+
+    /// The component's own offset turns with the place it is put, and one
+    /// on the sea floor stands on it.
+    #[test]
+    fn a_component_is_placed_with_its_offset_and_on_the_sea_floor() {
+        let mut component = Component { local_offset: [2.0, 1.0, 0.0], ..Component::default() };
+        let mut turned = crate::addon::translation([100.0, 5.0, 0.0]);
+        turned[..3].copy_from_slice(&[0.0, 0.0, -1.0]);
+        turned[8..11].copy_from_slice(&[1.0, 0.0, 0.0]);
+        let at = component.placed(turned, |_, _| Some(-40.0));
+        assert_eq!(at[12..15], [100.0, 6.0, -2.0]);
+        component.sea_floor = true;
+        let at = component.placed(turned, |x, z| { assert_eq!((x, z), (100.0, -2.0)); Some(-40.0) });
+        assert_eq!(at[12..15], [100.0, -34.0, -2.0]);
+        assert_eq!(component.placed(turned, |_, _| None)[13], 6.0);
     }
 
     #[test]

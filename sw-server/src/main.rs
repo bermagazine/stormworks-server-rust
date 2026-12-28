@@ -509,15 +509,30 @@ fn run<L: Link, V: TicketVerifier>(
                 save_world(server, p, "autosave", false);
             }
         }
-        if server.take_save_request() {
-            save(server, "asked for");
-            match persist.as_mut() {
-                Some(p) => save_world(server, p, "asked for", false),
-                None => log_warn!("save: asked for, but the world is not kept (--no-persist, or no save_name): the players' characters only"),
+        // Not while the last one is being written: what is asked for then
+        // waits, and a later name takes its place (one name, game+843096,
+        // `sub_140613750`).
+        if !persist.as_ref().is_some_and(Persist::is_writing) {
+            if let Some(name) = server.take_save_request() {
+                save(server, "asked for");
+                match persist.as_mut() {
+                    Some(p) => {
+                        // Whatever the name, the server's own first, as the
+                        // original its saves/autosave_server.
+                        save_world(server, p, "asked for", false);
+                        if let Some(name) = name.filter(|name| !p.is_own(name)) {
+                            save_world_as(server, p, &name);
+                        }
+                    }
+                    None => log_warn!("save: asked for, but the world is not kept (--no-persist, or no save_name): the players' characters only"),
+                }
             }
         }
         if let Some(p) = persist.as_mut() {
             report(p.saver.finished(), p.saver.path());
+            if let Some(other) = p.other.as_mut() {
+                report(other.finished(), other.path());
+            }
         }
         clock.wait_from(start, ITERATION_MS);
     }
@@ -531,9 +546,19 @@ fn run<L: Link, V: TicketVerifier>(
             tick(server, started.elapsed().as_millis() as u64, &mut before_tick);
         }
     }
+    server.finish_access_lists();
+    for entry in server.take_log() {
+        log::entry(&entry);
+    }
     save(server, "shutting down");
     if let Some(p) = persist.as_mut() {
         save_world(server, p, "shutting down", true);
+        p.wait_for_other();
+        // One asked for and not taken up yet.
+        if let Some(name) = server.take_save_request().flatten().filter(|name| !p.is_own(name)) {
+            save_world_as(server, p, &name);
+            p.wait_for_other();
+        }
     }
 
     let elapsed = started.elapsed().as_secs_f64();
@@ -549,10 +574,53 @@ fn run<L: Link, V: TicketVerifier>(
 /// What is kept of the world, and where (not with `--no-persist`).
 struct Persist {
     saver: sw_server::save::Saver,
+    /// The last save of another name (`?save <name>`).
+    other: Option<sw_server::save::Saver>,
     /// The custom menu's settings as the configuration makes them.
     config_menu: Option<Vec<u8>>,
     /// The vehicles put in at every start (`--spawn`): not kept.
     leave_out: Vec<u32>,
+}
+
+impl Persist {
+    /// Whether `name` is the folder this server's own save is in.
+    fn is_own(&self, name: &str) -> bool {
+        let folder = self.saver.path().parent().and_then(Path::file_name);
+        folder.is_some_and(|f| f.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether a save is still being written.
+    fn is_writing(&self) -> bool {
+        self.saver.is_running() || self.other.as_ref().is_some_and(sw_server::save::Saver::is_running)
+    }
+
+    /// Waits for the save of another name, if one is being written.
+    fn wait_for_other(&mut self) {
+        if let Some(other) = self.other.as_mut() {
+            report(other.wait(), other.path());
+        }
+    }
+}
+
+/// `?save <name>`: the whole save under another name, beside the server's
+/// own, to be started from by naming it in the configuration.
+fn save_world_as<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist, name: &str) {
+    let Some(saves) = p.saver.path().parent().and_then(Path::parent) else { return };
+    let dir = saves.join(name);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log_error!("save: {}: {e}", dir.display());
+        return;
+    }
+    let Some(save) = server.world_to_keep(p.config_menu.as_deref(), &p.leave_out) else { return };
+    let path = dir.join("world.bin");
+    write_addon_savedata(server, &path, p.saver.path());
+    if let Err(e) = sw_server::save::store(&dir.join("players.bin"), &server.characters_to_keep()) {
+        log_error!("save: {}: {e}", dir.display());
+    }
+    let mut saver = sw_server::save::Saver::new(path);
+    saver.start(save);
+    log_info!("save: the world copied for writing to {} (asked for)", dir.display());
+    p.other = Some(saver);
 }
 
 /// Takes a copy of the world on this thread and has it written on the
@@ -566,7 +634,7 @@ fn save_world<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist
     let Some(save) = server.world_to_keep(p.config_menu.as_deref(), &p.leave_out) else { return };
     let copied = started.elapsed().as_secs_f64() * 1000.0;
     let vehicles = save.vehicles.len();
-    write_addon_savedata(server, p.saver.path());
+    write_addon_savedata(server, p.saver.path(), p.saver.path());
     if at_the_end {
         report(Some(sw_server::save::write_world(p.saver.path(), &save)), p.saver.path());
     } else if p.saver.start(save) {
@@ -577,15 +645,12 @@ fn save_world<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist
 }
 
 /// The addons' `g_savedata` beside the world (`addons.bin`), on this
-/// thread: the original keeps it in the save (`sub_1404A5FF0`).
-fn write_addon_savedata<L: Link, V: TicketVerifier>(server: &Server<L, V>, world: &Path) {
-    let saved = server.addon_savedata();
-    if saved.is_empty() {
-        return;
-    }
-    let path = world.with_file_name("addons.bin");
-    if let Err(e) = sw_server::save::write_whole(&path, &sw_script::savedata::encode(&saved)) {
-        log_error!("save: the addons' g_savedata could not be written to {}: {e}", path.display());
+/// thread: the original keeps it in the save (`sub_1404A5FF0`). `own` is
+/// the server's own save.
+fn write_addon_savedata<L: Link, V: TicketVerifier>(server: &Server<L, V>, world: &Path, own: &Path) {
+    let saved = server.sessions().addons().map(|_| server.addon_savedata());
+    if let Err(e) = sw_server::save::store_addons(world, own, saved.as_deref()) {
+        log_error!("save: the addons' g_savedata could not be written beside {}: {e}", world.display());
     }
 }
 
@@ -629,8 +694,8 @@ fn report(result: Option<Result<sw_server::save::Written, String>>, path: &Path)
 /// Returns whether the time of day stood, and whether the save may be
 /// written to (not when a damaged one could not be put aside).
 /// The drill rods it kept go to `rods`, to be put back once there is a
-/// physics (`Server::restore_rods`).
-fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>) -> (Option<bool>, bool) {
+/// physics (`Server::restore_rods`), the addons' part of it to `addons`.
+fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<bool>, bool) {
     match sw_server::save::load_world(path) {
         Ok(None) => {
             log_info!("save: there is no {} yet: the world starts as recorded", path.display());
@@ -642,6 +707,7 @@ fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, 
             }
             let done = saved.restore(world, catalog, menu_now);
             rods.clone_from(&saved.rods);
+            *addons = done.addon_world;
             for note in &done.notes {
                 log_warn!("save: {note}");
             }
@@ -780,6 +846,7 @@ fn main() -> ExitCode {
     let mut time_stands = None;
     let mut kept_rods = Vec::new();
     let mut addon_saved = None;
+    let mut addon_world = None;
     if args.persist && args.world.is_some() && save_dir.is_none() {
         log_warn!("save: save_name is empty in the configuration: the world is not kept");
     }
@@ -815,7 +882,7 @@ fn main() -> ExitCode {
                 if let Some(dir) = save_dir.as_ref().filter(|_| args.persist) {
                     let path = dir.join("world.bin");
                     let (stands, writable) = match std::fs::create_dir_all(dir) {
-                        Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods),
+                        Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods, &mut addon_world),
                         Err(e) => {
                             log_error!("save: {}: {e}; the world is not kept in this run", dir.display());
                             (None, false)
@@ -826,7 +893,7 @@ fn main() -> ExitCode {
                         addon_saved = Some(read_addon_savedata(&path));
                     }
                     if writable {
-                        persist = Some(Persist { saver: sw_server::save::Saver::new(path), config_menu, leave_out: Vec::new() });
+                        persist = Some(Persist { saver: sw_server::save::Saver::new(path), other: None, config_menu, leave_out: Vec::new() });
                     }
                 }
                 for (name, offset) in &args.spawn {
@@ -934,6 +1001,7 @@ fn main() -> ExitCode {
         );
         let mut server = Server::new(cfg, steam.link(), steam.verifier());
         server.set_trace(args.debug);
+        server.set_config_file(config_path);
         server.set_ready_to_spawn_after(args.spawn_after_ms);
         server.set_event_flags(event_flags);
         server.set_vehicle_library(vehicles);
@@ -966,6 +1034,9 @@ fn main() -> ExitCode {
                 server.add_ghost();
                 log_info!("world: a ghost player takes turns being in the game");
             }
+        }
+        if let Some(saved) = addon_world.take() {
+            server.set_addon_world(saved);
         }
         if args.addons {
             if let Some(saved) = addon_saved.take() {
@@ -997,6 +1068,7 @@ fn main() -> ExitCode {
         log_warn!("built without the `steam` feature: no network transport, clients cannot connect");
         let mut server = Server::new(cfg, offline::NoLink, sw_server::handshake::RejectAll);
         server.set_trace(args.debug);
+        server.set_config_file(config_path);
         server.set_ready_to_spawn_after(args.spawn_after_ms);
         server.set_event_flags(event_flags);
         server.set_vehicle_library(vehicles);
@@ -1029,6 +1101,9 @@ fn main() -> ExitCode {
                 server.add_ghost();
                 log_info!("world: a ghost player takes turns being in the game");
             }
+        }
+        if let Some(saved) = addon_world.take() {
+            server.set_addon_world(saved);
         }
         if args.addons {
             if let Some(saved) = addon_saved.take() {

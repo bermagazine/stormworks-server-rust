@@ -8,6 +8,8 @@
 pub mod character;
 #[cfg(test)]
 mod spawn_tests;
+#[cfg(test)]
+mod original_addon_tests;
 pub mod config;
 #[cfg(test)]
 mod drive_trace;

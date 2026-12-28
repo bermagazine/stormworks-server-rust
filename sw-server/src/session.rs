@@ -97,7 +97,9 @@ mod doors;
 mod fish;
 mod handles;
 mod items;
+mod commands;
 mod minerals;
+mod nature;
 mod research;
 mod rods;
 mod workbench;
@@ -523,6 +525,9 @@ pub struct Sessions {
     purchasable: sw_core::hash::HashSet<(i32, i32)>,
     /// `purchase_cost` from the tile definition, keyed by grid coordinate.
     tile_purchase_costs: HashMap<(i32, i32), u32>,
+    /// `sea_floor_height` and `purchase_cost` of each tile that is not at
+    /// the defaults of both, for addons.
+    tile_facts: HashMap<(i32, i32), (f32, i32)>,
     /// The time of day in ticks, of the `day_ticks` a day has (3600 for
     /// each minute of the setting `day_length`), and whether it stands.
     time_of_day: u32,
@@ -571,7 +576,8 @@ pub struct Sessions {
     clouds: sw_core::clouds::Clouds,
     lightning: sw_core::clouds::Lightning,
     /// An admin asked for the world to be saved now (`?save`).
-    save_asked: bool,
+    save_asked: Option<Option<String>>,
+    reload_asked: bool,
     /// Peers an addon kicked or banned (the ring `game+640+504` of
     /// `sub_140173580`), for the server to disconnect.
     kicks: Vec<PeerId>,
@@ -594,6 +600,13 @@ pub struct Sessions {
     /// When each peer was last told each drill rod's motion (event 129):
     /// by rod and peer, the tick (`session::rods`).
     rods_told: HashMap<(u32, u16), u32>,
+    /// The world's volcanoes and the oil on the sea (`session::nature`),
+    /// and whether the world came with some oil.
+    volcanoes: Vec<sw_core::volcano::Volcano>,
+    oil_spill: sw_core::oil_spill::OilSpill,
+    oil_recorded: bool,
+    /// The addons' part of a saved world, until the addons are loaded.
+    addon_world: Option<crate::save::AddonWorld>,
     /// The server's `dlc_arid` (`sub_1401931A0`): which deposits the drills
     /// mine.
     pub arid_dlc: bool,
@@ -919,15 +932,31 @@ fn currency_from_body(body: &[u8]) -> Option<(u32, u32)> {
 /// `00`, `02`, ...), so a strict parser refuses most of them, and every
 /// island would count as one that cannot be bought.
 fn tile_purchase_info(bytes: &[u8]) -> Option<(bool, Option<u32>)> {
+    let tag = definition_tag(bytes)?;
+    Some((tag_attribute(&tag, "is_purchasable") == Some("true"), tag_attribute(&tag, "purchase_cost").and_then(|cost| cost.parse().ok())))
+}
+
+/// The opening tag of a tile's definition.
+fn definition_tag(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let start = text.find("<definition")?;
-    let tag = &text[start..start + text[start..].find('>')?];
-    let attribute = |name: &str| {
-        let key = format!(" {name}=\"");
-        let at = tag.find(&key)? + key.len();
-        Some(&tag[at..at + tag[at..].find('"')?])
-    };
-    Some((attribute("is_purchasable") == Some("true"), attribute("purchase_cost").and_then(|cost| cost.parse().ok())))
+    Some(text[start..start + text[start..].find('>')?].to_owned())
+}
+
+fn tag_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!(" {name}=\"");
+    let at = tag.find(&key)? + key.len();
+    Some(&tag[at..at + tag[at..].find('"')?])
+}
+
+/// A tile's `sea_floor_height` and `purchase_cost`, -6 and 0 where it has
+/// none (`sub_1404C7A90`, 1.15.33).
+fn tile_facts(bytes: &[u8]) -> (f32, i32) {
+    let Some(tag) = definition_tag(bytes) else { return (-6.0, 0) };
+    (
+        tag_attribute(&tag, "sea_floor_height").and_then(|v| v.parse().ok()).unwrap_or(-6.0),
+        tag_attribute(&tag, "purchase_cost").and_then(|v| v.parse().ok()).unwrap_or(0),
+    )
 }
 
 #[cfg(test)]
@@ -941,6 +970,9 @@ mod tile_purchase_tests {
         assert_eq!(super::tile_purchase_info(text), Some((true, Some(220000))));
         assert_eq!(super::tile_purchase_info(br#"<definition is_island="true">"#), Some((false, None)));
         assert_eq!(super::tile_purchase_info(b"nothing"), None);
+        assert_eq!(super::tile_facts(text), (-6.0, 220_000));
+        assert_eq!(super::tile_facts(br#"<definition is_island="true" sea_floor_height="-80">"#), (-80.0, 0));
+        assert_eq!(super::tile_facts(b"nothing"), (-6.0, 0));
     }
 }
 
@@ -1010,6 +1042,7 @@ impl Sessions {
         }
         self.wildlife_from_world();
         self.minerals_from_world();
+        self.nature_from_world();
         self.research_from_world();
         self.make_tiles(None);
     }
@@ -1093,11 +1126,13 @@ impl Sessions {
         let mut save = crate::save::WorldSave::of(world, self.time_of_day, self.time_stands, config_menu, leave_out);
         // The day's length as the menu left it, and the configuration's.
         save.day_length = world.day_length().map(|now| (self.config_day_length, now));
-        // The world's deposits (and fish) as they are now, not as recorded.
-        if let Some(env) = minerals::env_now(world, &self.wildlife, &self.minerals, &self.oil) {
-            save.events.retain(|e| e.type_id != env.type_id);
-            save.events.push(env);
+        // The world's deposits, fish, volcanoes and the oil on the sea as
+        // they are now, not as recorded.
+        for event in self.nature_now() {
+            save.events.retain(|e| e.type_id != event.type_id);
+            save.events.push(event);
         }
+        save.addon_world = self.addon_world_to_keep(leave_out);
         if let Some(now) = self.begun.as_ref().and_then(research::Begun::item) {
             save.events.retain(|e| e.type_id != now.type_id);
             save.events.push(now);
@@ -1169,9 +1204,10 @@ impl Sessions {
         (self.game_date.day, self.game_date.month, self.game_date.year)
     }
 
-    /// Whether an admin has asked for a save (`?save`) since the last call.
-    pub fn take_save_request(&mut self) -> bool {
-        std::mem::take(&mut self.save_asked)
+    /// The save an admin or an addon has asked for (`?save`) since the last
+    /// call: the configuration's own, or one of that name.
+    pub fn take_save_request(&mut self) -> Option<Option<String>> {
+        self.save_asked.take()
     }
 
     /// The peers addons kicked or banned since the last call, for the
@@ -1305,6 +1341,8 @@ impl Sessions {
         // meteors.
         self.world_fire_step();
         self.meteor_step();
+        // The volcanoes and the oil on the sea (0x140547AD0, 1.15.33).
+        self.nature_step();
         if let Some(params) = told {
             let item = PoolItem { type_id: 138, body: params.iter().flat_map(|v| v.to_le_bytes()).collect() };
             self.tell_everyone_item(&item);
@@ -2006,8 +2044,12 @@ impl Sessions {
         let tile_files = self.world.as_ref().map_or_else(Vec::new, World::tiles);
         let mut purchasable: sw_core::hash::HashSet<(i32, i32)> = Default::default();
         let mut tile_purchase_costs = HashMap::default();
+        self.tile_facts.clear();
         for (x, y, name) in tile_files {
             let bytes = rom.and_then(|rom| std::fs::read(rom.join(&name)).ok());
+            if let Some(facts) = bytes.as_deref().map(tile_facts).filter(|f| *f != (-6.0, 0)) {
+                self.tile_facts.insert((x, y), facts);
+            }
             let (can_buy, cost) = match bytes.as_deref() {
                 Some(bytes) => tile_purchase_info(bytes).unwrap_or((false, None)),
                 None => (true, None),
@@ -2427,6 +2469,11 @@ impl Sessions {
         };
         crate::sparse::note_account(peer_id as u16, account_id);
         let is_admin = cfg.admins.contains(&account_id);
+        // Those a command or an addon changed this tick are ahead of the
+        // configuration.
+        if self.access_changes.is_empty() {
+            self.access_lists = (cfg.admins.clone(), cfg.authorized.clone());
+        }
         let peer = Peer {
             peer_id,
             account_id,
@@ -2525,6 +2572,7 @@ impl Sessions {
     /// sent the world with everybody's characters in it, and is announced to
     /// those already playing.
     fn loaded_into_world(&mut self, index: usize) {
+        let nature = self.nature_now();
         // The character a returning player gets back lets go of what it held,
         // its seat too (`sub_14054E260` -> `sub_1404A56E0`).
         let account = self.peers[index].account_id;
@@ -2589,9 +2637,12 @@ impl Sessions {
         }
         world.replace_recorded(self.game_date.to_item());
         // The fish there are now, and the id the next one gets; the mineral
-        // and oil deposits as they are now.
-        if let Some(item) = minerals::env_now(world, &self.wildlife, &self.minerals, &self.oil) {
-            world.replace_recorded(item);
+        // and oil deposits, the volcanoes and the oil on the sea.
+        for item in nature {
+            // Recorded once, the oil is told of as it is from now on, none
+            // too.
+            self.oil_recorded |= item.type_id == 66;
+            world.replace_or_add_recorded(item);
         }
         // How far the research under way is.
         if let Some(begun) = &self.begun {
@@ -2804,6 +2855,7 @@ impl Sessions {
             // the original stores next to nothing and tells everybody.
             // The disasters of the menu (`session::disasters`).
             Request::Other { type_id: type_id @ 58..=63, body } => self.disaster_request(index, type_id, &body),
+            Request::Other { type_id: 64, body } => self.eruption_request(index, &body),
             // `spawn_emp` (case 0x41): not gated; the request's EMP to
             // every peer (`sub_140160EC0`), the server's own copy too.
             Request::Other { type_id: 65, body } => match sw_proto::damage::SpawnEmp::read(&body) {
@@ -3076,10 +3128,9 @@ impl Sessions {
         }
     }
 
-    /// A chat line that starts with `?`. In the original these are an
-    /// admin's commands (`?kick`, `?ban`, `?save` ...); of those only
-    /// `?save` (without a name: this server has one save) is carried out
-    /// here. The server has a few of its own, for what cannot be done from
+    /// A chat line that starts with `?`: the original's commands
+    /// (`session::commands`), then the addons'. Without addons the server
+    /// has a few of its own, for what cannot be done from
     /// the game yet - a workbench sends a vehicle in a form the server
     /// cannot read so far:
     ///
@@ -3103,21 +3154,22 @@ impl Sessions {
     /// They are for admins, and answered in the caller's chat.
     fn command(&mut self, index: usize, line: &str) {
         let label = self.peers[index].label();
+        if self.original_command(index, line) {
+            self.info(format!("{label} gave the command {line:?}"));
+            return;
+        }
         let mut words = line.split_whitespace();
         let command = words.next().unwrap_or("");
         let arguments: Vec<&str> = words.collect();
-        // The original has none of the server's own but `?save`: while
-        // addons run, the others are theirs (some have `?despawn`,
-        // `?flip` and `?vehicles` of their own).
-        let ours = if self.addons.is_some() { command == "?save" } else { matches!(command, "?vehicles" | "?vehicle" | "?despawn" | "?circle" | "?flip" | "?save" | "?groups" | "?power") };
-        if !ours {
-            // Those of the server's own it does not take go to the addons.
-            if self.addon_command(index, line) {
-                self.info(format!("{label} sent the command {line:?}, passed to the addons"));
-                return;
-            }
-            self.info(format!("{label} sent the command {line:?}, which is not carried out yet"));
-            self.tell(index, &format!("{command} is not supported by this server yet"));
+        // The original has none of these: while addons run, every other
+        // command is theirs (some have `?despawn`, `?flip` and
+        // `?vehicles` of their own).
+        if self.addon_command(index, line) {
+            self.info(format!("{label} sent the command {line:?}, passed to the addons"));
+            return;
+        }
+        if !matches!(command, "?vehicles" | "?vehicle" | "?despawn" | "?circle" | "?flip" | "?groups" | "?power") {
+            self.info(format!("{label} sent the command {line:?}, which nothing takes"));
             return;
         }
         self.info(format!("{label} sent the command {line:?}"));
@@ -3153,13 +3205,6 @@ impl Sessions {
                 None => format!("there is no spawned vehicle {id}"),
             },
             ("?despawn", _) => "usage: ?despawn [id]".to_owned(),
-            // Saved by the loop that runs the server, after this tick; the
-            // original takes a name, this server has one save.
-            ("?save", []) => {
-                self.save_asked = true;
-                "saving the world now".to_owned()
-            }
-            ("?save", _) => "usage: ?save (this server keeps one save, the one server_config.xml names)".to_owned(),
             // Whether groups of bodies that nothing joins to the rest of
             // their vehicle move freely: for the vehicles spawned from now.
             ("?groups", [how @ ("loose" | "stiff")]) => {
@@ -3427,7 +3472,7 @@ impl Sessions {
         let loaded = self.world.as_ref().is_some_and(|w| w.spawned().iter().any(|v| v.id == vehicle_id));
         let Some(vehicle) = self.world.as_mut().and_then(|w| w.despawn_vehicle(vehicle_id)) else { return false };
         if let Some(physics) = &mut self.physics {
-            physics.remove(vehicle_id);
+            physics.forget(vehicle_id);
         }
         self.streamer.loading.iter_mut().for_each(|p| p.vehicles.retain(|id| *id != vehicle_id));
         self.seats.forget_vehicle(vehicle_id);
@@ -4043,7 +4088,7 @@ impl Sessions {
         self.tell_everyone(&currency);
         for vehicle in &taken {
             if let Some(physics) = &mut self.physics {
-                physics.remove(vehicle.id);
+                physics.forget(vehicle.id);
             }
             self.seats.forget_vehicle(vehicle.id);
             self.info(format!("{label} took vehicle {} ({:?}) back into workbench {zone_id}", vehicle.id, vehicle.name));
@@ -5622,22 +5667,67 @@ mod tests {
             Pool::Items(items_to(out, peer)).events().expect("ported event types")
         };
         assert_eq!((to(&out, 1), to(&out, 2)), (line.to_vec(), line.to_vec()));
-        // An empty line and a command are shown to nobody; the one who gave
-        // the command is answered by the server.
+        // An empty line and a command are shown to nobody, and somebody who
+        // is no admin is not answered.
         let out = tick(&mut s, &cfg, 2, 43, &[say(""), say("?kick 1")]);
-        assert!(items_to(&out, 1).is_empty());
-        let answer = Event::ChatMessage {
-            text: b"?kick is not supported by this server yet".to_vec(),
-            sender: b"[Server]".to_vec(),
-        };
-        assert_eq!(to(&out, 2), [answer]);
+        assert_eq!((to(&out, 1), to(&out, 2)), (vec![], vec![]));
+        assert!(s.take_kicks().is_empty());
         assert_eq!(
             texts(&mut s),
             [
                 "INFO peer 2 \"bob\" says: hello",
-                "INFO peer 2 \"bob\" sent the command \"?kick 1\", which is not carried out yet",
+                "INFO peer 2 \"bob\" sent the command \"?kick 1\", which nothing takes",
             ]
         );
+    }
+
+    #[test]
+    fn an_admins_commands_change_who_may_what() {
+        use super::AccessChange::*;
+        let cfg = ServerConfig { admins: vec![42], ..ServerConfig::default() };
+        let mut s = in_world();
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 2, 43, &[named("bob")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        tick(&mut s, &cfg, 2, 43, &[Message::SetLoaded]);
+        let say = |peer: PeerId, text: &str| request(peer, vec![Request::SendChatMessage { text: text.as_bytes().to_vec() }]);
+        let id = |s: &Sessions, i: usize| s.peers[i].peer_id;
+        let (alice, bob) = (id(&s, 0), id(&s, 1));
+        let give = |s: &mut Sessions, peer: PeerId, line: String| {
+            let out = tick(s, &cfg, peer, 41 + peer as u64, &[say(peer, &line)]);
+            let lines = items_to(&out, 2).into_iter().filter(|i| i.type_id == 1).collect();
+            let events = Pool::Items(lines).events().unwrap();
+            let said: Vec<String> = events.iter().filter_map(|e| if let Event::ChatMessage { text, .. } = e { Some(String::from_utf8_lossy(text).into_owned()) } else { None }).collect();
+            (said, s.take_access_changes())
+        };
+        // Bob is no admin: none of them does or says anything.
+        for command in ["?kick", "?ban", "?add_admin", "?remove_admin", "?add_auth", "?remove_auth"] {
+            for whom in [alice, bob] {
+                assert_eq!(give(&mut s, 2, format!("{command} {whom}")), (vec![], vec![]), "{command}");
+            }
+        }
+        give(&mut s, 2, "?reload_scripts".into());
+        assert!(s.take_kicks().is_empty() && !s.take_reload_request() && !s.peers[1].is_admin);
+        // Alice's need their own count of words, and a peer there is.
+        for line in ["?add_admin".to_owned(), format!("?add_admin  {bob}"), format!("?add_admin {bob} "), "?add_admin 0".into(), "?add_admin 99".into(), format!("?ADD_ADMIN {bob}")] {
+            assert_eq!(give(&mut s, 1, line.clone()), (vec![], vec![]), "{line:?}");
+        }
+        assert_eq!(give(&mut s, 1, format!("?add_auth {bob}")), (vec!["Authed bob".to_owned()], vec![AddAuth(43)]));
+        assert_eq!(give(&mut s, 1, format!("?remove_auth {bob}")), (vec!["De-Authed bob".to_owned()], vec![RemoveAuth(43)]));
+        assert_eq!(give(&mut s, 1, format!("?add_admin {bob}")), (vec!["Admin bob".to_owned()], vec![AddAdmin(43)]));
+        assert!(s.peers[1].is_admin);
+        // One of the list is neither kicked nor banned.
+        assert_eq!(give(&mut s, 1, format!("?ban {bob}")), (vec![], vec![]));
+        assert_eq!(give(&mut s, 1, format!("?remove_admin {bob}")), (vec!["De-Admin bob".to_owned()], vec![RemoveAdmin(43)]));
+        assert_eq!(give(&mut s, 1, format!("?kick {bob}")), (vec!["Kicked bob".to_owned()], vec![]));
+        assert_eq!(give(&mut s, 1, format!("?ban {bob}")), (vec!["[Server] Banned bob".to_owned()], vec![Ban(43)]));
+        assert_eq!(s.take_kicks(), [2, 2]);
+        assert_eq!(give(&mut s, 1, "?reload_scripts".into()), (vec![], vec![]));
+        // The world is saved with it, without a word, and under the name
+        // that was asked for in the same tick.
+        assert!(s.take_reload_request() && s.take_save_request() == Some(None));
+        tick(&mut s, &cfg, 1, 42, &[say(1, "?save other"), say(1, "?reload_scripts")]);
+        assert_eq!(s.take_save_request(), Some(Some("other".into())));
     }
 
     #[test]
@@ -5649,13 +5739,23 @@ mod tests {
         tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
         tick(&mut s, &cfg, 2, 43, &[Message::SetLoaded]);
         let say = |peer: PeerId, text: &str| request(peer, vec![Request::SendChatMessage { text: text.as_bytes().to_vec() }]);
-        tick(&mut s, &cfg, 2, 43, &[say(2, "?save")]);
-        assert!(!s.take_save_request(), "bob is no admin");
-        tick(&mut s, &cfg, 1, 42, &[say(1, "?save other")]);
-        assert!(!s.take_save_request(), "this server has one save");
-        tick(&mut s, &cfg, 1, 42, &[say(1, "?save")]);
-        assert!(s.take_save_request());
-        assert!(!s.take_save_request(), "once");
+        let said = |out: &[Outgoing], peer: PeerId| -> Vec<String> {
+            let events = Pool::Items(items_to(out, peer)).events().expect("ported event types");
+            events.iter().filter_map(|e| if let Event::ChatMessage { text, .. } = e { Some(String::from_utf8_lossy(text).into_owned()) } else { None }).collect()
+        };
+        let out = tick(&mut s, &cfg, 2, 43, &[say(2, "?save")]);
+        assert_eq!((s.take_save_request(), said(&out, 2)), (None, vec![]), "bob is no admin");
+        let out = tick(&mut s, &cfg, 1, 42, &[say(1, "?save")]);
+        assert_eq!(s.take_save_request(), Some(None));
+        assert_eq!(s.take_save_request(), None, "once");
+        assert_eq!((said(&out, 1), said(&out, 2)), (vec!["Saving Game..".to_owned()], vec!["Saving Game..".to_owned()]));
+        // Another name, of the letters a name may have; two words are none.
+        tick(&mut s, &cfg, 1, 42, &[say(1, "?save ../other")]);
+        assert_eq!(s.take_save_request(), Some(Some("other".into())));
+        tick(&mut s, &cfg, 1, 42, &[say(1, "?save ")]);
+        assert_eq!(s.take_save_request(), Some(Some("autosave_server".into())));
+        tick(&mut s, &cfg, 1, 42, &[say(1, "?save my world")]);
+        assert_eq!(s.take_save_request(), None);
         // What is saved: the time and the world as it is.
         let kept = s.world_to_keep(None, &[]).unwrap();
         assert_eq!((kept.time_stands, kept.vehicles.len()), (false, 0));

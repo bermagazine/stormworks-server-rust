@@ -24,6 +24,25 @@ pub struct Server<L: Link, V: TicketVerifier> {
     pub tick: u64,
     /// Replies that could not be serialized (a bug on our side if non-zero).
     pub encode_errors: u64,
+    /// Where the playlists' folders are taken from, once addons run
+    /// (`?reload_scripts`), and the configuration's file.
+    addons_dir: Option<std::path::PathBuf>,
+    config_file: Option<std::path::PathBuf>,
+    /// Whether the configuration's lists changed since they were last given
+    /// to the thread that writes them, and that thread.
+    lists_changed: bool,
+    lists_writer: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+/// Puts the lists of `config` into the configuration's file, leaving the
+/// rest of it as its owner has it.
+fn put_access_lists(config: &ServerConfig, path: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let new = config.access_lists_into(&text).map_err(|e| e.to_string())?;
+    if new == text {
+        return Ok(());
+    }
+    crate::save::write_whole(path, new.as_bytes()).map_err(|e| e.to_string())
 }
 
 impl<L: Link, V: TicketVerifier> Server<L, V> {
@@ -46,6 +65,10 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
             last_tick_ms: None,
             tick: 0,
             encode_errors: 0,
+            addons_dir: None,
+            config_file: None,
+            lists_changed: false,
+            lists_writer: None,
         }
     }
 
@@ -145,6 +168,12 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
         self.sessions.set_addon_savedata(saved);
     }
 
+    /// The addons' part of a saved world, before `load_addons`; see
+    /// [`Sessions::set_addon_world`].
+    pub fn set_addon_world(&mut self, saved: crate::save::AddonWorld) {
+        self.sessions.set_addon_world(saved);
+    }
+
     /// Every running addon's `g_savedata`, for the save.
     pub fn addon_savedata(&self) -> Vec<(String, sw_script::savedata::Saved)> {
         self.sessions.addon_savedata()
@@ -155,8 +184,9 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
         self.sessions.set_time_stands(stands);
     }
 
-    /// Whether an admin asked for a save (`?save`) since the last call.
-    pub fn take_save_request(&mut self) -> bool {
+    /// The save asked for since the last call; see
+    /// [`Sessions::take_save_request`].
+    pub fn take_save_request(&mut self) -> Option<Option<String>> {
         self.sessions.take_save_request()
     }
 
@@ -285,17 +315,24 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
                 }
             }
         }
+        // Within the tick, so that what the scripts say as they end and
+        // start is told.
+        if self.sessions.take_reload_request() {
+            if let Some(dir) = self.addons_dir.clone() {
+                self.sessions.reload_playlists(&self.config, &dir);
+            }
+        }
         // Simulation step goes here once it is ported.
         let out = self.sessions.end_tick();
         self.log.extend(self.sessions.take_log());
         self.deliver(out);
-        // What the addons' admin functions did (`server.kickPlayer` and its
-        // kin): the configuration's lists changed in memory - the original
-        // also writes `server_config.xml` (`sub_140170010`), which this
-        // server leaves to its owner - and the peers kicked disconnected.
+        // What admins' commands and the addons' admin functions did: the
+        // configuration's lists changed, in its file too (`sub_1401C06F0`,
+        // 1.15.33), and the peers kicked disconnected.
         for change in self.sessions.take_access_changes() {
-            self.config.apply_access(change);
+            self.lists_changed |= self.config.apply_access(change);
         }
+        self.write_access_lists();
         for peer_id in self.sessions.take_kicks() {
             self.host.kick(&mut self.link, peer_id, now_ms);
         }
@@ -317,9 +354,50 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
     /// taken from `server_dir`; see [`Sessions::load_playlists`]. Returns
     /// how many addons there are.
     pub fn load_addons(&mut self, server_dir: &std::path::Path) -> usize {
+        self.addons_dir = Some(server_dir.to_owned());
         let count = self.sessions.load_playlists(&self.config, server_dir);
         self.log.extend(self.sessions.take_log());
         count
+    }
+
+    /// The configuration's file, for the lists an admin changes.
+    pub fn set_config_file(&mut self, path: std::path::PathBuf) {
+        self.config_file = Some(path);
+    }
+
+    /// Has the lists of admins, authorised and banned accounts written into
+    /// the configuration's file when they changed: on a thread of its own,
+    /// not to hold the tick up for the disk, one writing after the other.
+    fn write_access_lists(&mut self) {
+        if self.lists_writer.as_ref().is_some_and(|w| w.is_finished()) {
+            self.lists_written();
+        }
+        if !self.lists_changed || self.lists_writer.is_some() {
+            return;
+        }
+        self.lists_changed = false;
+        if let Some(path) = self.config_file.clone() {
+            let config = self.config.clone();
+            self.lists_writer = Some(std::thread::spawn(move || put_access_lists(&config, &path)));
+        }
+    }
+
+    /// Waits for the writing of the lists that is going on, if any.
+    fn lists_written(&mut self) {
+        let Some(writer) = self.lists_writer.take() else { return };
+        if let Err(e) = writer.join().unwrap_or_else(|_| Err("the writing thread failed".into())) {
+            let path = self.config_file.as_ref().map_or_else(String::new, |p| p.display().to_string());
+            self.log.push(Entry::new(Level::Error, format!("access: {path}: {e}; the change lasts until the server stops")));
+        }
+    }
+
+    /// Waits until the lists are in the configuration's file, before the
+    /// process ends.
+    pub fn finish_access_lists(&mut self) {
+        while self.lists_changed || self.lists_writer.is_some() {
+            self.lists_written();
+            self.write_access_lists();
+        }
     }
 
     /// Tells every client the server is going away.
@@ -437,6 +515,37 @@ mod tests {
             s.set_game(None);
             assert_eq!((s.sessions.menu_locked, s.sessions.no_respawning), (on, !on));
         }
+    }
+
+    /// The lists an admin changes are in the file once their writing is
+    /// waited for; what changes nothing writes nothing.
+    #[test]
+    fn the_access_lists_are_written_when_they_change() {
+        use crate::session::AccessChange::AddAdmin;
+        let dir = std::env::temp_dir().join(format!("sw-access-{}", std::process::id()));
+        // In the way of any writing once it is there.
+        let in_the_way = dir.join("server_config.xml.new");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server_config.xml");
+        std::fs::write(&path, "<server_data port=\"1\"><admins/></server_data>").unwrap();
+        let (mut s, _) = server();
+        s.set_config_file(path.clone());
+        s.lists_changed = s.config.apply_access(AddAdmin(9));
+        s.tick(0);
+        s.finish_access_lists();
+        assert_eq!(ServerConfig::from_xml(&std::fs::read_to_string(&path).unwrap()).unwrap().admins, [9]);
+
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        s.lists_changed = s.config.apply_access(AddAdmin(9));
+        s.tick(16);
+        assert!(s.lists_writer.is_none());
+        s.lists_changed = true;
+        s.finish_access_lists();
+        assert_eq!(log_lines(&mut s), Vec::<String>::new(), "the text is the same: not written");
+        s.lists_changed = s.config.apply_access(AddAdmin(10));
+        s.finish_access_lists();
+        assert_eq!(log_lines(&mut s).len(), 1, "no writing past what is in the way");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

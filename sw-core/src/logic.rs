@@ -2337,6 +2337,20 @@ impl Logic {
         self.drive.seats.get_mut(seat as usize).filter(|s| s.params.takes_input()).map(|s| &mut s.state.input)
     }
 
+    /// A seat's inputs as an addon's `setVehicleSeat` puts them, whatever
+    /// the seat's nodes and whoever sits in it (`sub_140606AA0`): the other
+    /// axes and every other hotkey let go, the look and the trims kept.
+    pub fn set_seat_controls(&mut self, seat: u32, axes: [f32; 4], hotkeys: u64, trigger: bool) {
+        let Some(input) = self.drive.seats.get_mut(seat as usize).map(|s| &mut s.state.input) else { return };
+        input.axis_input = [0.0; 8];
+        for (held, asked) in input.axis_input.iter_mut().zip(axes) {
+            *held = asked.max(-1.0).min(1.0);
+        }
+        input.direct = false;
+        input.key_in = hotkeys;
+        input.trigger_in = trigger;
+    }
+
     /// Somebody sits down in a seat, or gets up from it: getting up lets
     /// go of everything that was held (`sub_14044A400`).
     pub fn occupy(&mut self, seat: u32, occupied: bool) {

@@ -154,6 +154,8 @@ What Steam knows about servers at an address (put in the machine's public addres
 curl -s "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?addr=ADDRESS"
 ```
 
+A build reads the worlds of all earlier ones, not of later ones: before updating copy
+the `saves` folder, to be able to go back.
 The world is kept between runs in `saves/<save_name>/world.bin` of the data folder;
 `--no-persist` in `live.conf` turns that off.
 

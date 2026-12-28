@@ -33,7 +33,7 @@
 //! Not ported (UNVERIFIED in their effect here, see the note): what the
 //! explosion's shell does to the forest and the world fires (neither is
 //! in the rewrite), the tornado's debris
-//! (only seen; their draws of `rand()` are made), volcanoes (request 64),
+//! (only seen; their draws of `rand()` are made), what an eruption does (`session::nature`),
 //! what a lightning strike does on a peer besides its flash (the call
 //! `game+2136` vt+296 in `sub_1405FAE70`, not read), the scale map of the
 //! waves (taken as 1).

@@ -45,8 +45,12 @@ builds.
 - **World:** terrain and collisions from the game's data, waves, weather, wind,
   time of day, tornadoes, buying islands. The world is saved every 10 minutes, on
   `?save` and at the end, and the next start goes on from it.
-- **Addons:** `script.lua` of playlists, 150 of the 179 `server.*` functions,
-  `server.httpGet`.
+- **Career:** money, buying islands, paying for and refunding vehicles,
+  ammunition prices, fuel stocks, loot, research.
+- **Addons:** `script.lua` of playlists, all 179 `server.*` functions,
+  `server.httpGet`; zones are kept over a restart.
+- **Admin chat commands:** `?kick`, `?ban`, `?add_admin`, `?remove_admin`,
+  `?add_auth`, `?remove_auth`, `?save`, `?reload_scripts`.
 
 ## Advantages over the original
 
@@ -160,15 +164,13 @@ ships and towing are the weakest for now.
   fish do not swim.
 - **The stock missions and fuel trade.** Money, islands, paying for and refunding
   vehicles, ammunition, fuel stocks, loot and research work. Mission rewards and
-  fuel trade are done by the game's own addons, which still miss some of the
-  functions below.
+  fuel trade are done by the game's own addons. All the functions they call are
+  there, but the vehicles, people and objects of their locations are not placed
+  on the map yet.
 - **Extinguishing and some disasters.** Extinguishers and hoses do not put fires
-  out. There are no forest fires, volcano or oil spills.
+  out. There are no forest fires, and a volcano's eruption does no harm.
 - **Some parts.** Sonar works partially. Speakers and microphones make no sound;
   the pump jack and Lua blocks of mods are missing.
-- **29 `server.*` functions** of addons. Addon zones are not saved.
-- **Admin chat commands** except `?save` (and, without addons, `?vehicle`,
-  `?vehicles` and `?despawn`).
 
 Not yet compared with the original: trains and some fluid equipment. A real
 v1.15.33 client joins, spawns vehicles and takes seats; there has been no long

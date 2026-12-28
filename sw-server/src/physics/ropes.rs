@@ -72,6 +72,7 @@
 mod held;
 mod nets;
 mod sails;
+mod scripted;
 
 pub(crate) use held::UseHook;
 
@@ -246,6 +247,10 @@ pub(super) struct Ropes {
     /// (the far hook's logic is not at hand when a vehicle comes in).
     due: Vec<(Pending, End, End)>,
     known: Vec<Known>,
+    /// Ropes addons asked for whose vehicles are not both in the world
+    /// ([`scripted`]), and whether one came in since they were looked at.
+    scripted: Vec<scripted::Scripted>,
+    came: bool,
     /// Hooks whose rope went with a vehicle that left: their partner and
     /// output are cleared at the next tick (`sub_1402C7010`).
     orphans: Vec<(u32, u32, bool)>,
@@ -430,6 +435,7 @@ impl Ropes {
         let anchors = anchors_of(vehicle, body);
         self.known.retain(|k| k.vehicle != vehicle.id);
         self.known.push(Known { vehicle: vehicle.id, group: vehicle.group_id, anchors });
+        self.came = true;
         for cells in vehicle.definition.rope_links.clone() {
             self.pending.push(Pending { vehicle: vehicle.id, group: vehicle.group_id, cells });
         }
@@ -696,6 +702,9 @@ impl Ropes {
             if let Some(logic) = logic_mut(vehicles, vehicle) {
                 let_go(logic, hook, second, true);
             }
+        }
+        if std::mem::take(&mut self.came) && !self.scripted.is_empty() {
+            self.resolve_scripted(vehicles, space);
         }
         // The ropes to another vehicle whose two ends came into the world.
         if !self.pending.is_empty() {
@@ -1000,6 +1009,12 @@ impl super::Physics {
     pub(crate) fn use_rope_hook(&mut self, vehicles: &mut [Vehicle], character: u32, active: Option<sw_proto::object::Item>, ev: &UseHook) -> Option<(u32, sw_proto::object::Item)> {
         let standing = self.character_standing(character)?;
         self.ropes.use_hook(vehicles, &mut self.space, (character, standing), active, ev)
+    }
+
+    /// `server.spawnVehicleRope` ([`scripted`]): whether both vehicles are
+    /// in the world; else the record waits and clients are to be told.
+    pub(crate) fn script_rope(&mut self, vehicles: &mut [Vehicle], ends: [(u32, [i32; 3]); 2], length: f32, kind: u32) -> bool {
+        self.ropes.script(ends, length, kind, vehicles, &mut self.space)
     }
 }
 
@@ -1423,6 +1438,22 @@ mod tests {
     #[test]
     fn a_rope_between_two_vehicles_under_rapier() {
         sw_core::space::with_backend(sw_core::space::Backend::Rapier, a_rope_between_two_vehicles);
+    }
+
+    /// A record of `server.spawnVehicleRope` waits while its vehicles can
+    /// still be loaded, a second one like it too (`sub_140609990` always
+    /// appends), and goes with a vehicle that is no more.
+    #[test]
+    fn a_scripts_rope_waits_for_vehicles_that_can_still_come() {
+        let mut physics = Physics::new(None, Vec::new());
+        for ends in [[1, 2], [1, 2], [2, 3], [3, 4]] {
+            assert!(!physics.script_rope(&mut [], ends.map(|v| (v, [0; 3])), 5.0, 0));
+        }
+        // Let go by the streamer: it may be loaded again.
+        physics.remove(2);
+        assert_eq!(physics.ropes.scripted.len(), 4);
+        physics.forget(2);
+        assert_eq!(physics.ropes.scripted.len(), 1);
     }
 
     /// Two flexible belts' rope link is a rope of their own

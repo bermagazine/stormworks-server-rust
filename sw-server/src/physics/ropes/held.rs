@@ -356,7 +356,7 @@ impl Ropes {
 
     /// A rope between two hooks a character joined (`sub_1404306D0`, made
     /// at once); its place in the list.
-    fn hang_between(&mut self, a: End, b: End, kind: u32, length: f32, vehicles: &mut [Vehicle], space: &mut Space) -> Option<usize> {
+    pub(super) fn hang_between(&mut self, a: End, b: End, kind: u32, length: f32, vehicles: &mut [Vehicle], space: &mut Space) -> Option<usize> {
         let (pa, pb) = (space.world_point(a.piece, a.local)?, space.world_point(b.piece, b.local)?);
         let d = distance(pa, pb);
         if d as f32 > reach(length) || a.hook().is_none() || b.hook().is_none() {

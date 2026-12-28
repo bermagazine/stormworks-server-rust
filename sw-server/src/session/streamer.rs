@@ -455,6 +455,9 @@ impl Sessions {
             return true;
         }
         world.despawn_vehicle(vehicle_id);
+        if let Some(physics) = &mut self.physics {
+            physics.forget(vehicle_id);
+        }
         self.seats.forget_vehicle(vehicle_id);
         self.off_the_maps(vehicle_id);
         self.info(format!("vehicle {vehicle_id} discarded while not loaded"));

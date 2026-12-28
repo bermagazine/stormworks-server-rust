@@ -310,12 +310,11 @@ impl ServerConfig {
         cfg.whitelist = read_ids(root, "whitelist")?;
         cfg.playlists = read_paths(root, "playlists");
         cfg.mods = read_paths(root, "mods");
-        // Tail of sub_1401701B0: every whitelisted id that fails the check in
-        // sub_14016F760 is appended to the list at +264 ("authorized"). Read
-        // here as "whitelisted players are authorized"; the predicate itself
-        // was not decompiled.
+        // Tail of sub_1401C08C0 (1.15.33): every whitelisted id that is
+        // neither an admin's nor authorized (sub_1401BFE40) is appended to
+        // the list at +264 ("authorized"), and written there with it.
         for id in cfg.whitelist.clone() {
-            if !cfg.authorized.contains(&id) {
+            if !cfg.admins.contains(&id) && !cfg.authorized.contains(&id) {
                 cfg.authorized.push(id);
             }
         }
@@ -326,14 +325,16 @@ impl ServerConfig {
     /// bans: the account into the blacklist, `+696`; `sub_140173A20` /
     /// `sub_140173C30` the admins, `+672`; `sub_140173EE0` /
     /// `sub_140174160` the authorised, `+792`). Adding keeps one entry;
-    /// removing takes every one.
-    pub fn apply_access(&mut self, change: crate::session::AccessChange) {
+    /// removing takes every one. Whether that changed them.
+    pub fn apply_access(&mut self, change: crate::session::AccessChange) -> bool {
         use crate::session::AccessChange::*;
         let add = |list: &mut Vec<u64>, id: u64| {
             if !list.contains(&id) {
                 list.push(id);
             }
         };
+        let ids = |c: &ServerConfig| c.admins.len() + c.authorized.len() + c.blacklist.len();
+        let before = ids(self);
         match change {
             // The ban list is appended to without a look (`sub_1401737A0`).
             Ban(id) => self.blacklist.push(id),
@@ -342,6 +343,38 @@ impl ServerConfig {
             AddAuth(id) => add(&mut self.authorized, id),
             RemoveAuth(id) => self.authorized.retain(|a| *a != id),
         }
+        ids(self) != before
+    }
+
+    /// `text`, a configuration, with this one's lists of accounts an admin
+    /// changes in place of its own.
+    pub fn access_lists_into(&self, text: &str) -> Result<String, ConfigError> {
+        let doc = roxmltree::Document::parse(text).map_err(|e| ConfigError::Xml(e.to_string()))?;
+        let root = doc.root_element();
+        let mut parts = Vec::new();
+        let mut missing = String::new();
+        for (name, ids) in [("admins", &self.admins), ("authorized", &self.authorized), ("blacklist", &self.blacklist)] {
+            match child(root, name) {
+                Some(node) => {
+                    let mut list = String::new();
+                    write_ids(&mut list, name, ids);
+                    parts.push((node.range(), list.trim().to_owned()));
+                }
+                None => write_ids(&mut missing, name, ids),
+            }
+        }
+        let end = text[..root.range().end].rfind("</").filter(|_| root.has_children());
+        match end {
+            Some(end) => parts.push((end..end, missing)),
+            // Nothing in it: nothing of its owner's to keep but its settings.
+            None => return Ok(self.to_xml()),
+        }
+        parts.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        let mut text = text.to_owned();
+        for (range, list) in parts {
+            text.replace_range(range, &list);
+        }
+        Ok(text)
     }
 
     pub fn to_xml(&self) -> String {
@@ -618,5 +651,25 @@ mod tests {
             Err(ConfigError::BadValue { key: "sharks", .. })
         ));
         assert!(matches!(ServerConfig::from_xml("<other/>"), Err(ConfigError::WrongRoot(_))));
+    }
+
+    #[test]
+    fn the_lists_change_in_the_file_and_nothing_else_does() {
+        let text = "<?xml version=\"1.0\"?>\n<server_data port=\"1\" mine=\"x\">\n\t<!-- ours -->\n\t<admins>\n\t\t<id value=\"1\"/>\n\t</admins>\n\t<authorized/>\n\t<playlists/>\n</server_data>\n";
+        let mut cfg = ServerConfig::from_xml(text).unwrap();
+        use crate::session::AccessChange::*;
+        assert_eq!([AddAdmin(2), AddAdmin(2), RemoveAuth(2), Ban(3)].map(|c| cfg.apply_access(c)), [true, false, false, true]);
+        let changed = cfg.access_lists_into(text).unwrap();
+        for kept in ["mine=\"x\"", "<!-- ours -->", "port=\"1\"", "<playlists/>"] {
+            assert!(changed.contains(kept), "{changed}");
+        }
+        let read = ServerConfig::from_xml(&changed).unwrap();
+        assert_eq!((read.admins, read.authorized, read.blacklist), (vec![1, 2], vec![], vec![3]));
+        // Who is whitelisted is authorized, in the file too then, but for
+        // an admin (`sub_1401BFE40`).
+        let cfg = ServerConfig::from_xml("<server_data><admins><id value=\"1\"/></admins><whitelist><id value=\"1\"/><id value=\"7\"/></whitelist></server_data>").unwrap();
+        assert_eq!(cfg.authorized, [7]);
+        // An empty one gets the whole configuration.
+        assert_eq!(cfg.access_lists_into("<server_data/>").unwrap(), cfg.to_xml());
     }
 }

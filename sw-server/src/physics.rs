@@ -1014,6 +1014,13 @@ impl Physics {
         body.ids().filter_map(|id| self.space.frame(id)).map(|f| f.asleep).collect()
     }
 
+    /// A vehicle gone for good, not only let go by the streamer: the ropes
+    /// scripts hung that wait for it go too, its number is not used again.
+    pub fn forget(&mut self, vehicle_id: u32) {
+        self.remove(vehicle_id);
+        self.ropes.forget_scripted(vehicle_id);
+    }
+
     pub fn remove(&mut self, vehicle_id: u32) {
         self.connections.remove(vehicle_id, &mut self.space);
         // Its oil rig parts let go of their rods (`sub_1404521B0`'s side).

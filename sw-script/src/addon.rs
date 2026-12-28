@@ -88,15 +88,6 @@ pub enum Setting {
     Number(f64),
 }
 
-/// How `server.getVehicleButton` selects a component.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VehicleButtonQuery {
-    /// The custom name bytes passed by Lua (a C string, up to its first NUL).
-    Name(Vec<u8>),
-    /// The component origin in its body's voxel grid.
-    Position([i32; 3]),
-}
-
 /// The values that `c_scene_vehicle_component_button::getAddonData`
 /// (`sub_140271940`) puts into its table.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,12 +97,23 @@ pub enum VehicleButtonValue {
     Values(f32, f32),
 }
 
-/// The supported subset of a vehicle button's addon table.
+/// What `server.setVehicleSeat` puts into a seat (host vt+688
+/// `sub_140606CC0`, 1.15.33): the four axes as given, the six buttons and
+/// the trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SeatControls {
+    pub axes: [f32; 4],
+    pub buttons: [bool; 6],
+    pub trigger: bool,
+}
+
+/// A volcano as `server.getVolcanos` lists it (`sub_1405F9EF0`, 1.15.33).
 #[derive(Debug, Clone, PartialEq)]
-pub struct VehicleButton {
-    pub name: String,
-    pub position: [i32; 3],
-    pub value: VehicleButtonValue,
+pub struct Volcano {
+    /// The name of the tile it is on, the key of its entry.
+    pub tile_name: String,
+    pub at: [f64; 3],
+    pub tile: (i32, i32),
 }
 
 /// What `server.spawnAddonComponent` and the location spawns ask the game
@@ -124,7 +126,8 @@ pub struct ComponentSpawn<'a> {
     pub component: &'a crate::playlist::Component,
     /// Where it goes (`record+152`): the script's matrix as it is for
     /// `spawnAddonComponent` (`a21` 0), the placement times the
-    /// component's spawn transform for a location (`a21` 1).
+    /// component's spawn transform for a location (`a21` 1), moved by
+    /// [`crate::playlist::Component::placed`].
     pub at: Matrix,
     /// A vehicle's file: `<addon folder>/vehicle_<component id>.xml`
     /// (`sub_1404D61E0`), when the addon has a folder.
@@ -203,6 +206,8 @@ pub enum VehicleSet {
 pub enum ComponentList {
     /// `L+792`, class 1.
     Seat,
+    /// `L+816`, class 8.
+    Button,
     /// `L+840`, class 28.
     Sign,
     /// `L+864`, class 21.
@@ -408,11 +413,6 @@ pub trait Host {
     fn set_vehicle_tooltip(&mut self, _vehicle_id: u32, _text: &[u8]) -> bool {
         false
     }
-    /// A supported named button on a vehicle. Partial hosts can return only
-    /// the component cases whose component name and state they model.
-    fn vehicle_button(&self, _vehicle_id: u32, _query: VehicleButtonQuery) -> Option<VehicleButton> {
-        None
-    }
     /// The vehicles of a group.
     fn group_vehicles(&self, _group_id: u32) -> Vec<u32> {
         Vec::new()
@@ -440,8 +440,8 @@ pub trait Host {
     fn time_of_day(&self) -> (u32, u32) {
         (0, 0)
     }
-    /// The tile at a place: its file's name and whether the players own it.
-    fn tile(&self, _at: [f64; 3]) -> Option<(String, bool)> {
+    /// The tile at a place.
+    fn tile(&self, _at: [f64; 3]) -> Option<Tile> {
         None
     }
     /// The nearest tile of this exact filename in the original map grid.
@@ -714,6 +714,33 @@ pub trait Host {
     /// emptied, then every addon's `onClearOilSpill` (vt+616
     /// `sub_1405B5F10`).
     fn clear_oil_spill(&mut self) {}
+    /// `server.getOilSpill`: the oil on the sea in the cell of a place.
+    fn oil_spill(&self, _at: [f64; 3]) -> f32 {
+        0.0
+    }
+    /// `server.setOilSpill`: that cell's oil.
+    fn set_oil_spill(&mut self, _at: [f64; 3], _amount: f32) {}
+    /// `server.getVolcanos`: the volcanoes that have their tile, in the
+    /// game's order.
+    fn volcanos(&self) -> Vec<Volcano> {
+        Vec::new()
+    }
+    /// `server.spawnVolcano`: the nearest volcano erupts; whether it can.
+    fn spawn_volcano(&mut self, _at: &Matrix) -> bool {
+        false
+    }
+    /// `server.pathfind` and `server.pathfindOcean`: the way between two
+    /// places (x, z) over the world's path nodes that have every tag of
+    /// `required` and none of `avoided`.
+    fn path(&mut self, _from: [f32; 2], _to: [f32; 2], _required: &[String], _avoided: &[String]) -> Vec<[f32; 2]> {
+        Vec::new()
+    }
+    /// `server.setVehicleSeat`: the controls of a loaded vehicle's seat,
+    /// at once.
+    fn set_vehicle_seat(&mut self, _vehicle_id: u32, _seat: ComponentKey, _controls: SeatControls) {}
+    /// `server.spawnVehicleRope`: a rope, hose or cable (`kind`) between
+    /// the hooks at two voxels, each of the vehicle named with it.
+    fn spawn_vehicle_rope(&mut self, _a: (u32, [i32; 3]), _b: (u32, [i32; 3]), _length: f32, _kind: u32) {}
     /// The AI fields of an object there is (`obj+944..+988`, as the
     /// constructor `sub_140443120` leaves them until a script sets them).
     fn ai(&self, _object_id: u32) -> Option<AiRecord> {
@@ -911,7 +938,30 @@ pub const IMPLEMENTED: &[&str] = &[
     // 2026-11-22, objects that live
     "spawnObject", "spawnCharacter", "spawnAnimal", "spawnCreature", "setCreatureMoveTarget", "getOceanFloor",
     "getVehicleRopeHook", "setAIVehicleTeam",
+    // 2026-12-28, from v1.15.33
+    "getVehiclesByName", "setCreatureSeated", "spawnMissionLocation", "spawnAddonLocation", "spawnThisPlaylistMissionLocation",
+    "spawnThisAddonLocation", "spawnNamedAddonLocation", "spawnMissionComponent", "spawnAddonComponent", "pathfindOcean", "pathfind",
+    "spawnVehicleRope", "setVehicleSeat", "getVehicleSign", "getVehicleButton", "getVehicleDial", "getVehicleTank",
+    "getVehicleBattery", "getVehicleHopper", "getVehicleWeapon", "spawnMeteor", "spawnMeteorShower", "spawnVolcano", "getVolcanos",
+    "getTileInventory", "setTileInventory", "getOilSpill", "setOilSpill", "clearOilSpill",
 ];
+
+/// A tile as `server.getTile` tells it: its file's name, the file's
+/// `sea_floor_height` and `purchase_cost` (`sub_1404CF020`, 1.15.33), and
+/// whether the players own it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tile {
+    pub name: String,
+    pub sea_floor: f32,
+    pub cost: i32,
+    pub purchased: bool,
+}
+
+impl Default for Tile {
+    fn default() -> Self {
+        Self { name: String::new(), sea_floor: -6.0, cost: 0, purchased: false }
+    }
+}
 
 /// An addon of the list, as `server.getAddonData` and the indices see it.
 #[derive(Debug, Clone, PartialEq)]
@@ -937,12 +987,37 @@ pub struct Note {
     /// The callback, or `script.lua` for the text itself.
     pub callback: String,
     pub text: String,
-    /// The first error of this callback of this addon: the original tells
-    /// it in chat.
+    /// The first error of this callback of this addon.
     pub first: bool,
     /// The addon is switched off from now on.
     pub switched_off: bool,
 }
+
+/// What an addon's errors put into the chat of every player in the game
+/// ([`Addons::tick`]): the messages, each under the addon's path and
+/// followed by the hint about `?reload_scripts`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    pub path: String,
+    pub messages: Vec<String>,
+}
+
+/// How an addon stands (the original's `+120`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Standing {
+    /// 0.
+    Runs,
+    /// 2: its `onTick` failed.
+    TickFailed,
+    /// 3: its text failed.
+    TextFailed,
+    /// 5: another callback failed.
+    CallFailed,
+}
+
+/// Most messages an addon keeps (`sub_14016F570`, 1.15.33: the oldest of
+/// more than 10 goes before one is added).
+const MESSAGES: usize = 11;
 
 /// Most lines one addon puts into the server's log between two takes
 /// ([`Addons::take_log`], once a tick); the others are counted.
@@ -1013,8 +1088,13 @@ pub struct Addon {
     /// Where the function that does the work of `server.*` is put for
     /// the time of a call.
     slot: Table,
-    /// `onTick` failed: it is not called again (the original's state 2).
-    tick_stopped: bool,
+    standing: Standing,
+    /// Its failure is told (`+124`).
+    told: bool,
+    /// The messages of its failures (`+16`).
+    messages: std::collections::VecDeque<String>,
+    /// Its place among [`Addons::infos`].
+    place: usize,
     /// Why the addon is switched off, once it is.
     off: Option<String>,
     /// The callbacks that have failed, and how often.
@@ -1026,6 +1106,8 @@ pub struct Addon {
     pub calls: u64,
     /// Its text has been run.
     loaded: bool,
+    /// Its `onCreate` has been called.
+    created: bool,
     /// The first error of each callback that failed.
     first_errors: BTreeMap<String, String>,
     /// What it said for the server's log.
@@ -1075,8 +1157,32 @@ impl Addons {
     pub fn add_playlist(&mut self, info: AddonInfo, source: &[u8]) -> usize {
         let index = self.list.len();
         self.infos.push(info.clone());
-        self.list.push(Addon::new(info, source));
+        self.list.push(Addon { place: index, ..Addon::new(info, source) });
         index
+    }
+
+    /// The addons of a new world: those of the game's own folder are
+    /// numbered in the order the folder lists them, by paths within it
+    /// (`sub_140531C10`, `sub_140532060`, 1.15.33), the others after them;
+    /// a loaded world's (and those read again by `?reload_scripts`) are in
+    /// the configuration's order by its paths (`sub_140531DF0`). The scripts
+    /// are run in the configuration's order either way (`sub_140544500`).
+    /// UNVERIFIED: where the original would not find an addon of another
+    /// folder in a new world, it is found here.
+    pub fn number_as_new(&mut self) {
+        let within = |path: &str| path.replace('\\', "/").strip_prefix("rom/").filter(|p| p.starts_with("data/missions/")).map(str::to_owned);
+        let mut order: Vec<(usize, Option<String>)> = self.infos.iter().enumerate().map(|(k, info)| (k, within(&info.path))).collect();
+        order.sort_by_key(|(_, path)| (path.is_none(), path.as_ref().map(|p| p.to_uppercase())));
+        let mut infos = Vec::with_capacity(order.len());
+        for (place, (k, path)) in order.into_iter().enumerate() {
+            let addon = &mut self.list[k];
+            if let Some(path) = path {
+                (addon.info.path, addon.info.file_store) = (path, 1);
+            }
+            addon.place = place;
+            infos.push(addon.info.clone());
+        }
+        self.infos = infos;
     }
 
     pub fn list(&self) -> &[Addon] {
@@ -1091,34 +1197,56 @@ impl Addons {
         self.list.is_empty()
     }
 
-    /// Runs the text of every addon not yet run, then its `onCreate`.
+    /// Runs the text of every addon not yet run, then the `onCreate` of each.
     pub fn load(&mut self, host: &mut dyn Host, is_world_create: bool) -> Vec<Note> {
+        let mut notes = self.run_texts(host);
+        notes.extend(self.create(host, is_world_create));
+        notes
+    }
+
+    /// Runs the text of every addon not yet run (`sub_14052ECA0`, 1.15.33).
+    pub fn run_texts(&mut self, host: &mut dyn Host) -> Vec<Note> {
         let mut notes = Vec::new();
-        for index in 0..self.list.len() {
-            let addon = &mut self.list[index];
-            if addon.loaded {
-                continue;
-            }
-            addon.loaded = true;
-            let mut stubs = std::mem::take(&mut addon.stubs);
-            let mut ctx = Ctx { index, infos: &self.infos, tutorial: &mut self.tutorial, stubs: &mut stubs, log: addon.log.clone() };
-            let note = match addon.run_text(host, &mut ctx) {
-                Some(note) => Some(note),
-                None => {
-                    // What the text put into `g_savedata` is replaced by
-                    // what was saved (`sub_1404A57B0`, after the text).
-                    if let Some((_, saved)) = self.saved.iter().find(|(path, _)| *path == addon.info.path) {
-                        if let Ok(table) = crate::savedata::read(&addon.lua, saved) {
-                            let _ = addon.lua.globals().set("g_savedata", table);
-                        }
+        for index in (0..self.list.len()).filter(|&k| !self.list[k].loaded).collect::<Vec<_>>() {
+            let saved = std::mem::take(&mut self.saved);
+            notes.extend(self.lend(index, host, |addon, host, ctx| {
+                addon.loaded = true;
+                let note = addon.run_text(host, ctx);
+                // What the text put into `g_savedata` is replaced by what
+                // was saved (`sub_1404A57B0`, after the text).
+                if let Some((_, saved)) = saved.iter().find(|(path, _)| same_folder(path, &addon.info.path)) {
+                    if let Ok(table) = crate::savedata::read(&addon.lua, saved) {
+                        let _ = addon.lua.globals().set("g_savedata", table);
                     }
-                    addon.call(host, &mut ctx, "onCreate", &[Arg::Bool(is_world_create)])
                 }
-            };
-            notes.extend(note.map(|note| Note { addon: index, ..note }));
-            addon.stubs = stubs;
+                note
+            }));
+            self.saved = saved;
         }
         notes
+    }
+
+    /// The `onCreate` of every addon whose text has been run since
+    /// (`sub_14052ED40`, 1.15.33).
+    pub fn create(&mut self, host: &mut dyn Host, is_world_create: bool) -> Vec<Note> {
+        let mut notes = Vec::new();
+        for index in (0..self.list.len()).filter(|&k| self.list[k].loaded && !self.list[k].created).collect::<Vec<_>>() {
+            notes.extend(self.lend(index, host, |addon, host, ctx| {
+                addon.created = true;
+                addon.call(host, ctx, "onCreate", &[Arg::Bool(is_world_create)])
+            }));
+        }
+        notes
+    }
+
+    /// Lends the host to one addon for one call.
+    fn lend(&mut self, index: usize, host: &mut dyn Host, call: impl FnOnce(&mut Addon, &mut dyn Host, &mut Ctx) -> Option<Note>) -> Option<Note> {
+        let addon = &mut self.list[index];
+        let mut stubs = std::mem::take(&mut addon.stubs);
+        let mut ctx = Ctx { index: addon.place, infos: &self.infos, tutorial: &mut self.tutorial, stubs: &mut stubs, log: addon.log.clone() };
+        let note = call(addon, host, &mut ctx);
+        addon.stubs = stubs;
+        note.map(|note| Note { addon: index, ..note })
     }
 
     /// The saved `g_savedata` of a world being loaded, by addon path, for
@@ -1164,21 +1292,61 @@ impl Addons {
         self.list.iter().any(|a| a.off.is_none() && matches!(a.lua.globals().get::<Value>(callback), Ok(Value::Function(_))))
     }
 
-    /// Calls `callback` of every addon that runs, with `args`.
+    /// Calls `callback` of every addon that runs, with `args`; `onTick` only
+    /// of those that stand as [`Addons::tick`] wants it.
     pub fn fire(&mut self, host: &mut dyn Host, callback: &str, args: &[Arg]) -> Vec<Note> {
         let mut notes = Vec::new();
         for index in 0..self.list.len() {
-            let addon = &mut self.list[index];
-            if addon.off.is_some() || (callback == "onTick" && addon.tick_stopped) {
+            let addon = &self.list[index];
+            if addon.off.is_some() || (callback == "onTick" && addon.standing != Standing::Runs) {
                 continue;
             }
-            let mut stubs = std::mem::take(&mut addon.stubs);
-            let mut ctx = Ctx { index, infos: &self.infos, tutorial: &mut self.tutorial, stubs: &mut stubs, log: addon.log.clone() };
-            notes.extend(addon.call(host, &mut ctx, callback, args).map(|note| Note { addon: index, ..note }));
-            addon.stubs = stubs;
+            notes.extend(self.lend(index, host, |addon, host, ctx| addon.call(host, ctx, callback, args)));
         }
         notes
     }
+
+    /// `onTick` of every addon, and what its failures come to
+    /// (`sub_1404FAE30`, 1.15.33). `onTick` is called while nothing has
+    /// failed; then, once per failure, every peer is told the messages kept
+    /// and the failure of a callback other than `onTick` is forgiven. The
+    /// first of the peers is the server's own, which reads nothing: the
+    /// forgiving happens at it, so players are only told of a failed text or
+    /// `onTick`, and with a player in the game the failure stays marked as
+    /// told: the next one is not forgiven and ends the addon's `onTick`
+    /// (until `?reload_scripts`). Both seen on the original.
+    pub fn tick(&mut self, host: &mut dyn Host, players: usize) -> (Vec<Note>, Vec<Told>) {
+        let mut notes = Vec::new();
+        let mut told = Vec::new();
+        for index in 0..self.list.len() {
+            if self.list[index].standing == Standing::Runs {
+                notes.extend(self.lend(index, host, |addon, host, ctx| addon.call(host, ctx, "onTick", &[Arg::Int(1)])));
+            }
+            let addon = &mut self.list[index];
+            if addon.told || addon.standing == Standing::Runs {
+                continue;
+            }
+            addon.told = players > 0 || addon.standing != Standing::CallFailed;
+            if addon.standing == Standing::CallFailed {
+                addon.messages.clear();
+                addon.standing = Standing::Runs;
+            } else if players > 0 {
+                told.push(Told { path: addon.info.path.clone(), messages: addon.messages.iter().cloned().collect() });
+            }
+        }
+        (notes, told)
+    }
+}
+
+/// Whether two paths of a playlist mean the same folder: the game's own has
+/// `rom/` in front in the configuration and not in a new world, and a save
+/// may have the path as the configuration writes it, with `\`.
+fn same_folder(a: &str, b: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.strip_prefix("rom/").unwrap_or(&path).to_owned()
+    };
+    plain(a) == plain(b)
 }
 
 impl Addon {
@@ -1204,7 +1372,13 @@ impl Addon {
             }
         };
         let errors = off.iter().map(|_| ("script.lua".to_owned(), 1)).collect();
-        Addon { info, lua, clock, slot, tick_stopped: false, off, errors, stubs: BTreeMap::new(), calls: 0, loaded: false, first_errors: BTreeMap::new(), log }
+        let (standing, messages) = if off.is_some() { (Standing::TextFailed, off.iter().cloned().collect()) } else { (Standing::Runs, std::collections::VecDeque::new()) };
+        Addon { info, lua, clock, slot, standing, told: false, messages, place: 0, off, errors, stubs: BTreeMap::new(), calls: 0, loaded: false, created: false, first_errors: BTreeMap::new(), log }
+    }
+
+    /// Its place in the ring, the index scripts are told.
+    pub fn place(&self) -> usize {
+        self.place
     }
 
     /// Why the addon does not run, if it does not.
@@ -1214,7 +1388,16 @@ impl Addon {
 
     /// Whether its `onTick` was stopped by an error.
     pub fn tick_stopped(&self) -> bool {
-        self.tick_stopped
+        matches!(self.standing, Standing::TickFailed | Standing::TextFailed) || (self.told && self.standing != Standing::Runs)
+    }
+
+    /// Marks a failure and keeps its message, as the original words it.
+    fn failed(&mut self, standing: Standing, error: &mlua::Error) {
+        self.standing = standing;
+        if self.messages.len() >= MESSAGES {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(message(error));
     }
 
     /// The callbacks that failed, with how often.
@@ -1257,6 +1440,7 @@ impl Addon {
                 // Nothing of a script whose text failed is called: what it
                 // defined before the failure may not be what it needs.
                 let why = crate::reason(&e);
+                self.failed(Standing::TextFailed, &e);
                 self.off = Some(why.clone());
                 *self.errors.entry("script.lua".to_owned()).or_default() += 1;
                 self.first_errors.insert("script.lua".to_owned(), why.clone());
@@ -1296,9 +1480,7 @@ impl Addon {
         if first {
             self.first_errors.insert(callback.to_owned(), why.clone());
         }
-        if callback == "onTick" {
-            self.tick_stopped = true;
-        }
+        self.failed(if callback == "onTick" { Standing::TickFailed } else { Standing::CallFailed }, &e);
         let mut text = format!("{callback} failed: {why}");
         if callback == "onTick" {
             text += "; its onTick is not called again";
@@ -1309,6 +1491,15 @@ impl Addon {
     fn note(&self, callback: &str, text: String, first: bool, switched_off: bool) -> Note {
         Note { addon: 0, name: self.info.name.clone(), callback: callback.to_owned(), text, first, switched_off }
     }
+}
+
+/// An error as the original keeps it for the chat (`sub_14016F570`,
+/// 1.15.33): from the last colon but one on. A function of `server` puts
+/// the line in front of its text itself (`sub_14016E960`), and Lua once
+/// more, which leaves a space there.
+fn message(error: &mlua::Error) -> String {
+    let space = if matches!(error, mlua::Error::CallbackError { .. }) { " " } else { "" };
+    format!("{space}{}", crate::reason(error))
 }
 
 /// Runs `call` with the host lent to the functions of `server`: they find
@@ -1411,9 +1602,17 @@ fn truthy(value: &Value) -> bool {
     !matches!(value, Value::Nil | Value::Boolean(false))
 }
 
-/// The line of the script that called the function running.
+/// The line of the script that called the function running: past the
+/// small function a name of `server` is here ([`sandbox`]).
 fn line(lua: &Lua) -> i32 {
-    lua.inspect_stack(1).map_or(0, |caller| caller.curr_line())
+    let caller = (1..=2).filter_map(|level| lua.inspect_stack(level)).find(|c| c.source().source.as_deref() != Some("=server"));
+    caller.map_or(0, |caller| caller.curr_line())
+}
+
+/// An error of a function of `server`, with the line in front
+/// (`sub_14016E960`, 1.15.33).
+fn fault(lua: &Lua, text: &str) -> mlua::Error {
+    mlua::Error::runtime(format!("{}: {text}", line(lua)))
 }
 
 /// The original's "Wrong number of args", with the line in front.
@@ -1511,8 +1710,8 @@ fn peer(lua: &Lua, value: &Value) -> Option<u16> {
 fn matrix_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<Matrix> {
     let table = match value {
         Some(Value::Table(t)) => t,
-        Some(Value::Nil) => return Err(mlua::Error::runtime("matrix was nil")),
-        _ => return Err(mlua::Error::runtime("bad matrix input type")),
+        Some(Value::Nil) => return Err(fault(lua, "matrix was nil")),
+        _ => return Err(fault(lua, "bad matrix input type")),
     };
     let mut m = [0.0; 16];
     for pair in table.clone().pairs::<Value, Value>() {
@@ -1521,13 +1720,13 @@ fn matrix_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<Matrix> {
         let digits: String = written.trim_start().chars().take_while(char::is_ascii_digit).collect();
         let index = digits.parse::<u64>().unwrap_or(0).wrapping_sub(1);
         if index >= 16 {
-            return Err(mlua::Error::runtime(format!("matrix index out of range: {written}")));
+            return Err(fault(lua, &format!("matrix index out of range: {written}")));
         }
         let number = match &value {
             Value::Integer(n) => *n as f64,
             Value::Number(n) => *n,
-            Value::String(_) => lua.coerce_number(value.clone()).ok().flatten().ok_or_else(|| mlua::Error::runtime(format!("bad value in matrix: {}", text(lua, &value))))?,
-            _ => return Err(mlua::Error::runtime("bad value in matrix")),
+            Value::String(_) => lua.coerce_number(value.clone()).ok().flatten().ok_or_else(|| fault(lua, &format!("bad value in matrix: {}", text(lua, &value))))?,
+            _ => return Err(fault(lua, "bad value in matrix")),
         };
         m[index as usize] = number;
     }
@@ -2039,18 +2238,20 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             arity(lua, a.len(), &[1])?;
             let at = position(&matrix_arg(lua, a.first())?);
             let table = lua.create_table()?;
+            // `sub_140516310` (1.15.33): the default of each where no tile is.
             let found = host.tile(at);
-            let (name, purchased) = found.clone().unwrap_or_default();
-            table.set("name", texts(lua, &name)?)?;
-            table.set("sea_floor", N(-6.0))?;
-            table.set("cost", N(0.0))?;
-            table.set("purchased", purchased)?;
-            many(vec![Value::Table(table), B(found.is_some())])
+            let there = found.is_some();
+            let tile = found.unwrap_or_default();
+            table.set("name", texts(lua, &tile.name)?)?;
+            table.set("sea_floor", N(f64::from(tile.sea_floor)))?;
+            table.set("cost", N(f64::from(tile.cost)))?;
+            table.set("purchased", tile.purchased)?;
+            many(vec![Value::Table(table), B(there)])
         }
         "getTilePurchased" => {
             arity(lua, a.len(), &[1])?;
             let at = position(&matrix_arg(lua, a.first())?);
-            many(vec![B(host.tile(at).is_some_and(|(_, owned)| owned))])
+            many(vec![B(host.tile(at).is_some_and(|t| t.purchased))])
         }
         "getStartIsland" | "getStartTile" => {
             arity(lua, a.len(), &[0])?;
@@ -2088,7 +2289,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getSeasonalEvent" => many(vec![I(host.seasonal_event() as i64)]),
         "spawnExplosion" => {
             if !host.dlc()[0] {
-                return Err(mlua::Error::runtime("DLC is not enabled"));
+                return Err(fault(lua, "DLC is not enabled"));
             }
             // `sub_1404AE540`: the place, the magnitude (0 when no number),
             // to the host's vt+392 (`sub_1405A4D30`).
@@ -2293,9 +2494,9 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             }
         }
         "getOilDeposits" => {
-            // `sub_1404AD6D0` -> `sub_140224550`: keyed by the place in the
-            // list, {x, y, z, r, oil * 10}. No check of the count of
-            // arguments.
+            // `sub_140501AA0` (1.15.33) -> `sub_140224550`: keyed by the place in the
+            // list, {x, y, z, r, oil * 10}.
+            arity(lua, a.len(), &[0])?;
             let table = lua.create_table()?;
             for (key, at, radius, oil) in host.oil_deposits() {
                 let entry = lua.create_table()?;
@@ -2626,14 +2827,44 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             }
             many(vec![Value::Table(table)])
         }
-        "getVolcanos" | "pathfindOcean" | "pathfind" => {
-            match name {
-                "pathfindOcean" => arity(lua, a.len(), &[2])?,
-                "pathfind" => arity(lua, a.len(), &[4])?,
-                // `sub_1404AEFC0`: no check of the count.
-                _ => {}
+        "getVolcanos" => {
+            // `sub_140503390` (1.15.33) -> vt+472 `sub_1405F9EF0`: no
+            // argument; by the name of its tile, each {x, y, z, tile_x,
+            // tile_z}, the place as floats, the tile as integers.
+            arity(lua, a.len(), &[0])?;
+            let table = lua.create_table()?;
+            for volcano in host.volcanos() {
+                let entry = lua.create_table()?;
+                entry.set("x", N(volcano.at[0]))?;
+                entry.set("y", N(volcano.at[1]))?;
+                entry.set("z", N(volcano.at[2]))?;
+                entry.set("tile_x", I(i64::from(volcano.tile.0)))?;
+                entry.set("tile_z", I(i64::from(volcano.tile.1)))?;
+                table.raw_set(texts(lua, &volcano.tile_name)?, entry)?;
             }
-            many(vec![Value::Table(lua.create_table()?)])
+            many(vec![Value::Table(table)])
+        }
+        "pathfindOcean" | "pathfind" => {
+            // `sub_1404FB5E0` / `sub_1404FBA70` (1.15.33) -> vt+1184
+            // `sub_140606F20`: (matrix, matrix [, required tags, avoided
+            // tags]), the tags cut at every "," with the empty ones kept
+            // (`sub_1400DFD10`); the ocean one asks for `ocean_path` alone.
+            // The list {{x = , z = }, ...}, floats.
+            let ocean = name == "pathfindOcean";
+            arity(lua, a.len(), if ocean { &[2] } else { &[4] })?;
+            let xz = |m: Matrix| [m[12] as f32, m[14] as f32];
+            let from = xz(matrix_arg(lua, a.first())?);
+            let to = xz(matrix_arg(lua, a.get(1))?);
+            let tags = |k: usize| String::from_utf8_lossy(&text_bytes(lua, &a[k])).split(',').map(str::to_owned).collect::<Vec<_>>();
+            let (required, avoided) = if ocean { (vec!["ocean_path".to_owned()], Vec::new()) } else { (tags(2), tags(3)) };
+            let list = lua.create_table()?;
+            for (k, [x, z]) in host.path(from, to, &required, &avoided).into_iter().enumerate() {
+                let entry = lua.create_table()?;
+                entry.set("x", N(f64::from(x)))?;
+                entry.set("z", N(f64::from(z)))?;
+                list.raw_set(k + 1, entry)?;
+            }
+            many(vec![Value::Table(list)])
         }
         "spawnMissionLocation" | "spawnAddonLocation" => {
             // `sub_1404B5360` -> host vt+368 `sub_1405AEEB0`: (matrix,
@@ -2674,7 +2905,8 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             if component.kind == 12 && !host.dlc()[1] {
                 return many(vec![Nil, B(false)]);
             }
-            let spawn = ComponentSpawn { addon, component, at: placed, vehicle_file: vehicle_file(info, component), parent_vehicle: parent };
+            let at = component.placed(placed, |x, z| host.ocean_floor([x, 0.0, z]));
+            let spawn = ComponentSpawn { addon, component, at, vehicle_file: vehicle_file(info, component), parent_vehicle: parent };
             let Some(spawned) = host.spawn_component(&spawn) else { return many(vec![Nil, B(false)]) };
             many(vec![Value::Table(spawned_table(lua, component, &placed, &spawned)?), B(true)])
         }
@@ -2710,8 +2942,10 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             none()
         }
         "setOilSpill" => {
+            // `sub_140501D80` (1.15.33) -> vt+624 `sub_140605740`.
             arity(lua, a.len(), &[2])?;
-            matrix_arg(lua, a.first())?;
+            let at = position(&matrix_arg(lua, a.first())?);
+            host.set_oil_spill(at, n(1) as f32);
             none()
         }
         "addDamage" => {
@@ -2770,15 +3004,31 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             many(vec![N(f64::from(host.ocean_floor(at).unwrap_or(0.0)))])
         }
         "getOilSpill" => {
+            // `sub_140501BF0` (1.15.33) -> vt+640 `sub_140605700`.
             arity(lua, a.len(), &[1])?;
-            many(vec![N(0.0)])
+            let at = position(&matrix_arg(lua, a.first())?);
+            many(vec![N(f64::from(host.oil_spill(at)))])
         }
         "spawnVehicleRope" => {
+            // `sub_14050E0E0` (1.15.33) -> vt+944 `sub_140609990`: (vehicle,
+            // x, y, z, vehicle, x, y, z, length, type); nothing comes back.
             arity(lua, a.len(), &[10])?;
+            let voxel = |k: usize| [i(k) as i32, i(k + 1) as i32, i(k + 2) as i32];
+            host.spawn_vehicle_rope((i(0) as u32, voxel(1)), (i(4) as u32, voxel(5)), n(8) as f32, i(9) as u32);
             none()
         }
         "setVehicleSeat" => {
+            // `sub_14050E490` (1.15.33) -> vt+696 `sub_140606AA0` by name,
+            // vt+688 `sub_140606CC0` by voxel: (id, name | x, y, z, four
+            // axes, six buttons, trigger); nothing comes back.
             arity(lua, a.len(), &[13, 15])?;
+            let (key, first) = component_key(lua, a, a.len() == 15);
+            let controls = SeatControls {
+                axes: std::array::from_fn(|k| n(first + k) as f32),
+                buttons: std::array::from_fn(|k| b(first + 4 + k)),
+                trigger: b(first + 10),
+            };
+            host.set_vehicle_seat(i(0) as u32, key, controls);
             none()
         }
         "setVehicleKeypad" => {
@@ -2810,46 +3060,19 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             host.set_vehicle_component(i(0) as u32, key, set);
             none()
         }
-        "getVehicleButton" => {
-            arity(lua, a.len(), &[2, 4])?;
-            let query = if a.len() == 2 {
-                VehicleButtonQuery::Name(text_bytes(lua, &a[1]))
-            } else {
-                VehicleButtonQuery::Position([i(1) as i32, i(2) as i32, i(3) as i32])
-            };
-            match host.vehicle_button(i(0) as u32, query) {
-                Some(button) => {
-                    let table = lua.create_table()?;
-                    table.set("name", button.name)?;
-                    let position = lua.create_table()?;
-                    position.set("x", button.position[0])?;
-                    position.set("y", button.position[1])?;
-                    position.set("z", button.position[2])?;
-                    table.set("pos", position)?;
-                    match button.value {
-                        VehicleButtonValue::On(on) => table.set("on", on)?,
-                        VehicleButtonValue::Value(value) => table.set("value", value)?,
-                        VehicleButtonValue::Values(value, value2) => {
-                            table.set("value", value)?;
-                            table.set("value2", value2)?;
-                        }
-                    }
-                    many(vec![Value::Table(table), B(true)])
-                }
-                None => many(vec![Nil, B(false)]),
-            }
-        }
-        "getVehicleSeat" | "getVehicleSign" | "getVehicleDial" | "getVehicleTank" | "getVehicleBattery"
+        "getVehicleSeat" | "getVehicleButton" | "getVehicleSign" | "getVehicleDial" | "getVehicleTank" | "getVehicleBattery"
         | "getVehicleHopper" | "getVehicleWeapon" | "getVehicleRopeHook" => {
             // `sub_1404BAC60`, `sub_1404BB380`, `sub_1404BBEA0`,
             // `sub_1404BC6B0`, `sub_1404BD650`, `sub_1404BCEC0`,
             // `sub_1404BDDE0`, `sub_1404BAFF0` (host vt+840 / vt+832
-            // `sub_1405B3D80` / `sub_1405B3EB0`, the list `L+1008`): (id,
-            // name) or (id, x, y, z); the class's table, true, or nil,
+            // `sub_1405B3D80` / `sub_1405B3EB0`, the list `L+1008`), and the
+            // button's `sub_14050ECA0` of 1.15.33 (vt+720 / vt+728, `L+816`):
+            // (id, name) or (id, x, y, z); the class's table, true, or nil,
             // false.
             arity(lua, a.len(), &[2, 4])?;
             let list = match name {
                 "getVehicleSeat" => ComponentList::Seat,
+                "getVehicleButton" => ComponentList::Button,
                 "getVehicleSign" => ComponentList::Sign,
                 "getVehicleDial" => ComponentList::Dial,
                 "getVehicleTank" => ComponentList::Tank,
@@ -2870,7 +3093,8 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             none()
         }
         "clearOilSpill" => {
-            // `sub_1404ADB60`: no check of the count of arguments.
+            // `sub_140501F30` (1.15.33) -> vt+632 `sub_140605780`.
+            arity(lua, a.len(), &[0])?;
             host.clear_oil_spill();
             none()
         }
@@ -2887,8 +3111,10 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             many(vec![B(host.spawn_tornado(&at))])
         }
         "spawnVolcano" => {
+            // `sub_1405031E0` (1.15.33) -> vt+464 `sub_1405F9AD0`.
             arity(lua, a.len(), &[1])?;
-            many(vec![B(false)])
+            let at = matrix_arg(lua, a.first())?;
+            many(vec![B(host.spawn_volcano(&at))])
         }
         // `sub_1404AF310` / `sub_1404AF110`: a matrix, a number, whether
         // it may raise a tsunami where it falls into the sea.
@@ -2953,9 +3179,9 @@ pub fn world_box(m: &Matrix, b: [f64; 6]) -> [f64; 6] {
 /// their components): a matrix that is not the identity as it is; else the
 /// location's tile - the nearest of its file within 50 km of the origin
 /// (150 km for a "track", from x = 200 km for the moon with the space DLC,
-/// from z = 112 km for the northern ones, none for "arid" without the arid
+/// from z = 114 km for the northern ones, none for "arid" without the arid
 /// DLC) - and for a location in open sea or on "arctic_ocean" a random free
-/// cell within 8 km of the origin or of (0, 0, 112 km).
+/// cell within 8 km of the origin or of (0, 0, 114 km).
 fn placement(host: &mut dyn Host, location: &crate::playlist::Location, at: Matrix) -> Option<Matrix> {
     if at != IDENTITY {
         return Some(at);
@@ -2965,7 +3191,7 @@ fn placement(host: &mut dyn Host, location: &crate::playlist::Location, at: Matr
         return host.random_free_cell([0.0; 3], 0.0, 8000.0).map(translation);
     }
     if tile == "arctic_ocean" {
-        return host.random_free_cell([0.0, 0.0, 112_000.0], 0.0, 8000.0).map(translation);
+        return host.random_free_cell([0.0, 0.0, crate::playlist::NORTH], 0.0, 8000.0).map(translation);
     }
     let dlc = host.dlc();
     if tile.contains("arid") && !dlc[1] {
@@ -2979,7 +3205,7 @@ fn placement(host: &mut dyn Host, location: &crate::playlist::Location, at: Matr
         from[0] = 200_000.0;
     }
     if crate::playlist::northern(tile) {
-        from = [0.0, 0.0, 112_000.0];
+        from = [0.0, 0.0, crate::playlist::NORTH];
     }
     let range = if tile.contains("track") { 150_000.0 } else { 50_000.0 };
     host.tile_transform(from, tile, range).map(translation)
@@ -3013,7 +3239,7 @@ fn spawn_location(host: &mut dyn Host, ctx: &Ctx, addon: usize, location: usize,
         let spawn = ComponentSpawn {
             addon,
             component,
-            at: multiply(&placed, &component.transform_f64()),
+            at: component.placed(multiply(&placed, &component.transform_f64()), |x, z| host.ocean_floor([x, 0.0, z])),
             vehicle_file: vehicle_file(info, component),
             parent_vehicle: 0,
         };
@@ -3077,7 +3303,8 @@ fn component_data_table(lua: &Lua, data: &ComponentData) -> mlua::Result<Table> 
             }
             table.set("values", each)?;
             table.set("capacity", Value::Number(f64::from(*capacity)))?;
-            table.set("fluid_type", Value::Integer(i64::from(*fluid_type)))?;
+            // Pushed as a double (`sub_140360870`, 1.15.33).
+            table.set("fluid_type", Value::Number(f64::from(*fluid_type as i32)))?;
         }
         ComponentValues::Battery(charge) => table.set("charge", Value::Number(f64::from(*charge)))?,
         ComponentValues::Hopper(Some((counts, capacity))) => {
@@ -3534,19 +3761,16 @@ mod tests {
     #[test]
     fn get_vehicle_button_returns_its_name_position_and_button_value() {
         #[derive(Default)]
-        struct Buttons(std::cell::RefCell<Vec<(u32, VehicleButtonQuery)>>);
+        struct Buttons(Vec<(u32, ComponentList, ComponentKey)>);
         impl Host for Buttons {
-            fn vehicle_button(&self, id: u32, query: VehicleButtonQuery) -> Option<VehicleButton> {
-                self.0.borrow_mut().push((id, query.clone()));
-                match &query {
-                    VehicleButtonQuery::Name(name) if name.as_slice() == b"Fire" => Some(VehicleButton {
-                        name: "Fire".into(), position: [1, 2, 3], value: VehicleButtonValue::On(false),
-                    }),
-                    VehicleButtonQuery::Position([1, 2, 3]) => Some(VehicleButton {
-                        name: "Keypad".into(), position: [1, 2, 3], value: VehicleButtonValue::Values(0.25, 0.75),
-                    }),
-                    _ => None,
-                }
+            fn vehicle_component(&mut self, id: u32, list: ComponentList, key: ComponentKey) -> Option<ComponentData> {
+                self.0.push((id, list, key.clone()));
+                let (name, value) = match &key {
+                    ComponentKey::Name(name) if name.as_slice() == b"Fire" => ("Fire", VehicleButtonValue::On(false)),
+                    ComponentKey::Voxel([1, 2, 3]) => ("Keypad", VehicleButtonValue::Values(0.25, 0.75)),
+                    _ => return None,
+                };
+                Some(ComponentData { name: name.into(), position: [1, 2, 3], values: ComponentValues::Button(value) })
             }
         }
 
@@ -3572,13 +3796,84 @@ mod tests {
         assert_eq!(global(&addons, "on"), Value::Boolean(false));
         assert_eq!(global(&addons, "missed"), Value::Boolean(true));
         assert_eq!(global(&addons, "good"), Value::Boolean(true));
-        assert_eq!(host.0.borrow().as_slice(), &[
-            (7, VehicleButtonQuery::Name(b"Fire".to_vec())),
-            (7, VehicleButtonQuery::Position([1, 2, 3])),
-            (9, VehicleButtonQuery::Name(b"Missing".to_vec())),
+        assert_eq!(host.0, [
+            (7, ComponentList::Button, ComponentKey::Name(b"Fire".to_vec())),
+            (7, ComponentList::Button, ComponentKey::Voxel([1, 2, 3])),
+            (9, ComponentList::Button, ComponentKey::Name(b"Missing".to_vec())),
         ]);
-        // The supported branch is partial; it remains outside IMPLEMENTED.
-        assert_eq!(addons.list()[0].stubs.get("getVehicleButton"), Some(&3));
+        assert_eq!(addons.list()[0].stubs.get("getVehicleButton"), None);
+    }
+
+    /// What the functions of 1.15.33 hand to the host and give back.
+    #[test]
+    fn oil_volcanoes_ways_ropes_and_seats_reach_the_host() {
+        #[derive(Default)]
+        struct Calls(Vec<String>);
+        impl Host for Calls {
+            fn oil_spill(&self, at: [f64; 3]) -> f32 {
+                at[0] as f32 * 0.5
+            }
+            fn set_oil_spill(&mut self, at: [f64; 3], amount: f32) {
+                self.0.push(format!("oil {at:?} {amount}"));
+            }
+            fn volcanos(&self) -> Vec<Volcano> {
+                vec![Volcano { tile_name: "data/tiles/a.xml".into(), at: [1.0, 2.0, 3.0], tile: (4, -5) }]
+            }
+            fn spawn_volcano(&mut self, at: &Matrix) -> bool {
+                self.0.push(format!("volcano {}", at[12]));
+                at[12] < 10.0
+            }
+            fn path(&mut self, from: [f32; 2], to: [f32; 2], required: &[String], avoided: &[String]) -> Vec<[f32; 2]> {
+                self.0.push(format!("path {from:?} {to:?} {required:?} {avoided:?}"));
+                vec![from, to]
+            }
+            fn set_vehicle_seat(&mut self, id: u32, key: ComponentKey, controls: SeatControls) {
+                self.0.push(format!("seat {id} {key:?} {:?} {:?} {}", controls.axes, controls.buttons, controls.trigger));
+            }
+            fn spawn_vehicle_rope(&mut self, a: (u32, [i32; 3]), b: (u32, [i32; 3]), length: f32, kind: u32) {
+                self.0.push(format!("rope {a:?} {b:?} {length} {kind}"));
+            }
+        }
+        let mut addons = Addons::new();
+        addons.add("test", "missions/test", b"local t = matrix.translation
+            oil = server.getOilSpill(t(7, 0, 0))
+            server.setOilSpill(t(1, 2, 3), 40)
+            local v = server.getVolcanos()['data/tiles/a.xml']
+            volcano = v.x == 1 and v.y == 2 and v.z == 3 and v.tile_x == 4 and v.tile_z == -5
+            woke, asleep = server.spawnVolcano(t(5, 0, 0)), server.spawnVolcano(t(50, 0, 0))
+            local way = server.pathfindOcean(t(1, 9, 2), t(3, 9, 4))
+            points, x, z = #way, way[2].x, way[2].z
+            server.pathfind(t(1, 9, 2), t(3, 9, 4), 'ocean_path,', 'size=null')
+            server.setVehicleSeat(3, 'Pilot', 0.1, 0.2, 0.3, 0.4, true, false, false, false, false, true, true)
+            server.setVehicleSeat(3, 1, 2, 3, 0.1, 0.2, 0.3, 0.4, false, true, false, false, false, false, false)
+            server.spawnVehicleRope(1, 2, 3, 4, 5, 6, 7, 8, 9.5, 2)" );
+        let mut host = Calls::default();
+        assert_eq!(addons.load(&mut host, true), []);
+        let n = |name: &str| number(global(&addons, name));
+        assert_eq!((n("oil"), n("points"), n("x"), n("z")), (3.5, 2.0, 3.0, 4.0));
+        assert_eq!(["volcano", "woke", "asleep"].map(|k| global(&addons, k) == Value::Boolean(true)), [true, true, false]);
+        assert_eq!(host.0, [
+            "oil [1.0, 2.0, 3.0] 40",
+            "volcano 5",
+            "volcano 50",
+            "path [1.0, 2.0] [3.0, 4.0] [\"ocean_path\"] []",
+            "path [1.0, 2.0] [3.0, 4.0] [\"ocean_path\", \"\"] [\"size=null\"]",
+            "seat 3 Name([80, 105, 108, 111, 116]) [0.1, 0.2, 0.3, 0.4] [true, false, false, false, false, true] true",
+            "seat 3 Voxel([1, 2, 3]) [0.1, 0.2, 0.3, 0.4] [false, true, false, false, false, false] false",
+            "rope (1, [2, 3, 4]) (5, [6, 7, 8]) 9.5 2",
+        ]);
+    }
+
+    #[test]
+    fn the_functions_of_1_15_33_count_their_arguments() {
+        for call in [
+            "server.getOilSpill()", "server.setOilSpill(matrix.identity())", "server.clearOilSpill(1)", "server.getVolcanos(1)",
+            "server.spawnVolcano()", "server.pathfindOcean(matrix.identity())", "server.pathfind(matrix.identity(), matrix.identity())",
+            "server.setVehicleSeat(1, 'a', 0, 0, 0, 0)", "server.spawnVehicleRope(1, 0, 0, 0, 2, 0, 0, 0, 1)", "server.getVehicleButton(1)",
+        ] {
+            let (_, _, notes) = one(call);
+            assert!(notes.first().is_some_and(|n| n.text.contains("Wrong number of args")), "{call}: {notes:?}");
+        }
     }
 
     #[test]
@@ -3809,6 +4104,86 @@ mod tests {
         assert!(t.get::<bool>("fresh").unwrap());
     }
 
+    /// The original's way with failures (`sub_1404FAE30`, 1.15.33), as it
+    /// was seen on it: alone every failure of a callback is forgiven; with a
+    /// player in the game the second one ends `onTick`, the other callbacks
+    /// going on, and nobody is told.
+    #[test]
+    fn a_second_failure_of_a_callback_ends_on_tick_while_someone_plays() {
+        let source = "ticks = 0 heard = 0\n\
+                      function onTick() ticks = ticks + 1 end\n\
+                      function onCustomCommand() heard = heard + 1 server.getPlayerName() end";
+        let (mut addons, mut game, _) = one(source);
+        for _ in 0..5 {
+            assert_eq!(addons.fire(&mut game, "onCustomCommand", &[]).len(), 1);
+            assert_eq!(addons.tick(&mut game, 0), (vec![], vec![]));
+        }
+        // The tick right after a failure is left out.
+        assert_eq!((number(global(&addons, "ticks")), number(global(&addons, "heard"))), (0.0, 5.0));
+        for _ in 0..3 {
+            assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+        }
+        assert_eq!(number(global(&addons, "ticks")), 3.0);
+        assert!(!addons.list()[0].tick_stopped());
+        for _ in 0..2 {
+            addons.fire(&mut game, "onCustomCommand", &[]);
+            for _ in 0..3 {
+                assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+            }
+        }
+        assert!(addons.list()[0].tick_stopped());
+        assert_eq!((number(global(&addons, "ticks")), number(global(&addons, "heard"))), (5.0, 7.0));
+    }
+
+    /// A failed `onTick` is not called again, and the players are told of it
+    /// once, in the original's words.
+    #[test]
+    fn the_players_are_told_once_of_a_failed_on_tick() {
+        let source = "ticks = 0\nfunction onTick()\n  ticks = ticks + 1\n  server.getPlayerName()\nend";
+        let (mut addons, mut game, _) = one(source);
+        let (notes, told) = addons.tick(&mut game, 1);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(told, [Told { path: "missions/test".into(), messages: vec![" 4: Wrong number of args".into()] }]);
+        assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+        assert_eq!(number(global(&addons, "ticks")), 1.0);
+        // Nobody there: nobody is told, later neither.
+        let (mut addons, mut game, _) = one(source);
+        assert_eq!(addons.tick(&mut game, 0).1, []);
+        assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+        // An error of Lua's own has no space in front.
+        let (mut addons, mut game, _) = one("function onTick() local a = nil + 1 end");
+        let told = addons.tick(&mut game, 1).1;
+        assert!(told[0].messages[0].starts_with("1: attempt to perform arithmetic"), "{told:?}");
+    }
+
+    /// A new world numbers the game's own addons as their folder lists them;
+    /// a loaded one, as the configuration does. The texts are run in the
+    /// configuration's order, all before the first `onCreate`.
+    #[test]
+    fn a_new_world_numbers_the_addons_by_their_folders() {
+        let source = b"mine = server.getAddonIndex()\n\
+                       function onCreate() server.announce('x', 'create ' .. server.getAddonData(mine).path_id) end\n\
+                       server.announce('x', 'text ' .. mine)";
+        let made = |new: bool| {
+            let mut addons = Addons::new();
+            for name in ["b_second", "A_first"] {
+                let info = AddonInfo { name: name.into(), path: format!("rom/data/missions/{name}"), file_store: 3, locations: Vec::new(), folder: None };
+                addons.add_playlist(info, source);
+            }
+            if new {
+                addons.number_as_new();
+            }
+            let mut game = Game::default();
+            assert_eq!(addons.load(&mut game, new), []);
+            game.said.into_iter().map(|(_, text, _)| text).collect::<Vec<_>>()
+        };
+        assert_eq!(made(true), ["text 1", "text 0", "create data/missions/b_second", "create data/missions/A_first"]);
+        assert_eq!(made(false), ["text 0", "text 1", "create rom/data/missions/b_second", "create rom/data/missions/A_first"]);
+        // A save of the one is found by the other.
+        assert!(same_folder("rom/data/missions/a", "data/missions/a") && !same_folder("rom/data/missions/a", "data/missions/b"));
+        assert!(same_folder("rom\\data\\missions\\a", "data/missions/a") && same_folder("addons\\mine", "addons/mine"));
+    }
+
     #[test]
     fn callbacks_are_called_with_their_arguments_and_reach_the_game() {
         let (mut addons, mut game, notes) = one(
@@ -3965,7 +4340,7 @@ mod tests {
         assert_eq!((n("count"), n("index"), text("addon_name")), (1.0, 0.0, "test".into()));
         assert!(truth("dev"));
         let stubs = &addons.list()[0].stubs;
-        assert_eq!(stubs.keys().copied().collect::<Vec<_>>(), ["getVolcanos"]);
+        assert_eq!(stubs.keys().copied().collect::<Vec<_>>(), [""; 0]);
         // Every name the original registers is there, each once.
         assert_eq!(SERVER.len(), 179);
         let mut names = SERVER.to_vec();
@@ -3973,6 +4348,7 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), SERVER.len());
         assert!(IMPLEMENTED.iter().all(|name| SERVER.contains(name)), "an implemented function that is not registered");
+        assert!(SERVER.iter().all(|name| IMPLEMENTED.contains(name)), "a registered function that is not implemented");
     }
 
     #[test]
@@ -4134,7 +4510,7 @@ mod tests {
         let pad = Component { kind: 0, id: 5, name: "type=pad,size=small".into(), display_name: "Pad".into(), bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0], zone_type: 1, ..Component::default() };
         let boat = Component { kind: 3, id: 6, name: "boat".into(), character_type: 2, ..Component::default() };
         let location = Location { id: 1, tile: "data/tiles/island_1.xml".into(), name: "Base".into(), env_mod: true, env_spawn_count: 0, components: vec![pad.clone(), boat] };
-        let zones = Zones(vec![Zone::new(&pad, &translation([1000.0, 0.0, 0.0]))]);
+        let zones = Zones(vec![Zone::new(&pad, &translation([1000.0, 0.0, 0.0]), |_, _| None)]);
         let mut addons = Addons::new();
         let info = AddonInfo { name: "test".into(), path: "missions/test".into(), file_store: 4, locations: vec![location], folder: None };
         addons.add_playlist(info, br#"
