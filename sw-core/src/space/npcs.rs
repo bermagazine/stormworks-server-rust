@@ -234,6 +234,11 @@ impl Space {
         !self.ghost_touches(super::Ghost(bodies.trunk.0, super::characters::FOOT_GHOST_SLOT)).is_empty()
     }
 
+    /// The first body it touched (what `+1036..+1064` are read from).
+    pub fn creature_stands_on(&self, bodies: CreatureBodies) -> Option<BodyId> {
+        self.ghost_touches(super::Ghost(bodies.trunk.0, super::characters::FOOT_GHOST_SLOT)).iter().find_map(|t| t.body)
+    }
+
     /// Whether something in its mouth is nothing to a creature's bodies
     /// (`sub_1404A2CE0`, `sub_1404A4520`).
     pub fn creature_ignores(&mut self, bodies: CreatureBodies, body: BodyId, on: bool) {

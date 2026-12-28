@@ -1176,3 +1176,98 @@ fn a_compartment_shelters_from_the_cloud() {
         }
     });
 }
+
+/// The ghost of `--ghost-at` asks who stands by it along, and carries who
+/// is down, as a client's requests do.
+#[test]
+fn the_ghost_leads_one_who_stands_and_carries_one_who_is_down() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then man('one', at(4, 0.4, -7)) end\n\
+            if t == 400 then server.despawnObject(one, true) man('two', at(3, 0.4, -5.2)) end if t == 440 then server.setCharacterData(two, 0, true, false) end end";
+        let Some(mut lab) = Lab::new(script, &[]) else { return };
+        lab.s.add_ghost(Some([HERE[0] + 4.0, HERE[1] + 0.4, HERE[2] - 7.0]));
+        let ghost = lab.s.ghost.as_ref().unwrap().character.id as u32;
+        let (mut followed, mut walked, mut carried, mut let_go) = (false, 0.0f64, false, false);
+        for t in 60..1300 {
+            lab.until(t);
+            if t < 400 {
+                let one = lab.id("one");
+                followed |= lab.physics().follows(one);
+                walked = walked.max((lab.at(one)[0] - 4.0).hypot(lab.at(one)[2] + 7.0));
+                continue;
+            }
+            let has = lab.physics().carrying(ghost).is_some_and(|id| id == lab.id("two"));
+            let_go |= carried && !has;
+            carried |= has;
+        }
+        println!("followed {followed}, went {walked:.2} m, carried {carried}, let go {let_go}");
+        assert!(followed && walked > 0.5 && carried && let_go);
+    });
+}
+
+/// Where a creature and an animal of the sea are is told after every tick
+/// that it is due (`sub_14061C0F0`): within 20 m every 7th, farther the
+/// less often the farther. A client's own copy does not move without it.
+#[test]
+fn where_the_animals_are_is_told() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then who.bear = server.spawnCreature(at(4, 2, 8), 2, 1) bear = who.bear\n\
+            who.shark = server.spawnAnimal(matrix.translation(0, -6, 1000), 0, 1) shark = who.shark end end";
+        let Some(lab) = Lab::new(script, &[]) else { return };
+        let mut lab = lab.arid();
+        lab.until(150);
+        let (bear, shark) = (lab.id("bear"), lab.id("shark"));
+        let mut heard: HashMap<u32, Vec<i32>> = HashMap::default();
+        while lab.t < 600 {
+            lab.step();
+            for i in lab.told.iter().filter(|i| i.type_id == 129) {
+                let id = word(i, 0);
+                let told = [8, 16, 24].map(|k| f64::from_le_bytes(i.body[k..k + 8].try_into().unwrap()));
+                let there = lab.object(id).position();
+                assert!([0, 1, 2].iter().all(|&k| (told[k] - there[k]).abs() < 0.01), "{id} {told:?} {there:?}");
+                heard.entry(id).or_default().push(lab.t);
+            }
+        }
+        let gaps = |id: u32| heard[&id].windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        println!("{:?} {:?} {:?}", gaps(bear), gaps(shark), lab.object(shark).position());
+        assert!(gaps(bear).len() > 50 && gaps(bear).iter().all(|g| *g == 7), "{:?}", gaps(bear));
+        let far = |lab: &Lab| {
+            let p = lab.object(shark).position();
+            [0, 1, 2].map(|k| (p[k] - HERE[k]).powi(2)).iter().sum::<f64>().sqrt()
+        };
+        let due = (far(&lab) / 10.0) as i32 + 6;
+        assert!(!gaps(shark).is_empty() && gaps(shark).iter().all(|g| (g - due).abs() <= 3), "{due} {:?}", gaps(shark));
+    });
+}
+
+/// One that stands on a vehicle is told of by its place on the body under
+/// it (event 130), one that stands on the ground is not (0x14046C410).
+#[test]
+fn a_creature_on_a_vehicle_is_told_of_by_its_place_there() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then put('boat', matrix.translation(0, 1, 1000), 1)\n\
+            who.goat = server.spawnCreature(matrix.translation(0, 8, 1000), 40, 1) goat = who.goat\n\
+            who.bear = server.spawnCreature(at(4, 2, 8), 2, 1) bear = who.bear end end";
+        let Some(lab) = Lab::new(script, &[37]) else { return };
+        let mut lab = lab.arid();
+        lab.until(200);
+        let (boat, goat, bear) = (lab.id("boat"), lab.id("goat"), lab.id("bear"));
+        let on = |lab: &Lab, id: u32| lab.physics().creature_stands_on(lab.physics().creatures.of(id).unwrap());
+        assert_eq!(on(&lab, bear), None);
+        let mut told = 0;
+        while lab.t < 600 {
+            lab.step();
+            for i in lab.told.iter().filter(|i| i.type_id == 130 && word(i, 0) == goat) {
+                let (vehicle, body, local) = on(&lab, goat).expect("on the boat");
+                assert_eq!(vehicle, boat);
+                let n = i.body.len();
+                let said = [n - 12, n - 8, n - 4].map(|k| f32::from_le_bytes(i.body[k..k + 4].try_into().unwrap()));
+                assert_eq!(word(i, n - 16), body);
+                assert!([0, 1, 2].iter().all(|&k| (said[k] - local[k]).abs() < 0.05), "{said:?} {local:?}");
+                told += 1;
+            }
+        }
+        println!("{told} {:?} {:?}", lab.object(goat).position(), on(&lab, goat));
+        assert!(told >= 3, "{told}");
+    });
+}

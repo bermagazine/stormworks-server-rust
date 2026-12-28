@@ -259,9 +259,10 @@ impl Sessions {
         }
     }
 
-    /// The object of a character, a player's or not.
+    /// The object of a character, a player's (the ghost's too) or not.
     pub(super) fn any_character(&mut self, id: u32) -> Option<&mut Object> {
-        let player = self.peers.iter_mut().filter_map(|p| p.character.as_mut()).find(|o| o.id as u32 == id);
+        let ghost = self.ghost.iter_mut().filter(|g| g.present).map(|g| &mut g.character);
+        let player = self.peers.iter_mut().filter_map(|p| p.character.as_mut()).chain(ghost).find(|o| o.id as u32 == id);
         let object = match player {
             Some(player) => player,
             None => {

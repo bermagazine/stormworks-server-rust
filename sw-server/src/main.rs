@@ -727,8 +727,9 @@ fn map_for(save_dir: Option<&Path>, wanted: SavedMap, recorded: bool) -> Result<
 /// Returns whether the time of day stood, and whether the save may be
 /// written to (not when a damaged one could not be put aside).
 /// The drill rods it kept go to `rods`, to be put back once there is a
-/// physics (`Server::restore_rods`), the addons' part of it to `addons`.
-fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<bool>, bool) {
+/// physics (`Server::restore_rods`), the ropes to `ropes`
+/// (`Server::keep_ropes`), the addons' part of it to `addons`.
+fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, ropes: &mut Option<sw_server::save::KeptRopes>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<bool>, bool) {
     // No tick waits yet: the vehicles are read with helpers.
     let _reading = sw_core::par::reading();
     match sw_server::save::load_world(path) {
@@ -742,6 +743,7 @@ fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, 
             }
             let done = saved.restore(world, catalog, menu_now);
             rods.clone_from(&saved.rods);
+            *ropes = saved.scene.as_ref().and_then(|s| s.ropes.clone());
             // A save of before the addons' part was kept (`SWF5`) has none:
             // without an `addons.bin` no addon ever ran in it, and the first
             // ones make no environment locations, as in the original.
@@ -923,6 +925,7 @@ fn serve() -> ExitCode {
     let mut persist = None;
     let mut time_stands = None;
     let mut kept_rods = Vec::new();
+    let mut kept_ropes = None;
     let mut addon_saved = None;
     let mut addon_world = None;
     let mut map = SavedMap::of(&cfg);
@@ -1027,7 +1030,7 @@ fn serve() -> ExitCode {
             if let Some(dir) = save_dir.as_ref().filter(|_| args.persist) {
                 let path = dir.join("world.bin");
                 let (stands, writable) = match std::fs::create_dir_all(dir) {
-                    Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods, &mut addon_world),
+                    Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods, &mut kept_ropes, &mut addon_world),
                     Err(e) => {
                         log_error!("save: {}: {e}; the world is not kept in this run", dir.display());
                         (None, false)
@@ -1176,6 +1179,7 @@ fn serve() -> ExitCode {
             if let Some(stands) = time_stands {
                 server.set_time_stands(stands);
             }
+            server.keep_ropes(kept_ropes);
             if !args.no_physics {
                 server.set_physics(Some(rom.clone()).filter(|r| r.join("data").join("tiles").is_dir()));
                 let rods = server.restore_rods(&kept_rods);
@@ -1244,6 +1248,7 @@ fn serve() -> ExitCode {
             if let Some(stands) = time_stands {
                 server.set_time_stands(stands);
             }
+            server.keep_ropes(kept_ropes);
             if !args.no_physics {
                 server.set_physics(Some(rom.clone()).filter(|r| r.join("data").join("tiles").is_dir()));
                 let rods = server.restore_rods(&kept_rods);

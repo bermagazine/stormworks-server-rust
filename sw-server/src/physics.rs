@@ -2232,6 +2232,16 @@ impl Physics {
         self.ropes.blob(&self.space, peer_of)
     }
 
+    /// [`ropes::Ropes::to_keep`].
+    pub(crate) fn ropes_to_keep<'v>(&self, vehicles: impl Iterator<Item = &'v Vehicle>, leave_out: &[u32]) -> Option<crate::save::KeptRopes> {
+        self.ropes.to_keep(&self.space, vehicles, leave_out)
+    }
+
+    /// [`ropes::Ropes::restore`].
+    pub(crate) fn restore_ropes(&mut self, kept: &crate::save::KeptRopes, vehicles: impl Iterator<Item = u32>) -> Option<usize> {
+        self.ropes.restore(kept, vehicles)
+    }
+
     /// Event 186 for the ropes of vehicles that are put somewhere else
     /// ([`ropes::Ropes::part`]).
     pub(crate) fn part_ropes(&mut self, group: &[u32], moved: &[u32]) -> Vec<Event> {

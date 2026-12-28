@@ -323,7 +323,7 @@ mod tests {
         let of = |zone: Zone| (spent[zone as usize].1, spent[zone as usize].2);
         assert_eq!((of(Zone::PartsGate).1, of(Zone::PartsWheel).1), (3, 1));
         let both = of(Zone::PartsGate).0 + of(Zone::PartsWheel).0;
-        assert!(of(Zone::PartsGate).0 > of(Zone::PartsWheel).0);
+        assert!(of(Zone::PartsGate).0.as_millis() >= 14 && of(Zone::PartsWheel).0.as_millis() >= 4, "{spent:?}");
         assert!(both.as_secs_f64() > 0.019 && both.as_secs_f64() < whole.as_secs_f64() * 1.05, "{both:?} of {whole:?}");
     }
 }

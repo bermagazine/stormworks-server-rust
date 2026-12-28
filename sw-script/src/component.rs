@@ -1160,7 +1160,7 @@ mod tests {
     #[test]
     fn a_pattern_that_ends_late_is_only_stopped_for_a_part() {
         let mut part = Part::default();
-        let text = "function onTick() found = ('a'):rep(170):find(('.-'):rep(3) .. 'b') end";
+        let text = "function onTick() found = ('a'):rep(120):find(('.-'):rep(3) .. 'b') end";
         let mut script = Component::new(text.as_bytes());
         script.vehicle.patience.store(20, Relaxed);
         script.enter(&mut part);

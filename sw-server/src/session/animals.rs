@@ -5,10 +5,10 @@
 //!
 //! The scene's tick asks each of them after its body's tick
 //! (`sub_140613750`): event 108 `set_shark_state` when it means something
-//! else than before - every client swims its own copy, so its way, its
-//! goal and its state are all the players hear, and what event 80 says
-//! again now and then; event 109 `set_animal_dragging` when it takes hold
-//! of somebody and when it lets go.
+//! else than before, with its way and its goal, and what event 80 says
+//! again now and then (where it is, `session::object_motion`); event 109
+//! `set_animal_dragging` when it takes hold of somebody and when it lets
+//! go.
 
 use std::cell::OnceCell;
 

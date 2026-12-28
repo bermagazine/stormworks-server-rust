@@ -6,7 +6,7 @@
 //! and its health), then each one's own tick (`sub_14046C410`: the water,
 //! its mind, its legs). Event 170 `sync_creature_state` tells what it is up
 //! to, 171 `play_creature_sfx` its voice, 103 how it fares, and 102 and 109
-//! what it does to others; never where it is.
+//! what it does to others; where it is, `session::object_motion`.
 
 use super::*;
 use sw_core::creature::{Around, Creature, Crumb, Deed, Land, Other, Thing, Told, What};
@@ -541,7 +541,7 @@ mod tests {
     }
 
     /// A goat is sent some metres off, walks there on its own legs, and the
-    /// players hear what it is about, never where it is. (The original's
+    /// players hear what it is about. (The original's
     /// creatures could not be measured: they need the arid DLC.)
     #[test]
     fn a_creature_walks_where_it_is_sent() {

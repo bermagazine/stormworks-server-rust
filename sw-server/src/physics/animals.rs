@@ -292,7 +292,7 @@ impl Physics {
 
     /// Event 80 `sync_object_physics` of an animal (`sub_14053D7D0`,
     /// `H[1]`), as recorded from the original: its way, its goal and what
-    /// it is up to, never where it is.
+    /// it is up to, without where it is.
     pub(crate) fn animal_blob(&self, id: u32) -> Option<Vec<u8>> {
         let a = self.animals.of(id)?;
         let mut out = Vec::with_capacity(40);

@@ -13,7 +13,7 @@ use sw_proto::object::{Body as ObjectBody, Object};
 use std::sync::Arc;
 
 use super::by_id::Numbered;
-use super::characters::seat_frame;
+use super::characters::{seat_frame, turn64};
 use super::rooms::{shares, RoomId, Rooms};
 use super::{Physics, SeatAt};
 use crate::sensing::{SonarBody, CAPSULES, SPHERES};
@@ -559,6 +559,19 @@ impl Physics {
     pub(crate) fn creature_transform(&self, id: u32) -> Option<[f64; 16]> {
         let c = self.creatures.of(id)?;
         Some(self.space.npc_body(c.bodies.trunk)?.matrix())
+    }
+
+    /// The vehicle and its body a creature stands on, and its place in the
+    /// frame of what it touches (`+1036..+1064`, 0x14046C410).
+    pub(crate) fn creature_stands_on(&self, c: &Walker) -> Option<(u32, u32, [f32; 3])> {
+        let under = self.space.creature_stands_on(c.bodies)?;
+        let of_piece = || self.piece_of_id(under).and_then(|(at, piece)| Some((at, self.bodies_of(at, piece).next()?)));
+        let (at, body) = self.owner_of_part(under).or_else(of_piece)?;
+        let (centre, turn) = self.space.pose64(under)?;
+        let p = self.space.npc_body(c.bodies.trunk)?.position;
+        let [x, y, z, w] = turn;
+        let local = turn64([-x, -y, -z, w], [0, 1, 2].map(|k| p[k] - centre[k]));
+        Some((self.bodies[at].vehicle, body, local.map(|v| v as f32)))
     }
 
     /// Where a creature is and how fast it moves (`+104`, `+936`).

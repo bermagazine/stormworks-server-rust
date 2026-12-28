@@ -265,6 +265,7 @@ const WORLD_EXT_V3_MAGIC: u32 = 0x5357_4633; // "SWF3", as SWF2 with the vehicle
 const WORLD_EXT_V4_MAGIC: u32 = 0x5357_4634; // "SWF4", as SWF3 with the vehicles' ammunition and the researched components after the records.
 const WORLD_EXT_V5_MAGIC: u32 = 0x5357_4635; // "SWF5", as SWF4 with the addons' part of the world before the rods.
 const WORLD_EXT_V6_MAGIC: u32 = 0x5357_4636; // "SWF6", as SWF5 with the vehicles' ids and documents and the scene before the rods.
+const WORLD_EXT_V7_MAGIC: u32 = 0x5357_4637; // "SWF7", as SWF6 with the ropes after the scene.
 
 /// The events of the world a player changes and the server keeps for who
 /// joins later (`Sessions::menu`): the environment (65: the fish, the oil
@@ -374,6 +375,19 @@ pub struct Scene {
     pub bare: bool,
     /// How many objects of the file did not read and are not here.
     pub unread: usize,
+    /// `None` from a file written before they were kept: the vehicles then
+    /// have those of their documents.
+    pub ropes: Option<KeptRopes>,
+}
+
+/// Every rope, net and sail, as the original's `<ropes>` has them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KeptRopes {
+    /// In the form of event 65's second blob (`sub_14047FE20` writes both).
+    pub records: Vec<u8>,
+    /// The vehicles whose documents have links that were not looked at yet:
+    /// they never were in the world.
+    pub open: Vec<u32>,
 }
 
 /// The addons' part of the world that the original's `scene.xml` keeps
@@ -682,7 +696,7 @@ impl WorldSave {
         }
         // Keep the tail self-identifying so the old untagged fuel-only and
         // live rods/day-length(/records) tails remain unambiguous when read.
-        b.u32(if self.scene.is_some() { WORLD_EXT_V6_MAGIC } else { WORLD_EXT_V5_MAGIC });
+        b.u32(if self.scene.is_some() { WORLD_EXT_V7_MAGIC } else { WORLD_EXT_V5_MAGIC });
         // Keep old callers that only set `tile_fuel` writable during the
         // format transition; complete rows are authoritative when present.
         let legacy_rows: Vec<_> = if self.tile_inventory.is_empty() {
@@ -742,6 +756,11 @@ impl WorldSave {
                 b.bytes(&v.tooltip);
             }
             unwritten = b.scene(scene);
+            b.option(scene.ropes.as_ref(), |b, ropes| {
+                b.bytes(&ropes.records);
+                b.u32(ropes.open.len() as u32);
+                ropes.open.iter().for_each(|id| b.u32(*id));
+            });
         }
         // Last section in world.bin by design: tools and old loaders can
         // locate the complete rods payload at EOF.
@@ -825,7 +844,7 @@ impl WorldSave {
         let mut unsigned_money = true;
         if !r.0.is_empty() {
             let first = u32::from_le_bytes(r.0.get(..4).ok_or("cut short in world extension")?.try_into().expect("4 bytes"));
-            if matches!(first, WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC | WORLD_EXT_V3_MAGIC | WORLD_EXT_V2_MAGIC) {
+            if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC | WORLD_EXT_V3_MAGIC | WORLD_EXT_V2_MAGIC) {
                 r.u32()?;
                 for _ in 0..r.count()? {
                     let tile = (r.i32()?, r.i32()?);
@@ -837,7 +856,7 @@ impl WorldSave {
                 if first != WORLD_EXT_V2_MAGIC {
                     records = Some(read_records(&mut r)?);
                 }
-                if matches!(first, WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC) {
+                if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC) {
                     unsigned_money = false;
                     for _ in 0..r.count()? {
                         let bytes = r.bytes()?;
@@ -848,16 +867,20 @@ impl WorldSave {
                         researched.push(String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "a component's name that is not text")?);
                     }
                 }
-                if matches!(first, WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC) {
+                if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC) {
                     addon_world = r.option(In::addon_world)?;
                 }
-                if first == WORLD_EXT_V6_MAGIC {
+                if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC) {
                     let documents = r.list(|r| Ok(Arc::new(r.bytes()?.to_vec())))?;
                     kept = r.list(|r| {
                         let (id, document, flags) = (r.u32()?, r.u32()? as usize, r.u8()?);
                         Ok((id, documents.get(document).ok_or("a vehicle without its document")?.clone(), KeptFlags::of_bits(flags), r.bytes()?.to_vec()))
                     })?;
-                    scene = Some(r.scene()?);
+                    let mut read = r.scene()?;
+                    if first == WORLD_EXT_V7_MAGIC {
+                        read.ropes = r.option(|r| Ok(KeptRopes { records: r.bytes()?.to_vec(), open: r.list(In::u32)? }))?;
+                    }
+                    scene = Some(read);
                 }
                 rods = read_rods(&mut r)?;
                 if !r.0.is_empty() {
@@ -1542,7 +1565,7 @@ impl<'a> In<'a> {
         let objects = objects.into_iter().flatten().collect();
         let names = self.list(|r| Ok((r.u32()?, r.text()?)))?;
         let ghosts = self.list(In::u32)?;
-        Ok(Scene { vehicle_counter, group_counter, next_object_id, objects, names, ghosts, bare: self.u8()? != 0, unread })
+        Ok(Scene { vehicle_counter, group_counter, next_object_id, objects, names, ghosts, bare: self.u8()? != 0, unread, ropes: None })
     }
     fn vehicle(&mut self) -> Result<SavedVehicle, String> {
         let name = String::from_utf8(self.bytes()?.to_vec()).map_err(|_| "a name that is not text")?;
@@ -1867,7 +1890,7 @@ mod tests {
         let one = |catalog: &mut Catalog| Definition::parse(roped, Some(catalog)).unwrap();
         world.spawn_group("towed", vec![one(&mut catalog), one(&mut catalog)], Transform::default());
         let apart = WorldSave::of(&world, 0, false, None, &[]);
-        let scene = Scene { vehicle_counter: 2, group_counter: 1, next_object_id: 1, objects: Vec::new(), names: Vec::new(), ghosts: Vec::new(), bare: true, unread: 0 };
+        let scene = Scene { vehicle_counter: 2, group_counter: 1, next_object_id: 1, objects: Vec::new(), names: Vec::new(), ghosts: Vec::new(), bare: true, unread: 0, ropes: None };
         for saved in [WorldSave { scene: Some(scene), ..apart.clone() }, apart] {
             let mut fresh = base();
             saved.restore(&mut fresh, Some(&mut catalog), None);
@@ -2276,7 +2299,7 @@ mod tests {
         saved.vehicles[1].ammunition = None;
         saved.researched = vec!["large_rotor".into()];
         let object = Object::new(77, sw_proto::object::Body::Other(9), sw_proto::object::translation([1.0, 2.0, 3.0]));
-        saved.scene = Some(Scene { vehicle_counter: 12, group_counter: 9, next_object_id: 80, objects: vec![object], names: vec![(77, "crate".into())], ghosts: vec![3], bare: true, unread: 0 });
+        saved.scene = Some(Scene { vehicle_counter: 12, group_counter: 9, next_object_id: 80, objects: vec![object], names: vec![(77, "crate".into())], ghosts: vec![3], bare: true, unread: 0, ropes: Some(KeptRopes { records: vec![0; 12], open: vec![4] }) });
         assert!(!saved.tiles.is_empty() && !saved.tile_inventory.is_empty());
         let encoded = saved.encode();
         let (read, bad) = WorldSave::decode(&encoded).unwrap();

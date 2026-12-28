@@ -101,6 +101,15 @@ impl Nets {
         Event::CreateNet { corners: told }
     }
 
+    /// The nets of a save, which wait for their vehicles.
+    pub(super) fn restore(&mut self, nets: impl Iterator<Item = NetRecord>) {
+        for n in nets {
+            self.record(n.corners.map(sails::waits), n.corners);
+            let made = self.nets.last_mut().expect("just recorded");
+            (made.lengths, made.spread, made.fresh) = (n.lengths, n.spread, n.set_length);
+        }
+    }
+
     /// Event 188 `sync_net` for each made net with a corner on the vehicle.
     pub(super) fn sync(&self, vehicle: u32) -> impl Iterator<Item = Event> + '_ {
         let made = self.nets.iter().filter(move |n| n.ends.is_some() && n.corners.iter().any(|c| c.vehicle == vehicle));
@@ -122,6 +131,7 @@ impl Nets {
             n.fresh |= n.corners.iter().any(|c| Some(c.vehicle) == fresh);
             let kept = (!n.fresh).then_some(n.lengths);
             if let Some((ends, ropes, lengths)) = sails::corner_ropes(space, &n.corners, &find, Some(DAMPING), kept) {
+                sails::hooked(&mut n.corners, &ends);
                 (n.ends, n.ropes, n.lengths, n.fresh) = (Some(ends), ropes, lengths, false);
             }
         }

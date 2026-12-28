@@ -116,6 +116,7 @@ mod minerals;
 mod nature;
 mod noises;
 mod npc;
+mod object_motion;
 mod research;
 pub(crate) use research::unlocked_with;
 mod rods;
@@ -593,6 +594,8 @@ pub struct Sessions {
     time_of_day: u32,
     day_ticks: u32,
     time_stands: bool,
+    /// [`Sessions::keep_ropes`].
+    kept_ropes: Option<crate::save::KeptRopes>,
     /// The `day_length` (settings+0, minutes) of the last request 75 of a
     /// tick: the original's handler stores nothing and sends event 139 to
     /// every peer, its own hidden one too, which takes it in with the next
@@ -697,9 +700,9 @@ pub struct Sessions {
     /// The contaminated places of the world (`sw_core::hazards`), lent to
     /// the physics as the oil is.
     pub(crate) contamination: Vec<sw_core::hazards::Contamination>,
-    /// When each peer was last told each drill rod's motion (event 129):
-    /// by rod and peer, the tick (`session::rods`).
-    rods_told: HashMap<(u32, u16), u32>,
+    /// When each peer was last told where each rod, animal and creature is:
+    /// by object and peer, the tick (`session::object_motion`).
+    motion_told: HashMap<(u32, u16), u32>,
     /// The world's volcanoes and the oil on the sea (`session::nature`),
     /// and whether the world came with some oil.
     volcanoes: Vec<sw_core::volcano::Volcano>,
@@ -1296,6 +1299,10 @@ impl Sessions {
         if let Some(physics) = self.physics.as_ref() {
             save.rods = physics.rod_transforms().into_iter().map(|(_, transform, segments)| crate::save::SavedRod { transform, segments }).collect();
         }
+        if let Some(scene) = &mut save.scene {
+            // Without a physics they are as they were kept before.
+            scene.ropes = self.physics.as_ref().map_or_else(|| self.kept_ropes.clone(), |p| p.ropes_to_keep(world.records(), leave_out));
+        }
         Some(save)
     }
 
@@ -1314,7 +1321,7 @@ impl Sessions {
             .filter(|o| !o.is_discard && !matches!(o.body, Body::Drill { .. }))
             .collect();
         let (names, bare) = addons.map_or_else(Default::default, |a| (std::mem::take(&mut a.object_names), std::mem::take(&mut a.bare)));
-        crate::save::Scene { vehicle_counter, group_counter, next_object_id, objects, names, ghosts: world.ghosts(), bare, unread: 0 }
+        crate::save::Scene { vehicle_counter, group_counter, next_object_id, objects, names, ghosts: world.ghosts(), bare, unread: 0, ropes: None }
     }
 
     /// Puts the drill rods kept from an earlier run back into the world, at
@@ -1330,6 +1337,12 @@ impl Sessions {
             self.loose.push(Object { lifespan: 0, ..Object::new(id, Body::Drill { segments: rod.segments }, rod.transform) });
         }
         rods.len()
+    }
+
+    /// The ropes, nets and sails kept from an earlier run, which
+    /// [`Sessions::set_physics`] puts back: before it.
+    pub fn keep_ropes(&mut self, ropes: Option<crate::save::KeptRopes>) {
+        self.kept_ropes = ropes;
     }
 
     /// Whether the time of day stands, as a save had it.
@@ -1603,40 +1616,54 @@ impl Sessions {
     }
 
     /// What the ghost's hands do in each lap: they take the nearest loose
-    /// object in reach, and most of a lap later throw it, charged for a
-    /// second. By the requests a player's client would send.
+    /// object in reach, or a person who lies there, and most of a lap later
+    /// throw it, charged for a second. With nothing to take, whoever stands
+    /// nearest is asked to follow, or to stay. By the requests a player's
+    /// client would send.
     fn ghost_hands(&mut self) {
-        let Some(ghost) = self.ghost.as_mut().filter(|g| g.present) else { return };
-        let (character, at) = (ghost.character.id as u32, ghost.character.position());
-        let carry = |object: u32, take: bool| {
-            let mut body: Vec<u8> = [character, object].iter().flat_map(|v| v.to_le_bytes()).collect();
-            body.push(u8::from(take));
-            body.extend([0; 12]);
-            body
-        };
-        let ask = match (self.network_tick % GHOST_LAP_TICKS, ghost.holds) {
+        let Some(ghost) = self.ghost.as_ref().filter(|g| g.present) else { return };
+        let (character, at, holds) = (ghost.character.id as u32, ghost.character.position(), ghost.holds);
+        let pair = |other: u32| -> Vec<u8> { [character, other].iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let carry = |object: u32, take: bool| [pair(object), vec![u8::from(take)], vec![0; 12]].concat();
+        let (type_id, body, held) = match (self.network_tick % GHOST_LAP_TICKS, holds) {
             (GHOST_TAKES, None) => {
                 let far = |o: &Object| (0..3).map(|k| (o.position()[k] - at[k]).powi(2)).sum::<f64>();
-                let near = self.loose.iter().filter(|o| crate::physics::has_movable(o) && far(o) < GHOST_REACH * GHOST_REACH);
-                let Some(object) = near.min_by(|a, b| far(a).total_cmp(&far(b))).map(|o| o.id as u32) else { return };
-                ghost.holds = Some(object);
-                (6, carry(object, true))
+                let person = |o: &Object, lies: bool| matches!(&o.body, Body::Character { vitals, .. } if (vitals.health <= 0.0) == lies);
+                let nearest = |wanted: &dyn Fn(&Object) -> bool| {
+                    let near = self.loose.iter().filter(|o| far(o) < GHOST_REACH * GHOST_REACH && wanted(o));
+                    near.min_by(|a, b| far(a).total_cmp(&far(b))).map(|o| o.id as u32)
+                };
+                if let Some(one) = nearest(&|o| person(o, true)) {
+                    (19, pair(one), Some(one))
+                } else if let Some(object) = nearest(&crate::physics::has_movable) {
+                    (6, carry(object, true), Some(object))
+                } else if let Some(one) = nearest(&|o| person(o, false)) {
+                    (20, pair(one), None)
+                } else {
+                    return;
+                }
             }
-            (GHOST_CHARGES, Some(_)) => (8, vec![1]),
-            (GHOST_THROWS, Some(object)) => {
-                ghost.holds = None;
-                (6, carry(object, false))
-            }
+            (GHOST_CHARGES, Some(_)) => (8, vec![1], holds),
+            (GHOST_THROWS, Some(object)) => (6, carry(object, false), None),
             _ => return,
         };
-        let (type_id, body) = ask;
+        self.ghost.as_mut().expect("the ghost").holds = held;
         if let Some((item, _)) = relay::event(type_id, GHOST_PEER, Some(character), &body) {
             self.tell_everyone_item(&item);
         }
-        if type_id == 6 {
-            self.carry_request(&body);
-        } else if let Some(physics) = self.physics.as_mut() {
-            physics.set_throwing(character, true);
+        match type_id {
+            6 => {
+                self.carry_request(&body);
+                self.company_request(6, &body);
+            }
+            8 => {
+                if let Some(physics) = self.physics.as_mut() {
+                    physics.set_throwing(character, true);
+                }
+            }
+            _ => {
+                self.company_request(type_id, &body);
+            }
         }
     }
 
@@ -1976,7 +2003,7 @@ impl Sessions {
         self.mineral_tick();
         // The drill rods: what the oil rigs asked of the server, and where
         // the rods are now (`session::rods`).
-        self.rod_tick(tick);
+        self.rod_tick();
         self.grenades_step();
         self.chaff_step();
         self.rocks_step();
@@ -1987,6 +2014,7 @@ impl Sessions {
             self.tell_everyone(event);
         }
         self.tell_motion(tick);
+        self.tell_objects_motion(tick);
         // What the lobster pots did (`session::fish`).
         let catches: Vec<(u32, sw_core::logic::misc::Catch)> = changes
             .iter()
@@ -2523,6 +2551,8 @@ impl Sessions {
         // each tick (`weather_step`). The loader samples the current sky.
         physics.set_sea(world.seed(), self.sky.told());
         physics.board_mut().weather.clone_from(&self.sky.weather);
+        // Before the first vehicle comes in and looks for its ropes.
+        let ropes = self.kept_ropes.take().map(|kept| physics.restore_ropes(&kept, world.records().map(|v| v.id)));
         let taken = world.spawned_mut().iter_mut().filter_map(|v| physics.add(v).then_some(())).count();
         // `sub_140547100` hands every record's own transponder to the
         // locators when the world is loaded.
@@ -2530,6 +2560,11 @@ impl Sessions {
             physics.board_mut().put_beacon(v.id, v.frame().pos);
         }
         self.physics = Some(physics);
+        match ropes {
+            Some(Some(count)) => self.info(format!("save: {count} rope(s), net(s) and sail(s) wait for their vehicles")),
+            Some(None) => self.warn("save: the ropes do not read: the vehicles have those of their documents".to_owned()),
+            None => {}
+        }
         self.info(format!("physics: on, stepped by {:?}; {taken} vehicle(s) in the world taken in", sw_core::space::backend()));
         self.physics_notes();
     }
@@ -6947,6 +6982,25 @@ pub(crate) mod tests {
         let Some(sw_script::mlua::Value::Table(log)) = s.addons().unwrap().list()[0].global("log") else { panic!("no log") };
         let log: Vec<String> = log.sequence_values::<String>().map(Result::unwrap).collect();
         assert_eq!(log, ["spawn 1 true [] 1 anna 76561198000000001", "load 1", "reset true false", "teleport 1 -1", "unload 1", "load 1"]);
+    }
+
+    /// The save has the ropes, and [`Sessions::set_physics`] puts them back
+    /// before the vehicles look for theirs; a run without a physics hands
+    /// on what it was given.
+    #[test]
+    fn the_ropes_are_saved_and_put_back() {
+        let ropes = |s: &Sessions| s.world_to_keep(None, &[]).unwrap().scene.unwrap().ropes;
+        let (mut s, _) = two_in_the_world();
+        assert_eq!(ropes(&s), None);
+        let ends = [1, 2].map(|vehicle| sw_proto::ropes::Corner { vehicle, body: 0, voxel: [1, 2, 3] });
+        let record = sw_proto::ropes::RopeRecord { ends, length: 7.5, ..Default::default() };
+        let records = sw_proto::ropes::RopesBlob { ropes: [vec![record.clone()], Vec::new()], ..Default::default() }.encode().unwrap();
+        let kept = crate::save::KeptRopes { records, open: Vec::new() };
+        s.keep_ropes(Some(kept.clone()));
+        assert_eq!(ropes(&s), Some(kept));
+        s.set_physics(None);
+        let now = sw_proto::ropes::RopesBlob::decode(&ropes(&s).unwrap().records).unwrap().ropes;
+        assert_eq!(now.map(|l| l.into_iter().map(|r| (r.ends, r.length)).collect::<Vec<_>>()), [vec![(ends, 7.5)], vec![]]);
     }
 
     /// `--persist`: the drill rods of the world are saved where they lie

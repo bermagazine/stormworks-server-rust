@@ -60,8 +60,8 @@ builds.
   arid and space DLC lands; terrain and collisions from the game's data, waves,
   weather, wind, time of day, tornadoes, volcanoes, buying islands. Trees stop vehicles and
   fall when hit hard or blown up. The world is saved every 10 minutes, on `?save`
-  and at the end, with its vehicles, people and loose objects, and the next start goes
-  on from it.
+  and at the end, with its vehicles, ropes, people and loose objects, and the next start
+  goes on from it.
 - **NPCs and AI vehicles:** people sit, follow a player, are carried, burn, freeze,
   drown and shoot; AI drivers steer cars, boats, planes and helicopters along paths.
 - **Animals:** fish swim and are caught with a rod or a net, sharks and whales live
@@ -202,8 +202,11 @@ only runs when the game is drawn.
 
 Made after the original's code, but not yet compared with a running original: trains,
 some fluid equipment, land animals, armed NPCs and fishing. The stock missions were
-played from start to end by scripted players on both servers with the same results. A
-real v1.15.33 client joins, spawns vehicles and takes seats; there has been no long
+played from start to end by scripted players on both servers with the same results.
+
+In a real v1.15.33 client these were looked at: joining, spawning vehicles and taking
+seats, people, AI drivers, land animals, sharks and whales, a rescue mission, a volcano,
+oil rigs, and a new world with all 28 playlists of the game. There has been no long
 session with several players on this version yet.
 
 ## Building

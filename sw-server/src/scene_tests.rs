@@ -8,7 +8,7 @@
 //! SW_GAME_ROM=<rom> SW_SCENE=<server folder: server_config.xml and the
 //!     addons its playlists name> [SW_SCENE_TICKS=6000] [SW_SCENE_AGAIN=3000]
 //!     [SW_SCENE_MAP=1] [SW_SCENE_TREES=x,z,r] [SW_SCENE_GROUND=x0,x1,z0,z1,step]
-//!     [SW_SCENE_MOTION=1]
+//!     [SW_SCENE_MOTION=1] [SW_SCENE_RATE=60|120|180] [SW_SCENE_FAST=0.25]
 //!     cargo test -p sw-server scene_without_the_game -- --nocapture
 //! ```
 //!
@@ -19,7 +19,9 @@
 //! `SW_SCENE_MAP`: where the tiles and the forests are, `SW_SCENE_TREES`:
 //! where the trees near a place are, `SW_SCENE_GROUND`: how high the ground is,
 //! to set a scene by. `SW_SCENE_MOTION`: every place he is told of a vehicle
-//! (message 18).
+//! (message 18). `SW_SCENE_RATE`: the physics' sub-steps a second in place of
+//! the configuration's `physics_timestep`; `SW_SCENE_FAST`: the server's
+//! `--fast-contacts`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +37,8 @@ const ACCOUNT: u64 = 42;
 #[derive(Default)]
 struct Copy {
     at: [f64; 3],
+    /// His character.
+    own: Option<u32>,
     /// What he has to ask at the next tick.
     asks: Vec<Request>,
     vehicles: BTreeMap<u32, [f64; 3]>,
@@ -135,7 +139,7 @@ impl Copy {
                 self.at = position;
                 self.dead = false;
             }
-            Event::KillCharacter { object_id } => {
+            Event::KillCharacter { object_id } if self.own == Some(object_id) => {
                 // The answer to its own word is this event again.
                 if !self.dead {
                     println!("scene: tick {tick}: character {object_id} died");
@@ -182,7 +186,9 @@ impl Run {
         for n in 0..ticks {
             let mut items = std::mem::take(&mut copy.asks);
             if n == 1 {
-                copy.at = self.s.peer(peer).and_then(|p| p.character()).map_or([0.0; 3], Object::position);
+                let character = self.s.peer(peer).and_then(|p| p.character());
+                copy.at = character.map_or([0.0; 3], Object::position);
+                copy.own = character.map(|c| c.id as u32);
                 items.push(Request::NotifyWaitingToSpawn);
             }
             if n > 1 {
@@ -252,6 +258,9 @@ fn scene_without_the_game() {
         tiles.sort_by_key(|t| t.0 * t.0 + t.1 * t.1);
         tiles.iter().for_each(|(x, y, name)| println!("scene: tile {x} {y} {name}"));
     }
+    if let Some(fast) = var("SW_SCENE_FAST").and_then(|v| v.parse::<f64>().ok()) {
+        sw_core::space::backend::FAST_CONTACTS.store(fast.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
     let mut s = Sessions::new();
     (s.weapon_dlc_enabled, s.arid_dlc, s.space_dlc) = (cfg.dlc_weapons, cfg.dlc_arid, cfg.dlc_space);
     s.event_flags = flags;
@@ -260,6 +269,10 @@ fn scene_without_the_game() {
     s.set_game(Some(&rom), cfg.unlock_all_islands, cfg.day_length as u32);
     s.apply_config_overrides(cfg.override_time, cfg.override_weather, cfg.override_wind);
     s.set_physics(Some(rom.clone()));
+    let rate = number("SW_SCENE_RATE", 0);
+    if let Some(rate) = Some(rate).filter(|r| *r > 0).or(cfg.physics_timestep_rate()) {
+        s.fix_physics_rate(rate);
+    }
     let count = s.load_playlists(&cfg, &dir);
     println!("scene: {count} addon(s)");
     let mut run = Run { s, cfg, dir };

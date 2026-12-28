@@ -90,6 +90,20 @@ pub(super) struct Corner {
     pub(super) cell: [i32; 3],
 }
 
+/// A corner of a save's record, whose hook [`hooked`] finds.
+pub(super) fn waits(at: sw_proto::ropes::Corner) -> Corner {
+    Corner { vehicle: at.vehicle, hook: u32::MAX, cell: at.voxel }
+}
+
+/// Notes the hooks a net's or a sail's corners were found at.
+pub(super) fn hooked(corners: &mut [Corner; 4], ends: &[End; 4]) {
+    for (corner, end) in corners.iter_mut().zip(ends) {
+        if let Some((hook, _)) = end.hook() {
+            corner.hook = hook;
+        }
+    }
+}
+
 /// A sail (the original's 0x1498-byte record).
 #[derive(Debug, Clone, PartialEq)]
 struct Sail {
@@ -158,6 +172,15 @@ impl Sails {
         Event::CreateSail { corners: told, color: colour }
     }
 
+    /// The sails of a save, which wait for their vehicles.
+    pub(super) fn restore(&mut self, sails: impl Iterator<Item = SailRecord>) {
+        for s in sails {
+            self.record(s.corners.map(waits), s.corners, s.color);
+            let made = self.sails.last_mut().expect("just recorded");
+            (made.lengths, made.fresh) = (s.lengths, s.set_length);
+        }
+    }
+
     /// Event 192 `sync_sail` for each made sail with a corner on the
     /// vehicle.
     pub(super) fn sync(&self, vehicle: u32) -> impl Iterator<Item = Event> + '_ {
@@ -181,6 +204,7 @@ impl Sails {
             s.fresh |= s.corners.iter().any(|c| Some(c.vehicle) == fresh);
             let kept = (!s.fresh).then_some(s.lengths);
             if let Some((ends, ropes, lengths)) = corner_ropes(space, &s.corners, &find, None, kept) {
+                hooked(&mut s.corners, &ends);
                 (s.ends, s.ropes, s.lengths, s.fresh) = (Some(ends), ropes, lengths, false);
             }
         }
@@ -490,7 +514,8 @@ fn ring(g: &Graph, at: usize, path: &mut Vec<usize>, taken: &[[Corner; 4]]) -> b
         path.pop();
         return false;
     }
-    let same = |c: &Corner, n: &Node| c.vehicle == n.vehicle && c.hook == n.hook && c.cell == n.cell;
+    // The cell of a rope node is one hook's: a save's record has no more.
+    let same = |c: &Corner, n: &Node| c.vehicle == n.vehicle && c.cell == n.cell;
     let is_taken = taken.iter().any(|t| t.iter().all(|c| path.iter().any(|&p| same(c, &g.nodes[p]))));
     if is_taken {
         path.pop();

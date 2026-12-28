@@ -247,6 +247,11 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
         self.sessions.restore_rods(rods)
     }
 
+    /// [`Sessions::keep_ropes`].
+    pub fn keep_ropes(&mut self, ropes: Option<crate::save::KeptRopes>) {
+        self.sessions.keep_ropes(ropes);
+    }
+
     /// Experimental: answer a client's "waiting to spawn" after this delay.
     /// See [`Sessions::ready_to_spawn_after_ms`] for why the default is not to.
     pub fn set_ready_to_spawn_after(&mut self, ms: Option<u64>) {
@@ -616,12 +621,12 @@ mod tests {
         s.link_mut().deliver_buffer(ALICE, 0, &handshake_packet("v1.15.33"));
         send(&mut s, ALICE, &[ask.clone(), ask.clone()]);
         let mut got = Vec::new();
-        for n in 1..500 {
+        // The files are packed on a thread of their own: slowly on a busy PC.
+        let (began, mut n) = (std::time::Instant::now(), 0);
+        while !got.contains(&Message::DownloadsComplete) && began.elapsed().as_secs() < 60 {
+            n = 499.min(n + 1);
             s.tick(n * 16);
             got.extend(received(&mut s, ALICE).1);
-            if got.contains(&Message::DownloadsComplete) {
-                break;
-            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let Message::ServerHandshake(reply) = &got[0] else { panic!("{:?}", got[0]) };

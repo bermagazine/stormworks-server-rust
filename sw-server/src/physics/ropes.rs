@@ -1968,6 +1968,100 @@ mod tests {
         });
     }
 
+    /// The nets and sails of a save are made again once, at the hooks they
+    /// were at, with the sides they had (`sub_14047FE20`).
+    #[test]
+    fn nets_and_sails_come_back_from_a_save() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            for (kind, open) in ["rope_hook_net", "rope_hook_sail"].into_iter().flat_map(|k| [(k, false), (k, true)]) {
+                let mut catalog = catalog();
+                let mut vehicles = vec![vehicle(&ring(kind), &mut catalog)];
+                let mut physics = Physics::new(None, Vec::new());
+                physics.tell_spawn_ropes(&[&vehicles[0]]);
+                assert!(physics.add(&mut vehicles[0]));
+                ticks(&mut physics, &mut vehicles, 1, 20);
+                let there = |p: &Physics| (p.sync_ropes(1), p.ropes.nets.of(), p.ropes.sails.of().into_iter().map(|s| s.0).collect::<Vec<_>>());
+                let before = there(&physics);
+                assert_eq!(before.0.len(), 1);
+                let mut kept = physics.ropes_to_keep(vehicles.iter(), &[]).unwrap();
+                assert!(kept.open.is_empty());
+                assert!(sw_proto::ropes::RopesBlob::decode(&physics.ropes_to_keep(vehicles.iter(), &[1]).unwrap().records).unwrap().is_empty());
+                if open {
+                    // Its links looked at once more give no second one.
+                    kept.open.push(1);
+                }
+                let mut physics = Physics::new(None, Vec::new());
+                assert_eq!(physics.restore_ropes(&kept, [1].into_iter()), Some(1));
+                assert!(physics.add(&mut vehicles[0]));
+                assert_eq!(there(&physics), before, "{kind} {open}");
+            }
+        });
+    }
+
+    /// A save has the ropes as they are, not as the documents have them
+    /// (`sub_14047FE20`): one hung in play comes back with its length, one
+    /// that was taken off does not, a vehicle that never was in the world
+    /// still gets those of its document, and what does not read is told.
+    #[test]
+    fn the_ropes_of_a_save_are_those_there_were() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            let mut catalog = catalog();
+            let one = |id: u32, z: i32| {
+                format!(
+                    r#"<vehicle is_static="true"><bodies><body unique_id="{id}"><components>
+                    <c d="rope_hook"><o r="1,0,0,0,1,0,0,0,1"><vp y="5" z="{z}"/></o></c>
+                    <c d="rope_hook"><o r="1,0,0,0,1,0,0,0,1"><vp x="3" y="5" z="{z}"/></o></c>
+                    </components></body></bodies><logic_node_links>
+                    <logic_node_link type="8"><voxel_pos_0 x="0" y="4" z="{z}"/><voxel_pos_1 x="3" y="4" z="{z}"/></logic_node_link>
+                    </logic_node_links></vehicle>"#
+                )
+            };
+            let mut vehicles: Vec<Vehicle> = (0..3).map(|k| vehicle(&one(31 + k, 3 * k as i32), &mut catalog)).collect();
+            for (k, v) in vehicles.iter_mut().enumerate() {
+                (v.id, v.group_id) = (k as u32 + 1, k as u32 + 1);
+            }
+            let mut physics = Physics::new(None, Vec::new());
+            physics.tell_spawn_ropes(&[&vehicles[0]]);
+            physics.tell_spawn_ropes(&[&vehicles[1]]);
+            // The third is a record only, and was not looked at.
+            assert!(physics.add(&mut vehicles[0]) && physics.add(&mut vehicles[1]));
+            ticks(&mut physics, &mut vehicles[..2], 1, 3);
+            assert_eq!(physics.ropes.ropes.len(), 2);
+            // The first one's own rope is taken off, and an addon hangs one
+            // of 7.5 m between the two.
+            let gone = physics.ropes.ropes.iter().position(|r| r.ends[0].vehicle == 1).unwrap();
+            let gone = physics.ropes.ropes.remove(gone);
+            physics.space.remove_soft_rope(gone.body);
+            assert!(physics.ropes.script([(1, [3, 5, 0]), (2, [0, 5, 3])], 7.5, 0, &mut vehicles[..2], &mut physics.space));
+            ticks(&mut physics, &mut vehicles[..2], 4, 3);
+            let there = |p: &Physics| {
+                let mut all: Vec<_> = p.ropes.ropes.iter().map(|r| (r.corners().map(|c| (c.vehicle, c.voxel)), r.length, r.kind)).collect();
+                all.sort_by_key(|r| r.0);
+                all
+            };
+            let before = there(&physics);
+            assert_eq!(before.iter().map(|r| r.0.map(|e| e.0)).collect::<Vec<_>>(), [[1, 2], [2, 2]]);
+            assert_eq!(before[0].1, 7.5);
+            let kept = physics.ropes_to_keep(vehicles.iter(), &[]).unwrap();
+            assert_eq!(kept.open, [3]);
+
+            let mut physics = Physics::new(None, Vec::new());
+            assert_eq!(physics.restore_ropes(&kept, [1, 2, 3].into_iter()), Some(2));
+            // Saved again before anyone came near: the same.
+            assert_eq!(physics.ropes_to_keep(vehicles.iter(), &[]).unwrap().open, [3]);
+            for v in &mut vehicles {
+                assert!(physics.add(v));
+            }
+            ticks(&mut physics, &mut vehicles, 7, 3);
+            let after = there(&physics);
+            assert_eq!(after[..2], before[..]);
+            assert_eq!(after[2..].iter().map(|r| r.0.map(|e| e.0)).collect::<Vec<_>>(), [[3, 3]]);
+
+            let broken = crate::save::KeptRopes { records: kept.records[..kept.records.len() - 1].to_vec(), open: Vec::new() };
+            assert_eq!(Physics::new(None, Vec::new()).restore_ropes(&broken, [1].into_iter()), None);
+        });
+    }
+
     /// Vehicles of a spawn put somewhere else (v1.15.33 `sub_140657B70`):
     /// their rope to another spawn's vehicle is gone, on the clients too
     /// (event 186 with its flag); the one within the spawn waits for its

@@ -10,15 +10,10 @@
 use super::*;
 use crate::physics::oil_rig::RodRequest;
 
-/// How a rod's motion is told to a peer (`sub_1405C7060`): no more often
-/// than every 7 ticks, every 7 within 20 m, farther every `d / 10 + 5`.
-const MOTION_MIN_AGE: u32 = 6;
-const MOTION_NEAR: f64 = 20.0;
-
 impl Sessions {
     /// Once a tick, after the world stepped: the parts' requests and
     /// events, then where the rods are now.
-    pub(super) fn rod_tick(&mut self, tick: u32) {
+    pub(super) fn rod_tick(&mut self) {
         let Some(physics) = self.physics.as_mut() else { return };
         let (requests, told, sounds) = physics.take_rod_news();
         for event in &told {
@@ -30,7 +25,7 @@ impl Sessions {
         for request in requests {
             self.rod_request(request);
         }
-        self.move_rods(tick);
+        self.move_rods();
     }
 
     /// Event 162 `play_sfx` of a clamp, a weld or an anchor to every peer
@@ -96,49 +91,15 @@ impl Sessions {
         }
     }
 
-    /// The rods' objects where their bodies are, and their motion told to
-    /// each peer by distance (event 129, or 131 for a rod a part holds).
-    fn move_rods(&mut self, tick: u32) {
+    /// The rods' objects where their bodies are; `session::object_motion`
+    /// tells the players.
+    fn move_rods(&mut self) {
         let Some(physics) = self.physics.as_ref() else { return };
-        let placed = physics.rod_transforms();
-        if placed.is_empty() {
-            return;
-        }
-        for (id, transform, segments) in &placed {
-            if let Some(object) = self.loose.iter_mut().find(|o| o.id as u32 == *id) {
-                object.transform = *transform;
-                object.body = Body::Drill { segments: *segments };
-            }
-        }
-        let views: Vec<(usize, Option<[f64; 3]>)> = self.peers.iter().enumerate().filter(|(_, p)| p.state == PeerState::Loaded && p.update_at.is_some()).map(|(i, p)| (i, Self::rod_view_of(p))).collect();
-        for (id, m, _) in placed {
-            let position = [m[12], m[13], m[14]];
-            let rotation = sw_core::tile_scene::quaternion_of(&m);
-            let grounded = physics.rod_grounding(id);
-            for &(i, view) in &views {
-                let peer_id = self.peers[i].peer_id;
-                let last = self.rods_told.get(&(id, peer_id)).copied().unwrap_or(0);
-                let age = tick.wrapping_sub(last);
-                let d = view.map_or(0.0, |v| dist(v, position));
-                if age > MOTION_MIN_AGE && (d < MOTION_NEAR || age as i64 > (d / 10.0) as i64 + 5) {
-                    self.rods_told.insert((id, peer_id), tick);
-                    // 131 when a part holds it (the motion record's
-                    // vehicle `+136` set), 130 otherwise.
-                    let event = match grounded {
-                        Some((vehicle_id, body_id, local)) if vehicle_id != 0 => Event::SetDynamicMotionStateGroundedVehicle { object_id: id, tick, position, rotation, vehicle_id, body_id, local },
-                        _ => Event::SetDynamicMotionState { object_id: id, tick, position, rotation },
-                    };
-                    send_event(&mut self.peers[i], &event, &mut self.log);
-                }
+        for (id, transform, segments) in physics.rod_transforms() {
+            if let Some(object) = self.loose.iter_mut().find(|o| o.id as u32 == id) {
+                object.transform = transform;
+                object.body = Body::Drill { segments };
             }
         }
     }
-
-    fn rod_view_of(p: &Peer) -> Option<[f64; 3]> {
-        p.view_or_character()
-    }
-}
-
-fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
