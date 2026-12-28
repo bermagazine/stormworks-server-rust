@@ -147,7 +147,13 @@ impl Sessions {
         let (collisions, strikes, loose) = {
             let Some(world) = self.world.as_ref() else { return };
             let Some(physics) = self.physics.as_mut() else { return };
-            let collisions = physics.collisions(on);
+            let mut collisions = physics.collisions(on);
+            // An invulnerable vehicle's side is not worked out, hard or
+            // light (`sub_14054C180`, `sub_14054C4F0` of v1.15.33: `!rec+72`).
+            if !collisions.is_empty() {
+                let spared: Vec<u32> = world.spawned().iter().filter(|v| v.record.invulnerable).map(|v| v.id).collect();
+                collisions.retain(|c| !spared.contains(&c.at.vehicle_id));
+            }
             let strikes = physics.blade_strikes(world.spawned(), on);
             // Not the original's, for diagnosis (`Physics::loose_joints`).
             let mut loose = if unstick_due { physics.unstick_joints() } else { Vec::new() };

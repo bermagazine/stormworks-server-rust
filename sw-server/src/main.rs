@@ -107,6 +107,10 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      50 ms a call and is stopped after that, and all scripts
                      of one vehicle get 8 ms a tick on average; over it they
                      take turns
+  --no-script-http   not the original's: async.httpGet of a microcontroller's
+                     script does nothing. As in the original it otherwise
+                     reaches any port of this machine (127.0.0.1, GET only),
+                     whoever built the vehicle
   --no-persist       do not keep the world. Without it what players change -
                      the time of day, the menu's settings, the islands they
                      own, the vehicles they put in - is kept in
@@ -161,6 +165,7 @@ struct Args {
     no_physics: bool,
     addons: bool,
     persist: bool,
+    script_http: bool,
     move_spawned: bool,
     replay: Option<PathBuf>,
     record: Option<PathBuf>,
@@ -194,6 +199,7 @@ fn parse_args() -> Result<Args, String> {
         no_physics: false,
         addons: false,
         persist: true,
+        script_http: true,
         move_spawned: false,
         replay: None,
         record: None,
@@ -257,6 +263,9 @@ fn parse_args() -> Result<Args, String> {
                 sw_script::TIME_LIMIT_MS.store(50, std::sync::atomic::Ordering::Relaxed);
                 sw_core::chip::LUA_GUARD.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            // Not the original's: `async.httpGet` of microcontroller Lua
+            // asks nobody.
+            "--no-script-http" => args.script_http = false,
             "--move-spawned" => args.move_spawned = true,
             // Not the original's (it lets fast missiles pass through each
             // other): `reference/notes/fast_crossing.md`.
@@ -783,6 +792,9 @@ fn main() -> ExitCode {
     };
     if args.debug {
         log::set_max_level(Level::Debug);
+    }
+    if args.script_http {
+        sw_server::http::serve_scripts();
     }
 
     let config_path = args.server_dir.join(CONFIG_FILE_NAME);

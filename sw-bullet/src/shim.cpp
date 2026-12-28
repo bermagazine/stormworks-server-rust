@@ -2052,9 +2052,38 @@ struct AllRay : public btCollisionWorld::RayResultCallback {
     }
 };
 
+// The game's own mm_raycast_result_callback (v1.15.33 0x140105980, what the
+// distance sensors and the cameras cast): as AllRay, but it does not ask an
+// object of group 0x1000 (0x1400F77E0), and one without contact response -
+// a remote player's bodies - or a ghost is no hit (0x1400FC8F0).
+struct SolidRay : public AllRay {
+    SolidRay(const btVector3& a, const btVector3& b, int group, int mask) : AllRay(a, b, group, mask) {}
+
+    virtual bool needsCollision(btBroadphaseProxy* proxy) const {
+        return !(proxy->m_collisionFilterGroup & 0x1000) && AllRay::needsCollision(proxy);
+    }
+
+    virtual btScalar addSingleResult(btCollisionWorld::LocalRayResult& r, bool normalInWorldSpace) {
+        const btCollisionObject* o = r.m_collisionObject;
+        if ((o->getCollisionFlags() & btCollisionObject::CF_NO_CONTACT_RESPONSE) || o->getInternalType() == btCollisionObject::CO_GHOST_OBJECT) return m_closestHitFraction;
+        return AllRay::addSingleResult(r, normalInWorldSpace);
+    }
+};
+
 }  // namespace
 
 extern "C" {
+
+// 0x140105980: swb_ray_all by the game's own callback.
+int swb_ray_solid(SwWorld* w, const double* from, const double* to, int group, int mask, SwRayHit* out, int capacity) {
+    const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
+    if ((b - a).length2() <= 0) return 0;
+    SolidRay ray(a, b, group, mask);
+    sw_ray_test(w->world, w->broadphase, a, b, ray);
+    const int n = (int)ray.hits.size();
+    for (int i = 0; i < n && i < capacity; i++) out[i] = ray.hits[i];
+    return n;
+}
 
 // sub_1400F4BF0: every hit of the segment, written up to `capacity`, the
 // count returned (unsorted: the caller sorts them by distance).

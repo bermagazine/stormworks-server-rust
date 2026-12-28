@@ -99,6 +99,7 @@ mod fish;
 mod handles;
 mod items;
 mod commands;
+mod load_notices;
 mod locators;
 mod minerals;
 mod nature;
@@ -106,6 +107,9 @@ mod research;
 mod rods;
 mod workbench;
 mod players;
+mod respawn;
+mod sleep;
+pub(crate) use sleep::SLEEPING_RATE;
 mod streamer;
 mod tile_vehicles;
 mod weapons;
@@ -193,6 +197,8 @@ pub struct Peer {
     /// The talking flag of the player's character (`character+1004`), as
     /// request 4 `update_voice_state` sets it (`session::voice`).
     talking: bool,
+    /// The player sleeps in a bed (peer `+636`, `session::sleep`).
+    asleep: bool,
 }
 
 /// What a client reports in `set_authoritative_transform`, as far as it is
@@ -256,6 +262,21 @@ impl Peer {
             .and_then(|t| body_point(t.parent_ids[0], t.parent_ids[1], t.position))
             .filter(|at| at.iter().all(|v| v.is_finite()));
         through_body.or(self.world_at)
+    }
+
+    /// The server put the player's character at `position` (v1.15.33
+    /// `sub_1401C1290`, and the same writes in `sub_140658AB0` and
+    /// `sub_140657B70`): the place in the world, the one the others are
+    /// told and the one everything measures from are that place, in no
+    /// vehicle's body, and what the client reports is not taken for 60
+    /// ticks. A client that has not reported yet stays so (`+88`).
+    fn put_at(&mut self, position: [f64; 3]) {
+        if let Some(reported) = &mut self.transform {
+            *reported = PeerTransform { position, parent_ids: [0, 0] };
+        }
+        self.world_at = Some(position);
+        self.view = Some(position);
+        self.hold_off_ticks = RESPAWN_HOLD_OFF_TICKS;
     }
 
     /// For the log: what the config makes of this account.
@@ -531,6 +552,9 @@ pub struct Sessions {
     /// those that can be bought.
     owned: sw_core::hash::HashSet<(i32, i32)>,
     purchasable: sw_core::hash::HashSet<(i32, i32)>,
+    /// The places to spawn at of those that can be bought, in the world's
+    /// order (`session::respawn`).
+    spawn_places: Vec<((i32, i32), [f64; 3])>,
     /// `purchase_cost` from the tile definition, keyed by grid coordinate.
     tile_purchase_costs: HashMap<(i32, i32), u32>,
     /// `sea_floor_height` and `purchase_cost` of each tile that is not at
@@ -546,6 +570,12 @@ pub struct Sessions {
     /// every peer, its own hidden one too, which takes it in with the next
     /// tick (`sub_1406A2AD0` case 0x8C); see [`Sessions::set_day_length`].
     day_length_asked: Option<u32>,
+    /// Everybody in the game sleeps (`game+844879`), and what the world's
+    /// clock ran ahead of the network tick by it (`session::sleep`).
+    everyone_sleeps: bool,
+    slept: u32,
+    /// How far the clock went in this tick: what `onTick` is given.
+    clock_went: u32,
     /// The configuration's `day_length`, which a save is compared with.
     config_day_length: u32,
     /// Calendar fields used by server.getDate*.
@@ -605,6 +635,9 @@ pub struct Sessions {
     /// The world's oil deposits (`sw_core::oil`), lent to the physics for
     /// each tick (the well heads draw from them).
     oil: sw_core::oil::Oil,
+    /// The contaminated places of the world (`sw_core::hazards`), lent to
+    /// the physics as the oil is.
+    pub(crate) contamination: Vec<sw_core::hazards::Contamination>,
     /// When each peer was last told each drill rod's motion (event 129):
     /// by rod and peer, the tick (`session::rods`).
     rods_told: HashMap<(u32, u16), u32>,
@@ -1166,7 +1199,7 @@ impl Sessions {
             save.events.push(event);
         }
         save.addon_world = self.addon_world_to_keep(leave_out);
-        if let Some(now) = self.begun.as_ref().and_then(research::Begun::item) {
+        if let Some(now) = self.begun.as_ref().and_then(|b| b.item(self.clock_went)) {
             save.events.retain(|e| e.type_id != now.type_id);
             save.events.push(now);
         }
@@ -1316,11 +1349,16 @@ impl Sessions {
         if let Some(minutes) = self.day_length_asked.take() {
             self.set_day_length(minutes);
         }
+        // `sub_140220650`: the clock goes on by its rate, the time of day
+        // only when it does not stand.
+        let rate = self.clock_rate();
+        self.clock_went = rate;
+        self.slept = self.slept.wrapping_add(rate - 1);
         if self.day_ticks == 0 {
             return;
         }
         if !self.time_stands {
-            self.time_of_day = self.time_of_day.wrapping_add(1);
+            self.time_of_day = self.time_of_day.wrapping_add(rate);
         }
         let before = self.game_date;
         while self.time_of_day > self.day_ticks {
@@ -1338,10 +1376,11 @@ impl Sessions {
     /// One tick of the weather and the sea (crate::weather): who is in
     /// the game is told of the waves' wind when it changed (event 138),
     /// and who joins later is given it with the world. UNVERIFIED: the
-    /// elapsed ticks of the weather's clock are the network tick.
+    /// elapsed ticks of the weather's clock are the network tick (and what
+    /// the clock ran ahead of it while everybody slept).
     fn weather_step(&mut self, tick: u32) {
         let clock = sw_core::weather::Clock {
-            elapsed: tick,
+            elapsed: self.clock_elapsed(),
             day_tick: self.time_of_day,
             day_ticks: self.day_ticks,
             month: self.game_date.month as u32,
@@ -1556,6 +1595,8 @@ impl Sessions {
                     space_dlc: self.space_dlc,
                 };
             }
+            board.slept = self.slept;
+            board.asleep = self.everyone_sleeps;
             board.clock.time_of_day = self.time_of_day;
             board.clock.day_ticks = self.day_ticks;
             board.people.clear();
@@ -1567,6 +1608,13 @@ impl Sessions {
             // The chaff clouds the advanced radars see.
             board.chaff.clear();
             board.chaff.extend_from_slice(&self.world_fires.chaff);
+            // The world's fires, for the parts that read the temperature.
+            board.hazards.arid = self.arid_dlc;
+            board.hazards.flames.clear();
+            let burning = self.world_fires.fires.iter().filter(|f| f.burns());
+            board.hazards.flames.extend(burning.map(|f| sw_core::hazards::Flame { at: f.position, size: f.size, magnitude: f.magnitude }));
+            board.hazards.halls.clear();
+            board.hazards.halls.extend(self.tiles.iter().flat_map(crate::tiles::Tiles::halls));
         }
         // The tiles' doors move, and what hangs on them in the physics.
         self.tiles_step();
@@ -1587,6 +1635,7 @@ impl Sessions {
         if let Some(physics) = self.physics.as_mut() {
             std::mem::swap(&mut physics.oil, &mut self.oil);
             physics.board_mut().spill = std::mem::take(&mut self.oil_spill);
+            std::mem::swap(&mut physics.board_mut().hazards.contamination, &mut self.contamination);
         }
         let changes: Vec<(Vec<u16>, Event)> = match (&mut self.physics, &mut self.world) {
             (Some(physics), Some(world)) => physics.tick_logic(world.spawned_mut(), tick),
@@ -1664,6 +1713,7 @@ impl Sessions {
         if let Some(physics) = self.physics.as_mut() {
             std::mem::swap(&mut physics.oil, &mut self.oil);
             self.oil_spill = physics.board_mut().give_back_spill();
+            std::mem::swap(&mut physics.board_mut().hazards.contamination, &mut self.contamination);
         }
         self.stepping = Some(Stepping { tick, changes });
     }
@@ -2101,13 +2151,17 @@ impl Sessions {
         let mut purchasable: sw_core::hash::HashSet<(i32, i32)> = Default::default();
         let mut tile_purchase_costs = HashMap::default();
         // Many tiles have the same file (the sea's and the moon's).
-        let mut read: HashMap<String, ((bool, Option<u32>), (f32, i32))> = HashMap::default();
+        let mut read: HashMap<String, ((bool, Option<u32>), (f32, i32), Vec<[f64; 3]>)> = HashMap::default();
         self.tile_facts.clear();
+        self.spawn_places.clear();
         // The open sea's have no file and cannot be bought (`+204`, 0).
         for (x, y, name) in tile_files.into_iter().filter(|(_, _, name)| !name.is_empty()) {
-            let ((can_buy, cost), facts) = *read.entry(name).or_insert_with_key(|name| match rom.and_then(|rom| std::fs::read(rom.join(name)).ok()) {
-                Some(bytes) => (tile_purchase_info(&bytes).unwrap_or((false, None)), tile_facts(&bytes)),
-                None => ((true, None), (-6.0, 0)),
+            let &((can_buy, cost), facts, ref spots) = &*read.entry(name).or_insert_with_key(|name| match rom.and_then(|rom| std::fs::read(rom.join(name)).ok()) {
+                Some(bytes) => {
+                    let sold = tile_purchase_info(&bytes).unwrap_or((false, None));
+                    (sold, tile_facts(&bytes), if sold.0 { respawn::spots(&bytes) } else { Vec::new() })
+                }
+                None => ((true, None), (-6.0, 0), Vec::new()),
             });
             if facts != (-6.0, 0) {
                 self.tile_facts.insert((x, y), facts);
@@ -2117,6 +2171,7 @@ impl Sessions {
             }
             let cell = (x, y);
             purchasable.insert(cell);
+            self.add_spawn_places(spots, cell);
             if let Some(cost) = cost {
                 tile_purchase_costs.insert(cell, cost);
             }
@@ -2569,6 +2624,7 @@ impl Sessions {
             map_vehicles: sw_core::hash::HashSet::default(),
             scope: None,
             talking: false,
+            asleep: false,
         };
         let text = format!(
             "{} joined, account {account_id}, dlc {:#x}; {} player(s) online{note}",
@@ -2713,7 +2769,7 @@ impl Sessions {
         }
         // How far the research under way is.
         if let Some(begun) = &self.begun {
-            world.set_research(begun.item());
+            world.set_research(begun.item(self.clock_went));
         }
         // The tiles the server has loaded, in place of the recorded ones.
         let items = match &self.tiles {
@@ -2801,6 +2857,7 @@ impl Sessions {
                 send_event(other, event, &mut self.log);
             }
         }
+        self.woken_by_newcomer(newcomer);
     }
 
     fn request(&mut self, index: usize, request: Request) {
@@ -2949,7 +3006,7 @@ impl Sessions {
             // `strike_lightning` (case 0x43): not gated; the lightning's
             // countdown (`S+452`) is put to 0, nothing is sent.
             Request::Other { type_id: 67, .. } => self.lightning.countdown = 0,
-            Request::Other { type_id: type_id @ (25 | 26 | 30 | 31 | 33 | 34 | 42 | 44 | 49 | 50 | 72 | 73 | 74 | 75 | 97), body } => {
+            Request::Other { type_id: type_id @ (25 | 26 | 30 | 31 | 33 | 34 | 42 | 43 | 44 | 49 | 50 | 71 | 72 | 73 | 74 | 75 | 97), body } => {
                 self.menu(index, type_id, &body);
             }
             // `set_map_state`: the player opened or closed the map. The
@@ -2993,6 +3050,8 @@ impl Sessions {
                 }
             }
             Request::Other { type_id: 29, body } => self.send_home(index, &body),
+            // set_sleep (`session::sleep`).
+            Request::Other { type_id: 51, body } => self.sleep_request(index, body.first().is_some_and(|b| *b != 0)),
             // `damage_raycast`: damage where a ray meets a vehicle
             // (`session::damage`).
             Request::Other { type_id: 99, body } => self.damage_raycast(&body),
@@ -3001,6 +3060,7 @@ impl Sessions {
             Request::Other { type_id: 79, body } => self.collect_fish(index, &body),
             Request::Other { type_id: 7, body } => self.collect_loot(index, &body),
             Request::Other { type_id: 70, body } => self.begin_research(index, &body),
+            Request::Other { type_id: 19, body } if !self.picks_up(&body) => {}
             // sync_tree_velocity: event 173 to who asks (`sub_1406EF370`,
             // case 0x68), nothing when that tree has no body any more.
             Request::Other { type_id: 104, body } => {
@@ -3740,6 +3800,11 @@ impl Sessions {
                 self.info(format!("{label} bought the island at ({}, {})", cell.0, cell.1));
                 None
             }
+            // clear_fow (v1.15.33 `sub_1406EF370` case 0x2B): everybody's
+            // map shows the whole world. Who joins later still finds only
+            // what was discovered: event 72 is made of the tiles' own
+            // record of that, which event 92 does not touch.
+            43 if allowed => Some((everybody(92, &[]), false)),
             // purchase_islands_all has no gate in the original. It sets
             // unlock_all_islands and buys every remaining purchasable tile
             // for free, with event 74 followed by event 98 for each tile.
@@ -3848,6 +3913,24 @@ impl Sessions {
                     self.world.as_ref().and_then(|w| w.recorded(135)).map(|now| (everybody(135, now), false))
                 }
             }
+            // ban_steam_id (v1.15.33 `sub_1406EF370` case 0x47): for admins,
+            // locked menu or not. Whoever plays under that account is
+            // disconnected, an admin of the list too; with the flag the
+            // account also goes on the list of the banned.
+            71 => {
+                let Some(account) = body.get(..8).map(|b| u64::from_le_bytes(b.try_into().expect("8"))) else { return };
+                if who.is_some_and(|index| !self.peers[index].is_admin) {
+                    return;
+                }
+                let of_account = |p: &&Peer| p.state == PeerState::Loaded && p.account_id == account;
+                self.kicks.extend(self.peers.iter().filter(of_account).map(|p| p.peer_id));
+                let ban = body.get(8).is_some_and(|b| *b != 0);
+                if ban {
+                    self.access_changes.push(AccessChange::Ban(account));
+                }
+                self.info(format!("{label} {} account {account}", if ban { "banned" } else { "kicked" }));
+                None
+            }
             73 | 74 if allowed => {
                 self.sky.request(type_id, body);
                 Some((everybody(if type_id == 73 { 136 } else { 137 }, body), false))
@@ -3860,7 +3943,11 @@ impl Sessions {
                 }
                 Some((everybody(139, body), false))
             }
-            97 => Some((everybody(159, body), false)),
+            // clean_radiation (0x1406EF370 case 0x61).
+            97 => {
+                self.contamination.clear();
+                Some((everybody(159, body), false))
+            }
             _ => {
                 self.unhandled(&label, type_id, body);
                 None
@@ -3879,10 +3966,9 @@ impl Sessions {
     /// (`sub_140451B20`, no Lua callback), its object is put there and its
     /// entity moved there (`sub_1403EBC50`); then the player is told with
     /// event 94 and the others with 85 ([`Sessions::tell_moved`]). The
-    /// entity's relayed places stay as they were, and so does what the
-    /// client last reported (`+0x00`, `+0x30`): the host's copy goes back
-    /// toward that place on the next tick and stays there until the
-    /// client's reports are taken again, 60 ticks on (the original's).
+    /// entity's relayed places stay as they were: the host's copy goes back
+    /// toward the last of them until the peer's place, now the new one, is
+    /// relayed again (within ten ticks).
     fn move_player(&mut self, index: usize, position: [f64; 3], flag: u8) {
         let label = self.peers[index].label();
         if let Some(id) = self.peers[index].character.as_ref().map(|c| c.id as u32) {
@@ -3897,9 +3983,8 @@ impl Sessions {
 
     /// What fast travel and `teleport_vehicle` do to the player's peer
     /// (`sub_140698FF0` 0x14069AED1, `sub_140602A30` 0x140602f1c): the
-    /// object of its character put there, `+0x38 = 60` (its client's
-    /// reports not taken for 60 ticks), `+0x18` that place; event 94
-    /// `fast_travel` (the place and a flag) to the player and 85
+    /// object of its character and its peer put there ([`Peer::put_at`]);
+    /// event 94 `fast_travel` (the place and a flag) to the player and 85
     /// `teleport_player` (its id, the same) to the others.
     fn tell_moved(&mut self, index: usize, position: [f64; 3], flag: u8) {
         let sender = self.peers[index].peer_id;
@@ -3909,8 +3994,7 @@ impl Sessions {
             p.events.push(if p.peer_id == sender { PoolItem { type_id: 94, body: body.clone() } } else { others.clone() });
         }
         let p = &mut self.peers[index];
-        p.world_at = Some(position);
-        p.hold_off_ticks = RESPAWN_HOLD_OFF_TICKS;
+        p.put_at(position);
         if let Some(character) = &mut p.character {
             character.transform[12..15].copy_from_slice(&position);
         }
@@ -4597,6 +4681,8 @@ mod tests {
     use crate::handshake::tests::{good_handshake, AnyTicket, OneTicket};
     use sw_proto::{ClientRequest, FailReason, Requests};
 
+    mod struck;
+
     fn packet(msgs: &[Message]) -> Vec<u8> {
         sw_proto::encode(msgs).unwrap()
     }
@@ -5239,6 +5325,9 @@ mod tests {
         join(&mut s, &cfg, 5, 42);
         tick(&mut s, &cfg, 5, 42, &[Message::SetLoaded, request(5, vec![])]);
         assert_eq!(s.peer(5).unwrap().character().unwrap().position(), [5.0, 24.0, -7.0], "at the start tile's marker");
+        // Who respawns stands there too, wherever he was.
+        assert_eq!(s.owned.len(), 1);
+        assert_eq!(s.respawn_place([700.0, 3.0, 900.0]), Some([5.0, 24.0, -7.0]));
         let mut told = Vec::new();
         for _ in 0..200 {
             for out in tick(&mut s, &cfg, 5, 42, &[request(5, vec![])]) {
@@ -5540,7 +5629,7 @@ mod tests {
         let to_alice = out.iter().find(|o| o.peer_id == 1).unwrap();
         let [Message::Update(u)] = &to_alice.messages[..] else { panic!("got {:?}", to_alice.messages) };
         let events = event_list(u);
-        assert_eq!(events.len(), 3);
+        assert_eq!((events.len(), &events[3]), (4, &Event::SetSleep { on: false }));
         assert_eq!(
             events[0],
             Event::PlayerConnected { peer_id: 2, name: b"bob".to_vec(), flag_28: false, is_admin: true, is_auth: true }
@@ -5648,7 +5737,7 @@ mod tests {
         let to_bob = out.iter().find(|o| o.peer_id == 2).unwrap();
         let [Message::Update(u)] = &to_bob.messages[..] else { panic!("got {:?}", to_bob.messages) };
         let events = event_list(u);
-        let [Event::PlayerConnected { peer_id: 7, .. }, Event::AddHudNotification { .. }, Event::SpawnPlayer { peer_id: 7, object_id: 3133, data }] =
+        let [Event::PlayerConnected { peer_id: 7, .. }, Event::AddHudNotification { .. }, Event::SpawnPlayer { peer_id: 7, object_id: 3133, data }, Event::SetSleep { on: false }] =
             &events[..]
         else {
             panic!("got {events:?}")
@@ -7024,6 +7113,32 @@ mod tests {
     }
 
     #[test]
+    fn everybody_is_warned_of_a_heavy_vehicle_before_it_is_told() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_definitions(definitions());
+        let spawn = sw_proto::RequestSpawnVehicle {
+            transform: Transform { pos: [-27.75, 1.5, -4.25], ..Transform::default() },
+            blob_90: sw_proto::pack::pack(&raft()),
+            str_b0: b"edit1".to_vec(),
+            str_c0: b"Raft".to_vec(),
+            ..Default::default()
+        };
+        tick(&mut s, &cfg, 2, 43, &[Message::RequestSpawnVehicle(spawn)]);
+        s.world.as_mut().unwrap().unloaded_mut()[0].definition.lights = 51;
+        let mut out = tick(&mut s, &cfg, 2, 43, &[]);
+        out.extend(tick(&mut s, &cfg, 2, 43, &[]));
+        let warning = Event::AddHudNotification {
+            title: b"WARNING".to_vec(),
+            text: b"Performance Warning: A vehicle has loaded that contains a large number of lights.".to_vec(),
+            kind: 7,
+        };
+        for peer in [1, 2] {
+            let told: Vec<Event> = all_events(&out, peer).into_iter().filter(|e| matches!(e, Event::AddHudNotification { .. } | Event::AddVehicle(_))).collect();
+            assert!(matches!(&told[..], [first, Event::AddVehicle(_)] if *first == warning), "peer {peer} got {told:?}");
+        }
+    }
+
+    #[test]
     fn a_vehicle_is_spawned_from_a_workbench() {
         let (mut s, cfg) = two_in_the_world();
         s.set_definitions(definitions());
@@ -7469,10 +7584,75 @@ mod tests {
             let out = tick(&mut s, &cfg, 2, 43, &[menu(request, body.clone())]);
             assert_eq!((of_type(&out, 1, event), of_type(&out, 2, event)), (vec![body.clone()], vec![body]), "request {request}");
         }
+        // The map cleared for everybody; who joins later is told of the
+        // tiles discovered, no more than before.
+        let before = s.world().unwrap().recorded(72).map(<[u8]>::to_vec);
+        let out = tick(&mut s, &cfg, 2, 43, &[menu(43, vec![])]);
+        assert_eq!((of_type(&out, 1, 92), of_type(&out, 2, 92)), (vec![vec![]], vec![vec![]]));
+        assert_eq!(s.world().unwrap().recorded(72).map(<[u8]>::to_vec), before);
         // With the menu locked, somebody who is not an admin changes nothing.
         s.menu_locked = true;
-        let out = tick(&mut s, &cfg, 2, 43, &[menu(44, vec![0]), menu(30, vec![1, 0, 0, 0])]);
-        assert!(of_type(&out, 1, 93).is_empty() && of_type(&out, 1, 87).is_empty());
+        let out = tick(&mut s, &cfg, 2, 43, &[menu(44, vec![0]), menu(30, vec![1, 0, 0, 0]), menu(43, vec![])]);
+        assert!(of_type(&out, 1, 93).is_empty() && of_type(&out, 1, 87).is_empty() && of_type(&out, 1, 92).is_empty());
+    }
+
+    /// Request 71: an admin kicks an account, or bans it; nobody else does,
+    /// the menu locked or not.
+    #[test]
+    fn an_admin_bans_an_account_from_the_menu() {
+        let (mut s, cfg) = two_in_the_world();
+        let ban = |peer: PeerId, account: u64, on: u8| request(peer, vec![Request::Other { type_id: 71, body: [&account.to_le_bytes()[..], &[on]].concat() }]);
+        for p in &mut s.peers {
+            p.is_admin = p.peer_id == 1;
+        }
+        tick(&mut s, &cfg, 2, 43, &[ban(2, 42, 1)]);
+        assert!(s.take_kicks().is_empty() && s.take_access_changes().is_empty());
+        // Without the flag he is only disconnected.
+        tick(&mut s, &cfg, 1, 42, &[ban(1, 43, 0)]);
+        assert_eq!((s.take_kicks(), s.take_access_changes()), (vec![2], vec![]));
+        tick(&mut s, &cfg, 1, 42, &[ban(1, 43, 1)]);
+        assert_eq!((s.take_kicks(), s.take_access_changes()), (vec![2], vec![AccessChange::Ban(43)]));
+        // One who is not here can be banned too.
+        tick(&mut s, &cfg, 1, 42, &[ban(1, 77, 1)]);
+        assert_eq!((s.take_kicks(), s.take_access_changes()), (vec![], vec![AccessChange::Ban(77)]));
+        assert_eq!(s.counters.unhandled_requests, 0);
+    }
+
+    /// The contaminated places are the world's (`env_data/fallout_data`):
+    /// taken from event 65's first blob, told in it to who joins, kept by
+    /// the save, and gone with the menu's clean_radiation (request 97) as
+    /// with an addon's.
+    #[test]
+    fn the_contaminated_places_are_told_kept_and_cleaned() {
+        let place = |amount: f32| sw_core::hazards::Contamination { at: [10.0, 0.0, -20.0], radius: 200.0, amount };
+        let first = |spots: &[sw_core::hazards::Contamination]| sw_core::hazards::write_blob(&[0; 6], spots).unwrap();
+        let env = |blob: Vec<u8>| Event::LoadEnvState { blobs: [blob, vec![], vec![], vec![], vec![], vec![]] }.to_item().unwrap();
+        let read = |body: &[u8]| {
+            let Some(Event::LoadEnvState { blobs }) = Event::decode_body(65, &mut sw_proto::Reader::new(body)) else { panic!() };
+            sw_core::hazards::read_blob(&blobs[0]).unwrap()
+        };
+        let mut world = crate::world::tests::sample();
+        world.replace_or_add_recorded(env(first(&[place(2.0)])));
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(world);
+        assert_eq!(s.contamination, [place(2.0)]);
+        s.contamination[0].amount = 3.0;
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let kept = |s: &Sessions| read(&s.world_to_keep(None, &[]).unwrap().events.iter().find(|e| e.type_id == 65).unwrap().body);
+        assert_eq!(kept(&s), [place(3.0)]);
+        let world_for = |s: &mut Sessions, id: PeerId, name: &str| {
+            let mut out = tick(s, &cfg, id, 41 + u64::from(id), &[named(name)]);
+            out.extend(tick(s, &cfg, id, 41 + u64::from(id), &[Message::SetLoaded]));
+            let updates = out.iter().filter(|o| o.peer_id == id).flat_map(|o| &o.messages).filter_map(|m| if let Message::Update(u) = m { Some(&u.events) } else { None });
+            let items = updates.flat_map(|events| if let Pool::Items(items) = events { items.clone() } else { Vec::new() });
+            items.filter(|i| i.type_id == 65).map(|i| i.body).collect::<Vec<_>>()
+        };
+        assert_eq!(world_for(&mut s, 2, "bob").iter().map(|b| read(b)).collect::<Vec<_>>(), [[place(3.0)]]);
+        tick(&mut s, &cfg, 2, 43, &[menu(97, vec![])]);
+        assert!(s.contamination.is_empty() && kept(&s).is_empty());
+        assert_eq!(world_for(&mut s, 3, "carol").iter().map(|b| read(b)).collect::<Vec<_>>(), [Vec::new()]);
     }
 
     /// A menu on a live server (2026-11-22 00:36, request 72):
@@ -8189,7 +8369,7 @@ mod tests {
 
     /// Voice chat: a voice packet from a player in the world goes to
     /// everybody in the game, the talker too, as event 2 with the voice
-    /// as it came, the talker, 15 m and where it comes from relative to
+    /// as it came, the talker, 45 m and where it comes from relative to
     /// each; it is not logged. The talking flag goes to the character.
     #[test]
     fn a_voice_packet_reaches_everybody_from_where_the_talker_is() {
@@ -8210,7 +8390,7 @@ mod tests {
                     str_20: Vec::new(),
                     dword_30: 7,
                     peer_id: 2,
-                    range: 15.0,
+                    range: 45.0,
                     offset,
                     float_48: 0.0,
                     through_speaker: false
@@ -8311,9 +8491,9 @@ mod tests {
     /// her client gives her place in its body (and a world place 3 km off,
     /// stale): the streamer measures through the body (peer `+64`), so the
     /// raft stays loaded whatever Bob's travels near and away. She travels
-    /// off: while her client still names the raft (60 ticks not taken) it
-    /// stays; once she reports from there it is let go within a pass. She
-    /// travels back: it is announced to both again.
+    /// off: she is in no body from then on (`sub_1401C1290`), whatever her
+    /// client says for the next 60 ticks, and the raft is let go within a
+    /// pass. She travels back: it is announced to both again.
     #[test]
     fn a_players_vehicle_stays_under_her_while_two_players_far_apart_travel() {
         let (mut s, cfg) = two_in_the_world();
@@ -8365,11 +8545,11 @@ mod tests {
         // Alice travels 6 km off; her client names the raft for a while.
         let alice_far = [home[0], home[1], home[2] - 6000.0];
         tick(&mut s, &cfg, 1, 42, &[travel(1, alice_far)]);
+        assert_eq!(s.peer(1).unwrap().transform, Some(PeerTransform { position: alice_far, parent_ids: [0, 0] }));
         for _ in 0..59 {
             gone += removed(&tick(&mut s, &cfg, 1, 42, &[on_raft.clone()]));
+            assert_eq!(s.peer(1).unwrap().view, Some(alice_far));
         }
-        assert_eq!(gone, 0);
-        assert!(loaded(&s));
         for _ in 0..125 {
             gone += removed(&tick(&mut s, &cfg, 1, 42, &[report(1, alice_far)]));
         }
@@ -8844,7 +9024,7 @@ mod tests {
                 run(&mut s, &[], &mut told);
             }
             let character = s.peer(2).unwrap().character().unwrap().id as u32;
-            assert_eq!(s.physics.as_ref().unwrap().character_position(character), Some(at_base), "the host's copy goes back to the last place relayed");
+            assert_eq!(s.physics.as_ref().unwrap().character_position(character), Some(base), "the place relayed is the new one, though his client reports nothing yet");
             // By the workbench (where a live server's drone stood), a
             // metre up.
             let pad = [-8075.6, 16.7, 11131.6];
@@ -8890,19 +9070,21 @@ mod tests {
             }
             assert_eq!(s.physics.as_ref().unwrap().character_position(character), Some(base));
             assert!(s.tiles.as_ref().unwrap().is_active(-8, 11));
-            // Respawned: at the spawn point for the streamer on the next
-            // tick, the host's copy there at once; its client, there too,
-            // is heard again after the hold-off.
+            // Respawned: at the place the base's tile marks (`session::
+            // respawn`) for the streamer on the next tick, the host's copy
+            // there at once; its client, there too, is heard again after
+            // the hold-off.
+            let home = [-56.565155, 24.946033, -0.520383];
             told.clear();
             run(&mut s, &[request(2, vec![Request::RespawnPlayer])], &mut told);
-            assert_eq!(s.physics.as_ref().unwrap().character_position(character), Some(at_base));
+            assert_eq!(s.physics.as_ref().unwrap().character_position(character), Some(home));
             for _ in 0..100 {
-                let there = Request::SetAuthoritativeTransform { position: at_base, vec_28: at_base, parent_ids: [0, 0] };
+                let there = Request::SetAuthoritativeTransform { position: home, vec_28: home, parent_ids: [0, 0] };
                 run(&mut s, &[request(2, vec![there])], &mut told);
             }
-            assert_eq!(s.peer(2).unwrap().view, Some(at_base));
+            assert_eq!(s.peer(2).unwrap().view, Some(home));
             let copy = s.physics.as_ref().unwrap().character_position(character).unwrap();
-            assert!((0..3).all(|k| (copy[k] - at_base[k]).abs() < 1e-6), "{copy:?}");
+            assert!((0..3).all(|k| (copy[k] - home[k]).abs() < 1e-6), "{copy:?}");
             assert!(told.iter().any(|e| matches!(e, Event::AddTile { x: 0, y: 0, .. })));
         });
     }

@@ -5,9 +5,9 @@
 //! record, the talker too, as event 2 `voice_message` (`sub_14015D180`):
 //! the voice as it came, the talker, how far it carries and where it
 //! comes from relative to the listener. It is heard directly, with a
-//! range of 15 m, or through the speaker that carries the talker loudest
-//! to that listener (`clamp01(1 - d / speaker range)`), when that one is
-//! louder than the direct voice (`clamp01(1 - d / 15)`).
+//! range of 45 m (15 m before v1.15.33), or through the speaker that
+//! carries the talker loudest to that listener (`clamp01(1 - d / speaker range)`), when that one is
+//! louder than the direct voice (`clamp01(1 - d / 45)`).
 //!
 //! The speakers are the audio sinks of the game's list at `game+835368`
 //! (made by `sub_1402225D0`: the vehicles' speakers and the handheld
@@ -18,9 +18,10 @@
 
 use super::*;
 
-/// The direct voice's range, m (`sub_140698FF0` case 3: `1 - d / 15.0`,
-/// and the float `0x41700000` given to `sub_14015D180`).
-pub(super) const VOICE_RANGE: f32 = 15.0;
+/// The direct voice's range, m (v1.15.33 `sub_1406EF370` case 3:
+/// `1 - d / 45.0`, and the float `0x42340000` given to `sub_1401AD9A0`;
+/// 15 in v1.15.26).
+pub(super) const VOICE_RANGE: f32 = 45.0;
 
 /// One audio sink of `game+835368` (`sub_1402225D0`, 0x30 bytes).
 #[derive(Debug, Clone, PartialEq)]
@@ -76,9 +77,9 @@ fn clamp01(v: f64) -> f64 {
 /// listener hears the voice through one, so every later listener hears
 /// it from there (kept: the original's).
 pub fn route(from: &mut [f64; 3], talker: u16, listener: u16, at: [f64; 3], sinks: &[VoiceSink]) -> Heard {
-    // The direct voice: (float)d, (float)(d / 15.0), 1.0 - that in f64.
+    // The direct voice: (float)d, (float)(d / 45.0), 1.0 - that in f64.
     let d = distance(*from, at) as f32;
-    let direct = clamp01(1.0 - f64::from((f64::from(d) / 15.0) as f32));
+    let direct = clamp01(1.0 - f64::from((f64::from(d) / f64::from(VOICE_RANGE)) as f32));
     // The loudest sink that carries the talker.
     let mut best: Option<usize> = None;
     let mut loudest = 0.0f32;
@@ -159,18 +160,18 @@ mod tests {
         VoiceSink { peers: peers.to_vec(), range, noise: 0.25, position, only }
     }
 
-    /// Without speakers a voice carries 15 m and comes from where the
+    /// Without speakers a voice carries 45 m and comes from where the
     /// talker is, to the talker himself too.
     #[test]
     fn a_voice_is_heard_directly_from_where_the_talker_is() {
         let mut from = [10.0, 2.0, -5.0];
         let heard = route(&mut from, 1, 2, [13.0, 2.0, -1.0], &[]);
-        assert_eq!(heard, Heard { range: 15.0, offset: [-3.0, 0.0, -4.0], float_48: 0.0, through_speaker: false });
+        assert_eq!(heard, Heard { range: 45.0, offset: [-3.0, 0.0, -4.0], float_48: 0.0, through_speaker: false });
         let own = route(&mut from, 1, 1, [10.0, 2.0, -5.0], &[]);
         assert_eq!(own.offset, [0.0; 3]);
         // However far: the range is the client's to apply.
         let far = route(&mut from, 1, 3, [1010.0, 2.0, -5.0], &[]);
-        assert_eq!((far.range, far.offset), (15.0, [-1000.0, 0.0, 0.0]));
+        assert_eq!((far.range, far.offset), (45.0, [-1000.0, 0.0, 0.0]));
     }
 
     /// A speaker that carries the talker louder than his own voice is
@@ -181,7 +182,7 @@ mod tests {
     fn a_louder_speaker_carries_the_voice_from_its_place() {
         let speakers = [sink(&[1], 100.0, [500.0, 0.0, 0.0], -1), sink(&[1], 100.0, [-500.0, 0.0, 0.0], 3)];
         let mut from = [0.0, 0.0, 0.0];
-        // 40 m from the talker (silent directly), 10 m from the speaker.
+        // Far from the talker (silent directly), 10 m from the speaker.
         let heard = route(&mut from, 1, 2, [490.0, 0.0, 0.0], &speakers);
         assert_eq!(heard, Heard { range: 100.0, offset: [10.0, 0.0, 0.0], float_48: 0.75, through_speaker: true });
         assert_eq!(from, [500.0, 0.0, 0.0]);
@@ -189,7 +190,7 @@ mod tests {
         // it as a plain voice from there.
         let mut from = [0.0, 0.0, 0.0];
         let other = route(&mut from, 1, 4, [-495.0, 0.0, 0.0], &speakers);
-        assert_eq!(other, Heard { range: 15.0, offset: [-5.0, 0.0, 0.0], float_48: 0.0, through_speaker: false });
+        assert_eq!(other, Heard { range: 45.0, offset: [-5.0, 0.0, 0.0], float_48: 0.0, through_speaker: false });
         let three = route(&mut from, 1, 3, [-495.0, 0.0, 0.0], &speakers);
         assert!(three.through_speaker);
         // A speaker that does not carry the talker counts for nothing;

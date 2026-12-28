@@ -21,7 +21,7 @@ fn vitals_mut(object: &mut Object) -> Option<&mut Vitals> {
 }
 
 /// The 4x4 of a move by `d` (identity, translation `d`), as events 181
-/// and 183 carry it.
+/// and 182 carry it.
 fn offset_body(id: u32, d: [f64; 3]) -> Vec<u8> {
     let mut m = [0.0f64; 16];
     m[0] = 1.0;
@@ -296,7 +296,7 @@ impl Sessions {
             self.streamer.to_sit.push(id);
         }
         self.add_loose(object);
-        self.addon_event("onObjectLoad", vec![sw_script::addon::Arg::Int(i64::from(id))]);
+        self.addon_queue("onObjectLoad", vec![sw_script::addon::Arg::Int(i64::from(id))]);
     }
 
     /// An object let go (0x1404E6700 ..): every peer but the host told it
@@ -333,7 +333,7 @@ impl Sessions {
         } else {
             self.streamer.away.push(object);
         }
-        self.addon_event("onObjectUnload", vec![sw_script::addon::Arg::Int(i64::from(object_id))]);
+        self.addon_queue("onObjectUnload", vec![sw_script::addon::Arg::Int(i64::from(object_id))]);
     }
 
     /// An object made where the streamer finds it (`sub_140452B50` and its
@@ -370,17 +370,22 @@ impl Sessions {
         };
         let [x, y, z] = vehicle.transform.pos;
         let name = vehicle.name.clone();
+        let notices = super::load_notices::load_notices(&vehicle.definition);
         let text = format!(
             "vehicle {vehicle_id} ({name:?}) loaded at ({x:.1}, {y:.1}, {z:.1}){}",
             if reloaded { ", as it was let go" } else if first { " as spawned" } else { "" }
         );
+        // What is wrong with it, before the vehicle itself (0x140538AF0:1826).
+        for notice in &notices {
+            self.tell_everyone(notice);
+        }
         // To every peer but the host: event 43, then event 98 with the
         // money (`sub_1404E45B0` 0x1404E6457 ..; `sub_140538AF0` of
         // v1.15.33), which the load may have paid for ammunition out of.
         self.tell_everyone(&added);
         self.tell_everyone(&Event::SetCurrency { dword_10: self.money, dword_14: self.research });
         self.info(text);
-        self.addon_event("onVehicleLoad", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
+        self.addon_queue("onVehicleLoad", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
     }
 
     /// A vehicle let go (`sub_1404E45B0`, 0x1404E6860 ..; or at once for
@@ -418,7 +423,7 @@ impl Sessions {
         self.fresh_from_document(vehicle_id);
         self.tell_everyone(&Event::RemoveVehicle { vehicle_id });
         self.info(format!("vehicle {vehicle_id} ({name:?}) let go at ({x:.1}, {y:.1}, {z:.1})"));
-        self.addon_event("onVehicleUnload", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
+        self.addon_queue("onVehicleUnload", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
         if discard {
             // Not loaded now: no second event 44.
             self.despawn_vehicle(vehicle_id);
@@ -497,9 +502,13 @@ impl Sessions {
                 let c = p.character.as_mut().expect("found");
                 shift(&mut c.transform);
                 let at = c.position();
+                // v1.15.33 `sub_140538AF0` lines 2320-2326: and what the
+                // client reports is not taken for 60 ticks, it is still of
+                // the old place.
                 for place in [&mut p.world_at, &mut p.view].into_iter().flatten() {
                     (0..3).for_each(|k| place[k] += d[k]);
                 }
+                p.hold_off_ticks = RESPAWN_HOLD_OFF_TICKS;
                 if let Some(physics) = &mut self.physics {
                     physics.teleport_character(id, at);
                 }
@@ -517,8 +526,11 @@ impl Sessions {
             vehicle.circles = None;
             vehicle.poses.clear();
             if let Some(physics) = &mut self.physics {
+                // Its bodies are not made anew: it stays as old as it was.
+                let age = physics.age(id);
                 physics.remove(id);
                 physics.add(vehicle);
+                physics.set_age(id, age);
             }
             vehicle.streamed.saved = None;
             self.tell_everyone_item(&PoolItem { type_id: 181, body: offset_body(id, d) });
@@ -544,5 +556,42 @@ impl Sessions {
         }
         let v = world.unloaded().iter().find(|v| v.id == vehicle_id)?;
         Some((v.streamed.loading.is_some(), false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::players::tests::{request, tick, two_in_the_world};
+    use super::*;
+
+    /// A player pushed out of the middle of a space world is at the new
+    /// place, and stays there though his client's reports on the way are
+    /// still of the old one.
+    #[test]
+    fn a_player_moved_with_a_batch_is_not_put_back_by_late_reports() {
+        let (mut s, cfg) = two_in_the_world();
+        let report = |at: [f64; 3]| request(2, vec![Request::SetAuthoritativeTransform { position: at, vec_28: at, parent_ids: [0, 0] }]);
+        let at = |s: &Sessions| {
+            let p = s.peer(2).unwrap();
+            (p.world_at.unwrap(), p.character().unwrap().position())
+        };
+        // 25 km from the middle: pushed 40 km, out of the ring.
+        let (here, there) = ([100_000.0, 153_000.0, 5.0], [100_000.0, 193_000.0, 5.0]);
+        tick(&mut s, &cfg, 2, 43, &[report(here)]);
+        let mut waited = 0;
+        while at(&s) == (here, here) {
+            waited += 1;
+            assert!(waited < 200, "not moved");
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        assert_eq!(at(&s), (there, there));
+        tick(&mut s, &cfg, 2, 43, &[report(here)]);
+        assert_eq!(at(&s), (there, there));
+        for _ in 0..60 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        let on = [100_000.0, 193_001.0, 5.0];
+        tick(&mut s, &cfg, 2, 43, &[report(on)]);
+        assert_eq!(at(&s), (on, on));
     }
 }

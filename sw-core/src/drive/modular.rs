@@ -195,9 +195,8 @@ pub struct Engines {
     /// The fluids of the parts and groups ([`Fluid`]).
     pub fluid: Fluid,
     /// The parts (in [`Engines::modules`]' order) that the last step C
-    /// put on the vehicle's damage list (`sub_1402396A0`, the list
-    /// `sub_1403AAAE0` hands to vt+864); what the original does with
-    /// that list is not ported.
+    /// put on the list of what catches fire (`sub_1402396A0`, the list
+    /// `sub_1403AAAE0` hands to vt+864), which the logic sets alight.
     pub queued: Vec<u32>,
 }
 
@@ -697,7 +696,8 @@ impl Engines {
             // (`Eg+592 |= powered`) is not used here [?]; the pump's fluid
             // (`sub_1402027B0`) is the fluids'.
             STARTER if has_e => {
-                let (on, slot) = (bools[m.bool_in as usize], m.electric);
+                // Damaged, it is as let go (`sub_1403AFE50`, line 607).
+                let (on, slot) = (bools[m.bool_in as usize] && m.damage == 0, m.electric);
                 starter(&mut self.e[m.e as usize], &mut m, on, &mut Tap { grid: power, slot });
             }
             ALTERNATOR if has_e => {
@@ -707,16 +707,18 @@ impl Engines {
                 // `fminf(0.25, |own| / 560)` of its speed made into
                 // `((((mag * F) * 0.1) * 0.1) * |own|) * k`, added only when
                 // above 0.
-                let (charge, own) = super::power::generate(m.scale, m.own, false);
+                // Damaged, it takes its share of the speed and makes
+                // nothing (`sub_1403AFE50`, line 559).
+                let (charge, own) = super::power::generate(m.scale, m.own, m.damage != 0);
                 m.own = own;
                 if charge > 0.0 {
                     power.add(m.electric, charge);
                 }
             }
             // The pump pushes with its own speed (0x14035CBC9); without a
-            // crank group, one way with no head (UNVERIFIED: the head of
-            // that call, 0x14035CC17, was not pinned).
-            PUMP if has_e => {
+            // crank group, or damaged, one way with no head, and its speed
+            // stays (`sub_1403AFE50`, lines 579..601).
+            PUMP if has_e && m.damage == 0 => {
                 couple(&mut self.e[m.e as usize], &mut m.own, m.inertia, super::bounded(float_in, 0.0, 1.0));
                 if let Some([s0, s1]) = fluid {
                     pass(&mut pipes, s0, s1, m.own, true);
@@ -1389,6 +1391,36 @@ mod tests {
         let mut own = 0.0;
         couple(&mut e, &mut own, 0.5, 1.0);
         assert!(own > 17.0 && e.rps < 20.0, "{own} {}", e.rps);
+    }
+
+    /// `sub_1403AFE50` (v1.15.33): a damaged starter does not turn the
+    /// engine, a damaged alternator takes its speed and charges nothing, a
+    /// damaged pump is no longer driven.
+    #[test]
+    fn a_damaged_starter_alternator_and_pump_do_nothing_for_the_engine() {
+        for damage in [0, 1] {
+            let (e, m) = e1();
+            let mut engines = Engines { e: vec![e], m: vec![m], ..Engines::default() };
+            let alternator = Module { kind: ALTERNATOR, scale: 0.05, own: 20.0, ..starter_module() };
+            let pump = Module { kind: PUMP, own: 3.0, ..starter_module() };
+            engines.modules = vec![starter_module(), alternator, pump];
+            let mut power = Grid::default();
+            let (battery, wire) = (power.add_slot(true, 0.0, 100.0), power.add_slot(false, 0.0, 0.0));
+            power.wire(&[(battery, wire)]);
+            power.infinite = true;
+            engines.modules[1].electric = wire;
+            for module in &mut engines.modules {
+                module.damage = damage;
+            }
+            power.begin();
+            for i in 0..3 {
+                engines.tick(i, &[true], &mut [0.0], &mut [Composite::default()], &mut Net::default(), &mut power);
+            }
+            let [starter, alternator, pump] = [0, 1, 2].map(|i| engines.modules[i].own);
+            let charge = power.store(battery).unwrap().charge;
+            assert_eq!((starter > 0.0, charge > 0.0, pump != 3.0), (damage == 0, damage == 0, damage == 0), "{damage}: {starter} {charge} {pump}");
+            assert!(alternator < 20.0, "it turns slower either way");
+        }
     }
 
     #[test]

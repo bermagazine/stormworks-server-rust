@@ -1723,16 +1723,25 @@ pub(super) fn mouths(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinit
     found
 }
 
-/// Class-16 type-53 temperature probe's compartment link in
-/// sub_1402D5EC0. The original uses definition +312..320, the same
-/// mirrored/turned sample cell as the other types in its bitset (47, 59).
+/// The compartment link of the class-16 types 47 (player sensor), 53
+/// (temperature probe) and 59 (radiation detector) in sub_1402D5EC0
+/// (0x14032A1F0 of v1.15.33), from the definition's sample cell
+/// +312..320, mirrored and turned. With them the parts that feel the
+/// temperature of their compartment, linked by the generator (v1.15.33
+/// 0x1403EC5A0): the steam parts by the same cell (vt+416, `comp+440`), the
+/// class-5 engines by the one over them (vt+168, `comp+1000`).
 pub(super) fn temperature_probes(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], inside: &[(Cell, u32)]) -> Vec<(u32, u32)> {
     let mut linked = Vec::new();
     for (index, (component, kind)) in components.iter().zip(kinds).enumerate() {
-        if kind.class != crate::logic::gate::CLASS_GATE || kind.logic_gate_type != 53 || !is_turn(&component.rotation) {
+        let sample = match kind.class {
+            crate::logic::gate::CLASS_GATE if matches!(kind.logic_gate_type, 47 | 53 | 59) => kind.drive.compartment_sample_pos.map(|v| v as i32),
+            crate::steam::CLASS_STEAM => kind.drive.compartment_sample_pos.map(|v| v as i32),
+            crate::drive::attributes::CLASS_ENGINE => [0, 1, 0],
+            _ => continue,
+        };
+        if !is_turn(&component.rotation) {
             continue;
         }
-        let sample = kind.drive.compartment_sample_pos.map(|v| v as i32);
         if let Some(volume) = volume_at(inside, component.place(sample)) {
             linked.push((index as u32, volume));
         }

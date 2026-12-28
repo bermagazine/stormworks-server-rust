@@ -65,6 +65,8 @@ use sw_core::space::{BodyId, CharacterBodies};
 
 use super::{Physics, Vehicle};
 
+pub(in crate::physics) mod persons;
+
 /// A place as event 11 gives it: in the world, or in a body of a vehicle.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Place {
@@ -90,6 +92,8 @@ pub(crate) struct SeatAt {
     pub front: [f32; 3],
     pub up: [f32; 3],
     pub render: [f32; 3],
+    /// `seat_camera`.
+    pub camera: [f32; 3],
     /// Its `seat_pose`; 4 is the harness.
     pub pose: u32,
 }
@@ -116,6 +120,7 @@ pub(crate) fn seat_at_of(vehicle: &Vehicle, body: u32, voxel: [i32; 3], catalog:
         front: def.seat_front,
         up: def.seat_up,
         render: def.seat_render,
+        camera: def.seat_camera,
         pose: def.seat_pose,
     })
 }
@@ -173,6 +178,8 @@ struct Entity {
     /// `sub_1403E1700`); what its player holds down.
     afloat: bool,
     keys: Keys,
+    /// What its bodies weigh to a radar.
+    weight: persons::Weight,
 }
 
 /// What the session knows of a character with a live entity.
@@ -446,6 +453,7 @@ impl Physics {
                     // Got up (`sub_14044A400`): the seat's constraint goes.
                     if e.seated {
                         self.space.unseat_character(e.bodies);
+                        e.weight.got_up();
                     }
                     e.seat_render = None;
                     e.seat = None;
@@ -488,6 +496,7 @@ impl Physics {
                 flow: [0.0; 3],
                 afloat: true,
                 keys: l.keys,
+                weight: Default::default(),
             };
             // sub_1403EE2A0, before the facing is set: the facing of
             // nothing, the clips not bound (animation 0 at 0).
@@ -806,6 +815,7 @@ impl Physics {
         e.velocity_before = e.velocity;
         e.velocity = v;
         let (walk, walking) = e.walk(grounded);
+        e.weight.tick(grounded && !e.seated && !e.dead && e.keys.buttons & 0x50 == 0x10);
         let look = look_matrix(e.look);
         let mut facing = e.facing;
         let mut backward = false;
@@ -1398,6 +1408,7 @@ mod tests {
                 front: [0.0, 0.0, 1.0],
                 up: [0.0, 1.0, 0.0],
                 render: [0.0, -0.85, -0.22],
+                camera: [0.0; 3],
                 pose: 0,
             };
             physics.seat_character(&vehicles, 3, &seat);

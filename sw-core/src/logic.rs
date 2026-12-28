@@ -42,6 +42,7 @@
 pub mod burning;
 pub mod connector;
 mod damaged;
+mod flicker;
 pub mod flooding;
 pub mod gate;
 pub mod hook;
@@ -391,6 +392,14 @@ pub struct Logic {
     seats: HashMap<(u32, [i32; 3]), u32>,
     /// The connectors (class 17), each of a part.
     connectors: Vec<connector::Connector>,
+    /// The laser point sensors, by gate and body, and the links from
+    /// them: they look once every vehicle has ticked ([`Logic::look_late`]).
+    laser_points: Vec<(u32, u32)>,
+    laser_links: Vec<(u32, u32)>,
+    /// Whether a radio is among its signals.
+    radios: bool,
+    /// Whether a heater, a firebox or a furnace is in it.
+    stoves: bool,
     /// Links whose ends were not both found.
     pub loose_links: usize,
     /// Those links themselves.
@@ -399,6 +408,8 @@ pub struct Logic {
     /// the world.
     radars: bool,
     looks: bool,
+    /// Whether a player sensor is among its gates.
+    counts_people: bool,
     /// Radios, advanced radars, monitors, cameras and the like
     /// ([`signal`]).
     signals: Vec<signal::Signal>,
@@ -459,6 +470,10 @@ pub struct Logic {
     /// The damage of every component of the vehicle ([`crate::damage`]),
     /// which the parts are handed before they tick ([`damaged`]).
     damage: crate::damage::Damage,
+    /// Some component is damaged: without it no part's damage is looked up.
+    hurt: bool,
+    /// The flicker of the lamps with damage 1 ([`flicker`]).
+    flickers: flicker::Flickers,
     /// The fires of its bodies ([`burning`]).
     fires: burning::Fires,
     /// The water and gas through its doors and the holes in it.
@@ -837,6 +852,9 @@ impl Logic {
                         let radios = logic.signals.iter().filter(|s| matches!(s, signal::Signal::Radio(_))).count() as u32;
                         let Some(mut made) = signal::Signal::new(&definition, mount, &places, &bound, plan.signal(b, c), radios) else { continue };
                         made.wire(electric.slot(b, c, 0));
+                        if let signal::Signal::Camera(camera) = &mut made {
+                            camera.on = b as u32;
+                        }
                         if class == signal::CLASS_MONITOR || class == signal::CLASS_SCOPE {
                             for voxel in &definition.voxels {
                                 logic.pressable.entry((b as u32, component.place(voxel.position))).or_insert(part);
@@ -849,6 +867,7 @@ impl Logic {
                             logic.radars |= class == signal::CLASS_RADAR;
                         }
                         logic.looks |= made.looks();
+                        logic.radios |= class == signal::CLASS_RADIO;
                         logic.signals.push(made);
                         Kind::Signal { signal: logic.signals.len() as u32 - 1 }
                     }
@@ -1011,6 +1030,10 @@ impl Logic {
                         made.flicker_phase = gate::flicker_phase(component.position);
                         logic.radars |= made.gate_type == sensor::types::RADAR;
                         logic.looks |= sensor::is_world_sensor(u32::from(made.gate_type));
+                        if made.gate_type == sensor::types::LASER_POINT {
+                            logic.laser_points.push((logic.gates.len() as u32, b as u32));
+                        }
+                        logic.counts_people |= made.gate_type == sensor::types::PLAYER;
                         if made.gate_type == 60 {
                             logic.acoustic_emitters.push(AcousticEmitter {
                                 body: b as u32,
@@ -1157,6 +1180,7 @@ impl Logic {
                                     slot,
                                     electric: wire,
                                     position: mount.position,
+                                    compartment: u32::MAX,
                                 });
                                 Kind::Engine { engine: train.engines.len() as u32 - 1 }
                             }
@@ -1250,7 +1274,7 @@ impl Logic {
                                 }
                                 let fuel = train.fluids.pipes(b, c)[0];
                                 let buffer = crate::fluid::Volume::empty(crate::flight::jet::FUEL_BUFFER);
-                                train.jet_parts.push(train::JetPart { chain, part, on: places[0], value: places[1], outputs: places[3], slot, body: b as u32, electric: wire, inside, fuel, buffer });
+                                train.jet_parts.push(train::JetPart { chain, part, on: places[0], value: places[1], outputs: places[3], slot, body: b as u32, electric: wire, inside, fuel, buffer, fire: false });
                                 Kind::Jet { jet: train.jet_parts.len() as u32 - 1 }
                             }
                             CLASS_ROCKET => {
@@ -1464,6 +1488,9 @@ impl Logic {
                 }
             }
         }
+        logic.stoves = logic.misc.list.iter().any(|part| part.class == misc::CLASS_HEATER) || logic.steam.parts.iter().any(crate::steam::Part::burns);
+        let lasers: Vec<u32> = logic.laser_points.iter().map(|&(gate, _)| logic.gates[gate as usize].composites + 1).collect();
+        logic.laser_links = logic.composite_links.iter().filter(|(from, _)| lasers.contains(from)).copied().collect();
         // The tracks' chains (`sub_1403BFC10`).
         connector::link_tracks(&mut logic.connectors, &track_cells);
         logic.damage = crate::damage::Damage::of(plan, catalog);
@@ -1631,6 +1658,66 @@ impl Logic {
     /// what radars can see ([`sensor::Sensing::targets`]).
     pub fn radars(&self) -> bool {
         self.radars
+    }
+
+    /// Whether a laser point sensor is among its gates, and a radio among
+    /// its signals: what the world comes back to after everybody's tick.
+    pub fn has_laser_points(&self) -> bool {
+        !self.laser_points.is_empty()
+    }
+
+    pub fn has_radios(&self) -> bool {
+        self.radios
+    }
+
+    /// The look of its laser point sensors at this tick's spots (step C,
+    /// v1.15.33 0x140330300), and the links from them, which the original
+    /// carries after it.
+    pub fn look_late(&mut self, frames: &[BodyFrame], world: &dyn sensor::Sensing) {
+        for &(gate, body) in &self.laser_points {
+            self.gates[gate as usize].look_late(train::frame(frames, body), world, &mut self.composites);
+        }
+        for &(from, to) in &self.laser_links {
+            self.composites[to as usize] = self.composites[from as usize];
+        }
+    }
+
+    /// Whether a reactor's part is in it: its fuel rods are on the world's
+    /// lists ([`crate::hazards::Hazards::take_rods`]).
+    pub fn has_nuclear(&self) -> bool {
+        !self.nuclear.parts.is_empty()
+    }
+
+    /// Whether a heater, a firebox or a furnace is in it, which warm the
+    /// place around them ([`crate::hazards::Hazards::take_stoves`]).
+    pub fn has_stoves(&self) -> bool {
+        self.stoves
+    }
+
+    /// The records its radios left this tick, in their order, get what the
+    /// data inputs hold after the links: the original matches the radios
+    /// after them, by the inputs themselves (0x1404AD7C0).
+    pub fn fill_radios(&self, records: &mut [signal::RadioRecord]) {
+        let mut records = records.iter_mut().peekable();
+        for s in &self.signals {
+            let signal::Signal::Radio(r) = s else { continue };
+            if let Some(record) = records.next_if(|record| record.key.1 == r.index) {
+                record.data = self.composites[r.data_in as usize];
+            }
+        }
+    }
+
+    /// Its radios take what this tick's matching found for them.
+    pub fn hear_radios(&mut self, vehicle: u32, heard: &[(signal::RadioKey, signal::Heard)]) {
+        for s in &mut self.signals {
+            s.hear(vehicle, heard, &mut self.numbers, &mut self.composites);
+        }
+    }
+
+    /// Whether a player sensor is among its gates: the world then has to
+    /// know who is where, and in what room ([`sensor::Sensing::persons`]).
+    pub fn counts_people(&self) -> bool {
+        self.counts_people
     }
 
     /// Whether any of its gates looks at the world beyond its own body
@@ -2005,6 +2092,7 @@ impl Logic {
                 kind => written::write(self, kind, state),
             }
         }
+        self.write_flickers(places, block);
         // Both class-7 halves have a fluid slot in their original state
         // record; only the A half participates in the logic-part list.
         for &(at, slot) in &self.joint_fluid_state {
@@ -2244,14 +2332,11 @@ impl Logic {
             }
         }
         for &(body, component, volume) in &layout.temperature_probes {
-            if let Some(index) = self.parts.iter().find_map(|part| {
-                if part.body == body && part.component == component {
-                    if let Kind::Gate { gate } = part.kind { Some(gate) } else { None }
-                } else {
-                    None
-                }
-            }) {
-                self.gates[index as usize].sensor.compartment = Some(volume);
+            match self.parts.iter().find(|part| part.body == body && part.component == component).map(|part| &part.kind) {
+                Some(Kind::Gate { gate }) => self.gates[*gate as usize].sensor.compartment = Some(volume),
+                Some(Kind::Steam { steam }) => self.steam.parts[*steam as usize].compartment = volume,
+                Some(Kind::Engine { engine }) => self.drive.engines[*engine as usize].compartment = volume,
+                _ => {}
             }
         }
         for &(body, component, volume) in &layout.reactors {
@@ -2425,7 +2510,7 @@ impl Logic {
     pub fn drive_due(&self, stir: bool) -> bool {
         // Train wheels tick every tick, as every component of the
         // original does: their step B reads the body's speed along the rail.
-        self.drive.due(stir, &self.bools, &self.numbers) || self.moving.due(stir, &self.bools, &self.numbers) || self.misc.due(&self.bools) || !self.rail_wheels.is_empty()
+        self.damage.is_changed() || self.drive.due(stir, &self.bools, &self.numbers) || self.moving.due(stir, &self.bools, &self.numbers) || self.misc.due(&self.bools) || !self.rail_wheels.is_empty()
     }
 
     /// Heaters, signs, tools, handles and the like.
@@ -2672,6 +2757,7 @@ impl Logic {
         // The other classes that take a press (`vt+1088` / `+1096` /
         // `+1104`; `vehicle_state_layout.md` 10.3).
         let component = self.parts[part as usize].component;
+        let damaged = self.damage.value(body, component) != 0;
         match &mut self.parts[part as usize].kind {
             Kind::Panel { displays, shown, powered, .. } => {
                 if release_all {
@@ -2692,8 +2778,12 @@ impl Logic {
                 return Some(part);
             }
             // A crank: `input_interactive` (`sub_14030E6D0`, `sub_14030CF50`).
+            // Damaged, it stays as it is, held or not, until all is let go
+            // of (`sub_140362690` of v1.15.33).
             Kind::Gear { gear } => {
-                self.drive.gears[*gear as usize].crank.pressed = pressed && !release_all;
+                if !damaged || release_all {
+                    self.drive.gears[*gear as usize].crank.pressed = pressed && !release_all;
+                }
                 return Some(part);
             }
             Kind::Fluid { .. } => {
@@ -2703,7 +2793,7 @@ impl Logic {
                 if release_all {
                     v.release();
                 } else {
-                    v.press(pressed, false);
+                    v.press(pressed, damaged);
                 }
                 return Some(part);
             }
@@ -2907,7 +2997,10 @@ impl Logic {
     /// is on.
     pub fn tick_bodies<W: Surroundings>(&mut self, place: Option<(&[BodyFrame], &W)>, stir: bool) -> bool {
         let mut changed = false;
-        self.hand_on_damage();
+        // A part that was damaged or mended has something new to do, on a
+        // vehicle at rest too: a hinge goes limp, a door is driven open.
+        let struck = self.hand_on_damage();
+        let hurt = self.hurt;
         let flooded = self.flood_doors(place);
         let was_quiet = self.drive.is_quiet();
         let fluid_holder_due = self.holders.iter().any(|&index| {
@@ -2917,7 +3010,7 @@ impl Logic {
                     && self.drive.fluids.slots.get(fluid as usize)
                         .is_some_and(|slot| (slot.island as usize) < self.drive.fluids.islands.len()))
         });
-        let due = fluid_holder_due || self.drive.due(stir, &self.bools, &self.numbers)
+        let due = struck || fluid_holder_due || self.drive.due(stir, &self.bools, &self.numbers)
             || self.moving.due(stir, &self.bools, &self.numbers) || self.misc.due(&self.bools) || !self.rail_wheels.is_empty();
         self.moving.begin(due);
         let misc = &mut self.misc;
@@ -2982,14 +3075,30 @@ impl Logic {
             }
             let before = part.kind;
             let place = place.map(|(frames, world)| (train::frame(frames, part.body), world));
+            let damage = if hurt { self.damage.value(part.body, part.component) } else { 0 };
             // A damaged gate of any type runs the class's prologue first
             // (`sub_1402D7680`), and nothing else while it is off.
             if let Kind::Gate { gate } = part.kind {
-                let damage = self.damage.value(part.body, part.component);
+                let g = &mut gates[gate as usize];
+                if g.gate_type == sensor::types::LASER_POINT {
+                    changed |= g.damaged(damage, bools, numbers).1;
+                    parts::laser_point_power(g, damage, numbers, &mut drive.power, gate_electric[gate as usize]);
+                    continue;
+                }
                 if damage != 0 {
-                    let (off, moved) = gates[gate as usize].damaged(damage, bools, numbers);
+                    let (off, moved) = g.damaged(damage, bools, numbers);
                     changed |= moved;
                     if off {
+                        continue;
+                    }
+                    // While it flickers on, a distance sensor draws but
+                    // measures nothing (`sub_14032B9B0`, lines 1021 and
+                    // 1060), and a radiation sensor reads 0 (line 2108).
+                    if matches!(g.gate_type, sensor::types::DISTANCE | sensor::types::RADIATION) {
+                        if parts::gate_draws(u32::from(g.gate_type)) {
+                            parts::gate_power(g, bools, &mut drive.power, gate_electric[gate as usize]);
+                        }
+                        changed |= g.measures_nothing(numbers);
                         continue;
                     }
                 }
@@ -2998,7 +3107,7 @@ impl Logic {
             match &mut part.kind {
                 Kind::Button(b) => {
                     let powered = drive.power.held_level(b.electric) != 0.0;
-                    let on = b.tick(bools[b.inputs[0] as usize], bools[b.inputs[1] as usize], powered, numbers);
+                    let on = b.tick(bools[b.inputs[0] as usize], bools[b.inputs[1] as usize], powered, damage != 0, numbers);
                     // It gives its press only while its slot delivers.
                     let press = on && drive.power.consume(b.electric, parts::LAMP_DRAW) > 0.01;
                     changed |= bools[b.press as usize] != press;
@@ -3012,16 +3121,23 @@ impl Logic {
                 // Lit, a lamp draws; it shines without electricity all the
                 // same (`sub_1402AB720`).
                 Kind::Light { input, light_is_on, electric } => {
-                    *light_is_on = bools[*input as usize];
+                    let shines = self.flickers.light(part_index as u32, &self.damage, (part.body, part.component), damage);
+                    *light_is_on = shines && bools[*input as usize];
                     if *light_is_on {
                         drive.power.consume(*electric, parts::LAMP_DRAW);
                     }
                 }
                 // What it draws is the lamps' ([`signal::Lamp`], below).
                 Kind::Indicator { axes, on_off, value_f32, value_f32_2, value_bool, siren, .. } => {
-                    *value_f32 = numbers[axes[0] as usize];
-                    *value_f32_2 = numbers[axes[1] as usize];
-                    *value_bool = bools[*on_off as usize];
+                    // Damaged, its dials stay as they were; what it is
+                    // switched to flickers with damage 1 and comes through
+                    // above (`sub_14034CA80`, lines 111..131).
+                    if damage == 0 {
+                        *value_f32 = numbers[axes[0] as usize];
+                        *value_f32_2 = numbers[axes[1] as usize];
+                    }
+                    let shines = self.flickers.indicator(part_index as u32, &self.damage, (part.body, part.component), damage);
+                    *value_bool = shines && bools[*on_off as usize];
                     // A siren winds up and down by 0.0035 a tick
                     // (`sub_1402F8BA0`, 0x1402F911F..0x1402F914E).
                     if let Some(intensity) = siren {
@@ -3030,15 +3146,21 @@ impl Logic {
                     }
                     if let Some(lamp) = lamps.get(lamp_at).filter(|lamp| lamp.part as usize == part_index) {
                         let place = place.map(|(frame, world)| (frame, world.sensing()));
-                        lamp.tick(*value_bool, numbers[axes[0] as usize], place, &mut drive.power);
+                        lamp.tick(*value_bool, numbers[axes[0] as usize], place, &mut drive.power, damage != 0);
                         lamp_at += 1;
                     }
                 }
-                Kind::LightDynamic(l) => l.tick(bools, numbers, &mut drive.power),
-                Kind::ColourLight(l) => l.tick(composites, &mut drive.power),
+                Kind::LightDynamic(l) => {
+                    let shines = self.flickers.light(part_index as u32, &self.damage, (part.body, part.component), damage);
+                    l.tick(bools, numbers, &mut drive.power, shines);
+                }
+                Kind::ColourLight(l) => {
+                    let shines = self.flickers.light(part_index as u32, &self.damage, (part.body, part.component), damage);
+                    l.tick(composites, &mut drive.power, shines);
+                }
                 Kind::Valve(_) => {}
-                Kind::Stabilizer { stabilizer } => drive.stabilizer(*stabilizer, numbers, place),
-                Kind::Parachute { parachute } => drive.parachute(*parachute, bools, place),
+                Kind::Stabilizer { stabilizer } => drive.stabilizer(*stabilizer, numbers, damage != 0, place),
+                Kind::Parachute { parachute } => drive.parachute(*parachute, bools, damage != 0, place),
                 Kind::Chip { chip } => changed |= chips[*chip as usize].tick_within(bools, numbers, composites, guarded.then_some(&mut *purse)),
                 Kind::Gate { gate } if parts::is_part_gate(u32::from(gates[*gate as usize].gate_type)) => {
                     let damaged = self.damage.value(part.body, part.component) != 0;
@@ -3065,17 +3187,19 @@ impl Logic {
                 }
                 Kind::Gate { gate } => {
                     let g = &mut gates[*gate as usize];
-                    if g.gate_type == sensor::types::TEMPERATURE && self.damage.value(part.body, part.component) != 0 {
+                    if g.gate_type == sensor::types::TEMPERATURE && damage != 0 {
                         // sub_1402D7680 case 0x35 writes zero before its
                         // damage gate and leaves the ambient blend frozen.
                         let output = &mut numbers[g.numbers as usize + 3];
                         changed |= *output != 0.0;
                         *output = 0.0;
                     } else {
-                        if g.gate_type == sensor::types::TEMPERATURE {
-                            g.sensor.compartment_temperature = g.sensor.compartment
-                                .and_then(|index| drive.fluids.compartments.get(index as usize))
-                                .map(|room| room.v.temp);
+                        if matches!(g.gate_type, sensor::types::TEMPERATURE | sensor::types::RADIATION) {
+                            let radiation = g.gate_type == sensor::types::RADIATION;
+                            g.sensor.room = g.sensor.compartment.and_then(|index| {
+                                let room = drive.fluids.compartments.get(index as usize)?;
+                                Some((index, if radiation { room.v.rad } else { room.v.temp }))
+                            });
                         }
                         if parts::gate_draws(u32::from(g.gate_type)) {
                             parts::gate_power(g, bools, &mut drive.power, gate_electric[*gate as usize]);
@@ -3101,15 +3225,21 @@ impl Logic {
                 Kind::Jet { jet } => drive.jet(*jet, bools, numbers, place),
                 Kind::Rocket { rocket } => drive.rocket(*rocket, bools, numbers, composites, place),
                 Kind::Panel { input, output, displays, shown, backlight, electric, powered, light_is_on, .. } => {
-                    let value = composites[*input as usize];
-                    let mut out = composites[*output as usize];
-                    panel_tick(&value, &mut out, displays, shown);
-                    changed |= composites[*output as usize] != out;
-                    composites[*output as usize] = out;
+                    // Damaged, its composite does not pass, its instruments
+                    // stay as they were - so does its output - and its
+                    // backlight is off (`sub_140307230`, lines 71, 92 and
+                    // 363); whether it has power is still noted.
+                    if damage == 0 {
+                        let value = composites[*input as usize];
+                        let mut out = composites[*output as usize];
+                        panel_tick(&value, &mut out, displays, shown);
+                        changed |= composites[*output as usize] != out;
+                        composites[*output as usize] = out;
+                    }
                     // Its backlight, whether its buttons take a press, and
                     // what it draws (0x1402B2F88..0x1402B3024): 0.0001 for
                     // each instrument it has, while lit.
-                    *light_is_on = bools[*backlight as usize];
+                    *light_is_on = damage == 0 && bools[*backlight as usize];
                     *powered = drive.power.held_level(*electric) > 0.0;
                     // An instrument left out of the document keeps the
                     // type 1 its constructor gives (`sub_1402AF500`,
@@ -3128,7 +3258,7 @@ impl Logic {
                         }
                     }
                     let place = place.map(|(frame, world)| (frame, world.sensing()));
-                    changed |= signals[*signal as usize].tick(bools, numbers, composites, place, &mut drive.power);
+                    changed |= signals[*signal as usize].tick(bools, numbers, composites, place, &mut drive.power, damage != 0);
                 }
                 Kind::Connector { connector } => {
                     let c = &mut connectors[*connector as usize];
@@ -3252,18 +3382,20 @@ impl Logic {
                         }
                     }
                     let (power, electric) = (&mut drive.power, *electric);
-                    crate::item::holder_tick(item, *damaged, || power.consume(electric, 0.01) > 0.01, 1);
+                    let rate = place.map_or(1, |(_, world)| world.sensing().clock_rate());
+                    crate::item::holder_tick(item, *damaged, || power.consume(electric, 0.01) > 0.01, rate as i32);
                 }
                 Kind::Steam { steam: index } => {
                     let Some(made) = steam.parts.get(*index as usize) else { continue };
-                    let (outputs, electric, position) = (made.outputs, made.electric, made.position);
-                    // Every 16th tick it looks at the air around it
-                    // (`sub_140224EA0`; outside any compartment).
+                    let (outputs, electric, position, room_index) = (made.outputs, made.electric, made.position, made.compartment);
+                    // Every 16th tick it looks at the air around it, its
+                    // compartment's when it is in one (`sub_140224EA0`,
+                    // `comp+448`).
                     let ambient = place.and_then(|(frame, world)| {
                         let sensing = world.sensing();
                         (sensing.clock().elapsed & 0xF == 0).then(|| {
-                            let at = frame.point(position);
-                            sensor::temperature(sensing.weather_field(at[0], at[2]), sensing.water_height(at[0], at[2]), at)
+                            let room = drive.fluids.compartments.get(room_index as usize);
+                            sensing.ambient(frame.point(frame.turn(position)), room.map(|room| (room_index, room.v.temp)))
                         })
                     });
                     let before: [f32; 3] = outputs.map(|at| numbers.get(at as usize).copied().unwrap_or(0.0));
@@ -3308,12 +3440,9 @@ impl Logic {
                     // temperature when it is in one, else the open air's.
                     let ambient = place.and_then(|(frame, world)| {
                         let sensing = world.sensing();
-                        (sensing.clock().elapsed & 0xF == 0).then(|| match drive.fluids.compartments.get(room_index as usize) {
-                            Some(room) => room.v.temp,
-                            None => {
-                                let at = made.world(frame);
-                                sensor::temperature(sensing.weather_field(at[0], at[2]), sensing.water_height(at[0], at[2]), at)
-                            }
+                        (sensing.clock().elapsed & 0xF == 0).then(|| {
+                            let room = drive.fluids.compartments.get(room_index as usize);
+                            sensing.ambient(made.world(frame), room.map(|room| (room_index, room.v.temp)))
                         })
                     });
                     let rules = drive.rules;
@@ -3398,6 +3527,7 @@ impl Logic {
         // A script put off has yet to act: the vehicle is not at rest.
         changed |= guarded && self.purse.is_behind();
         self.take_back_damage();
+        self.gather_ignitions(struck);
         changed
     }
 }
@@ -3452,14 +3582,20 @@ fn turned(component: &ComponentPlan, [x, y, z]: [i32; 3]) -> [i32; 3] {
 }
 
 impl Button {
-    /// The button's tick (`sub_14026EC20`), given what its two input
-    /// slots hold and whether its electric slot has charge (`ratio(e) >
-    /// 0`, or infinite batteries); returns whether it is on. A keypad
-    /// writes its number slots into `numbers` when a value came.
-    fn tick(&mut self, node: bool, node_2: bool, powered: bool, numbers: &mut [f32]) -> bool {
+    /// The button's tick (`sub_14026EC20`; `sub_1402C34C0` in v1.15.33),
+    /// given what its two input slots hold, whether its electric slot has
+    /// charge (`ratio(e) > 0`, or infinite batteries) and whether it is
+    /// damaged; returns whether it is on. A keypad writes its number slots
+    /// into `numbers` when a value came.
+    ///
+    /// Damage is as having no electricity: neither the hand nor the node
+    /// counts, a push button lets go, any other stays as it is and keeps
+    /// giving it. A keypad looks at neither.
+    fn tick(&mut self, node: bool, node_2: bool, powered: bool, damaged: bool, numbers: &mut [f32]) -> bool {
         let mut on = self.button_is_on;
         let mut changed = node != self.input_from_node;
         self.input_from_node = node;
+        let powered = powered && !damaged;
         // Without electricity nothing the hand or the node does counts,
         // and a push button lets go.
         if !powered {
@@ -3470,6 +3606,11 @@ impl Button {
                 on = false;
                 changed = false;
             }
+        }
+        // The node sets a push button and a toggle only while they are
+        // whole (`sub_1402C34C0`, line 97), also one without electricity.
+        if damaged && self.kind <= 1 {
+            changed = false;
         }
         let n = self.input_from_node;
         match self.kind {
@@ -4201,6 +4342,57 @@ mod tests {
         block[4..26].copy_from_slice(&crate::item::Item::EMPTY.bytes());
         tick(&mut logic, &mut block);
         assert_eq!(held(&block), crate::item::Item::EMPTY);
+    }
+
+    /// While everybody sleeps a holder charges 400 times faster: the clock's
+    /// rate multiplies its charge (v1.15.33 `sub_1402FDDB0`, `(float)*a11`).
+    #[test]
+    fn a_holder_charges_at_the_rate_of_the_worlds_clock() {
+        use crate::drive::{wheel, Surroundings};
+        use crate::logic::sensor::Sensing;
+
+        struct Night(u32);
+        impl Sensing for Night {
+            fn clock_rate(&self) -> u32 {
+                self.0
+            }
+        }
+        impl Surroundings for Night {
+            fn ray(&self, _from: [f64; 3], _direction: crate::drive::V3, _length: f32) -> Option<wheel::Contact> {
+                None
+            }
+            fn water(&self, _x: f64, _z: f64) -> f64 {
+                f64::NEG_INFINITY
+            }
+            fn sensing(&self) -> &dyn Sensing {
+                self
+            }
+        }
+
+        let mut catalog = catalog();
+        catalog.insert(
+            "inventory_equipment_flashlight",
+            ComponentDefinition {
+                class: crate::state::CLASS_HOLDER,
+                voxels: vec![Voxel { position: [0, 0, 0], flags: 1, shape: 0 }],
+                inventory_default_item: 15,
+                ..Default::default()
+            },
+        );
+        let plan = vehicle(&[("inventory_equipment_flashlight", [0, 0, 0], "")], &[]);
+        let mut logic = Logic::of(&plan, &mut catalog);
+        logic.drive_mut().power.infinite = true;
+        let places = [(0, 4 + crate::item::ITEM_LEN + 28)];
+        let frame = BodyFrame::new([0.0; 3], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 1.0);
+        for rate in [1u32, 400] {
+            let mut block = vec![0u8; places[0].1];
+            block[4..26].copy_from_slice(&crate::item::Item { oxygen: 0.0, ..crate::item::Item::new(15, [255; 4]) }.bytes());
+            logic.read_holders(&places, &block);
+            logic.tick_in(Some((&frame, &Night(rate))), false);
+            logic.write_holders(&places, &mut block);
+            let charge = crate::item::Item::read(&block[4..]).unwrap().oxygen;
+            assert_eq!(charge, 100.0f32 / 1500.0 * rate as f32 * 0.016_666_668);
+        }
     }
 
     /// A rail junction (class 16 type 46) finds the world's junction

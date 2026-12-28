@@ -98,9 +98,11 @@ impl LightDynamic {
         }
     }
 
-    /// One tick, undamaged (`sub_1402AD5E0`).
-    pub fn tick(&mut self, bools: &[bool], numbers: &[f32], power: &mut Grid) {
-        let on = bools[self.input as usize];
+    /// One tick (`sub_1402AD5E0`; `sub_140301EB0` in v1.15.33). `shines` is
+    /// whether its damage lets it shine: dark, it draws nothing and one
+    /// that spins stands, but a searchlight still turns.
+    pub fn tick(&mut self, bools: &[bool], numbers: &[f32], power: &mut Grid, shines: bool) {
+        let on = shines && bools[self.input as usize];
         self.light_is_on = on;
         if on {
             power.consume(self.electric, LAMP_DRAW);
@@ -185,7 +187,9 @@ fn unit(v: f32) -> f32 {
 }
 
 impl ColourLight {
-    pub fn tick(&mut self, composites: &[Composite], power: &mut Grid) {
+    /// One tick; `shines` is whether its damage lets it
+    /// (`sub_140307230` from line 487).
+    pub fn tick(&mut self, composites: &[Composite], power: &mut Grid, shines: bool) {
         let c = &composites[self.input as usize];
         let channel = |k: usize| c.numbers[(self.channels[k] & 0x1F) as usize];
         match self.mode {
@@ -193,6 +197,7 @@ impl ColourLight {
             1 => self.light_is_on = unit(channel(2)) > 0.01,
             _ => {}
         }
+        self.light_is_on &= shines;
         // Lit, it draws from its store (0x1402B3393).
         if self.light_is_on {
             power.consume(self.electric, LAMP_DRAW);
@@ -333,13 +338,18 @@ pub fn gate_tick(g: &mut Gate, bools: &mut [bool], power: &mut Grid, electric: u
         // this server (0x1402DA80C..0x1402DA9DE).
         51 => {
             g.input_bool_1_val = bools[at];
-            power.consume(electric, 0.0001);
+            // Damaged, neither draws (`sub_14032B9B0`, lines 1844, 1901).
+            if !damaged {
+                power.consume(electric, 0.0001);
+            }
             bools[at + 2] = false;
         }
         // A speaker draws; "Is Transmit" is whether its sink hears a
         // source, which nothing gives here (0x1402DA9F2..0x1402DAB85).
         52 => {
-            power.consume(electric, 0.0001);
+            if !damaged {
+                power.consume(electric, 0.0001);
+            }
             bools[at + 2] = false;
         }
         // A pressure plate: "Pressed" while its plate is pushed in more
@@ -371,7 +381,23 @@ pub const RADAR_DRAW: f32 = 0.099_999_994;
 /// The class-16 sensors that draw electricity in their tick
 /// (`sub_1402D7680`; each draws from its slot at `comp+0x348`).
 pub fn gate_draws(gate_type: u32) -> bool {
-    matches!(gate_type, 23 | 30 | 31 | 42 | 50 | 54 | 55 | 61 | 62)
+    matches!(gate_type, 23 | 30 | 31 | 42 | 48 | 50 | 54 | 55 | 61 | 62)
+}
+
+/// A laser point sensor's tick: it works in step C (v1.15.33 0x140330300),
+/// once every vehicle has ticked ([`Gate::look_late`]), by the wavelength
+/// asked for and the electricity it gets now. Up to a damage of 1 it draws;
+/// only undamaged it sees, as far as 2000 m of the level it gets.
+pub fn laser_point_power(g: &mut Gate, damage: u32, numbers: &[f32], power: &mut Grid, electric: u32) {
+    g.input_float_val[0] = numbers[g.numbers as usize];
+    g.late = match damage {
+        0 => Some(power.consume(electric, 0.0001) * 2000.0),
+        1 => {
+            power.consume(electric, 0.0001);
+            Some(0.0)
+        }
+        _ => None,
+    };
 }
 
 /// What a sensor of [`gate_draws`] draws, at its place in the tick, and
@@ -473,17 +499,17 @@ mod tests {
     fn a_turning_light_spins_while_lit_and_a_searchlight_follows_its_input() {
         let mut grid = infinite();
         let mut spinning = LightDynamic::new(0, 0, u32::MAX, 1.0, true, [0.0, 0.0], [0.0, 1.0, 0.0], 0);
-        spinning.tick(&[true], &[0.0], &mut grid);
+        spinning.tick(&[true], &[0.0], &mut grid, true);
         assert!((spinning.light_rotation - RPM).abs() < 1e-7 && spinning.light_is_on);
-        spinning.tick(&[false], &[0.0], &mut grid);
+        spinning.tick(&[false], &[0.0], &mut grid, true);
         assert!((spinning.light_rotation - RPM).abs() < 1e-7 && !spinning.light_is_on);
         let mut search = LightDynamic::new(0, 0, u32::MAX, 1.0, false, [-1.0, 1.0], [0.0, 1.0, 0.0], 0);
-        search.tick(&[false], &[1.0], &mut grid);
+        search.tick(&[false], &[1.0], &mut grid, true);
         assert_eq!((search.input_rotation, search.light_rotation), (1.0, 0.01));
-        search.tick(&[false], &[f32::NAN], &mut grid);
+        search.tick(&[false], &[f32::NAN], &mut grid, true);
         assert_eq!(search.input_rotation, -1.0);
         let mut dark = Grid::default();
-        search.tick(&[false], &[1.0], &mut dark);
+        search.tick(&[false], &[1.0], &mut dark, true);
         assert_eq!(search.light_rotation, 0.0);
     }
 
@@ -494,14 +520,14 @@ mod tests {
         let mut light = ColourLight { input: 0, electric: u32::MAX, channels: [0, 1, 2], mode: 0, light_is_on: false };
         let mut c = [Composite::default()];
         c[0].numbers[1] = 0.02;
-        light.tick(&c, &mut grid);
+        light.tick(&c, &mut grid, true);
         assert!(light.light_is_on);
         light.mode = 1;
-        light.tick(&c, &mut grid);
+        light.tick(&c, &mut grid, true);
         assert!(!light.light_is_on);
         c[0].numbers[2] = f32::NAN;
         light.mode = 0;
-        light.tick(&c, &mut grid);
+        light.tick(&c, &mut grid, true);
         assert!(light.light_is_on, "no number counts as 0");
     }
 

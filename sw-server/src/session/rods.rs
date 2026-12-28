@@ -74,6 +74,7 @@ impl Sessions {
                 Err(e) => self.warn(format!("could not encode drill rod {id}: {e}")),
             }
             self.loose.push(object);
+            self.object_made(*id);
         }
         for id in &out.updated {
             let Some(&(transform, segments)) = placed.get(id) else { continue };

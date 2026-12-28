@@ -77,8 +77,7 @@ pub(super) fn write(logic: &Logic, kind: &Kind, state: &mut [u8]) {
         // electric slots, its shaft, and its own fields (comp+444 .. +472). `fire`
         // (comp+1241) is set only when it blows up - at damage level 2 or
         // above 200 turns a second, with `engine_overheating` and
-        // `vehicle_damage` (0x140266325, 0x140266E67) - which this server
-        // does not deal: it stays as spawned.
+        // `vehicle_damage` (0x140266325, 0x140266E67).
         Kind::Jet { jet } if len == 130 => {
             let j = &logic.drive.jet_parts[*jet as usize];
             number_slot(state, 4, number(j.value));
@@ -96,6 +95,7 @@ pub(super) fn write(logic: &Logic, kind: &Kind, state: &mut [u8]) {
             for (i, value) in [part.air_in, part.air_out, part.temp_in, part.temp_out, part.rps, part.rps_prev, part.prop_rotation].into_iter().enumerate() {
                 put(state, 101 + 4 * i, value);
             }
+            state[129] = u8::from(j.fire);
         }
         // A part of a rocket (serializer `sub_140349430`, 346 bytes): its
         // trigger, "Fuel Remaining", its composite, electricity, whether a

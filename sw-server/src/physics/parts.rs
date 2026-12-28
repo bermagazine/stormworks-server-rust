@@ -86,8 +86,10 @@ pub(super) struct Placed {
     plates: Vec<Option<(BodyId, JointId)>>,
     /// The parts whose physics object carries a copy of its body's owner
     /// record (`obj+192`, type 1 with the vehicle and the body, `+16` the
-    /// component): the class-41 wheel's ball (`sub_1402BC300` 0x1402BC5F4)
-    /// and a door's leaf (`sub_1402E9CF0`, `sub_1402EB880`). A round or a
+    /// component): the class-41 wheel's ball (`sub_1402BC300` 0x1402BC5F4),
+    /// a door's leaf (`sub_1402E9CF0`, `sub_1402EB880`), a class-4 wheel's
+    /// disc (`sub_14030C610` of v1.15.33), a ski (`sub_1403878A0`) and a
+    /// pressure plate's sphere (`sub_14032AEF0`). A round or a
     /// blast that meets one hits that body (`sub_1404A0A70` /
     /// `sub_1404A1E80` case 1): an event 53 and a push on the body for
     /// each such object a blast overlaps.
@@ -165,10 +167,12 @@ impl Placed {
     /// propeller's blades (`sub_1402A4A30`, `sub_1402BC270`) do. A class-4
     /// wheel's ball (`sub_14030C610`) and a ski (`sub_1403878A0`) carry the
     /// body's own record, which names none.
-    pub(super) fn component_body(&self, id: BodyId, moving: &Moving, drive: &Train) -> Option<u32> {
+    pub(super) fn component_body(&self, id: BodyId, drive: &Train) -> Option<u32> {
         let at = |list: &[Option<(BodyId, JointId)>]| list.iter().position(|made| made.is_some_and(|(b, _)| b == id));
+        if at(&self.discs).is_some() || self.skis.iter().flatten().any(|(b, _, _)| *b == id) {
+            return None;
+        }
         self.owner_of(id)
-            .or_else(|| at(&self.plates).and_then(|i| moving.plates.get(i)).map(|p| p.body))
             .or_else(|| at(&self.rotors).and_then(|i| drive.rotors.get(i)).map(|r| r.body))
             .or_else(|| at(&self.propellers).and_then(|i| drive.propellers.get(i)).map(|p| p.body))
     }
@@ -545,6 +549,9 @@ pub(super) fn place(space: &mut Space, pieces: &[Piece], piece_of: &[usize], mov
             let centre = space.frame(ball)?.centre;
             space.add_ghost(ball, f64::from(d.params.wheel_radius), centre, &[ball, on.id])
         });
+        if let Some((ball, _)) = made {
+            placed.owned.push((ball, d.body));
+        }
         placed.discs.push(made);
         placed.ghosts.push(ghost);
         placed.holds.push(Vec::new());
@@ -601,6 +608,9 @@ pub(super) fn place(space: &mut Space, pieces: &[Piece], piece_of: &[usize], mov
             let centre = space.frame(body)?.centre;
             space.add_ghost(body, f64::from(k.params.radius), centre, &[body, on.id])
         });
+        if let Some((ski, _, _)) = made {
+            placed.owned.push((ski, k.body));
+        }
         placed.skis.push(made);
         placed.ski_ghosts.push(ghost);
         placed.ski_records.push(Vec::new());
@@ -629,6 +639,9 @@ pub(super) fn place(space: &mut Space, pieces: &[Piece], piece_of: &[usize], mov
             space.drive_joint(joint, true, f64::from(p.resistance), f64::from(sw_core::logic::moving::PLATE_SPEED), false);
             Some((body, joint))
         });
+        if let Some((sphere, _)) = made {
+            placed.owned.push((sphere, p.body));
+        }
         placed.plates.push(made);
     }
     for w in &moving.winches {
@@ -1356,7 +1369,7 @@ mod tests {
             }
             let named = |at: usize, id: BodyId| {
                 let logic = vehicles[at].logic.as_ref().unwrap();
-                physics.bodies[at].parts.component_body(id, logic.moving(), logic.drive())
+                physics.bodies[at].parts.component_body(id, logic.drive())
             };
             let sphere = physics.bodies[0].parts.plates[0].unwrap().0;
             assert_eq!(named(0, sphere), Some(1));

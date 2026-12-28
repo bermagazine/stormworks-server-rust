@@ -110,6 +110,12 @@ const FAN_BLADES: f32 = 0.75;
 /// What is left of an intake's speed each tick it is under water
 /// (0x1409AD6C0).
 const FLOODED_KEEP: f32 = 0.8;
+/// An intake under water breaks when it turns faster than this
+/// (`sub_1402B8DC0` of v1.15.33, line 1693).
+const STRUCK_FROM: f32 = 0.5;
+/// A combustion chamber that turns faster than this blows up, with
+/// `engine_overheating` and `vehicle_damage` (`sub_1402B8DC0`, line 1515).
+pub const CHAMBER_BURSTS: f32 = 200.0;
 /// A turning exhaust: how far its nozzle goes in a tick, in radians - 3
 /// degrees, `0.052359879` as the original has it (0x140264D7A) - and the
 /// electricity that takes.
@@ -168,6 +174,10 @@ pub struct Part {
     /// What a turbine generated in its last tick: for the store of its
     /// electric island.
     pub generated: f32,
+    /// An intake: its fan struck the water in its last tick, whole and
+    /// turning faster than [`STRUCK_FROM`]. The caller damages what is
+    /// joined to it ([`Chain::joined`]).
+    pub struck: bool,
 }
 
 /// What comes into a part in a tick. Which input is which goes by the
@@ -187,7 +197,8 @@ pub struct PartInput {
     /// nothing.
     pub inside: bool,
     /// An intake: it is under water, with the game's vehicle damage on.
-    /// (That this also damages every part joined to it is the caller's.)
+    /// (That this also damages every part joined to it is the caller's,
+    /// [`Part::struck`].)
     pub flooded: bool,
     /// An intake: the game's `vehicle_damage` (settings+74), under which
     /// the smoke at it slows its fan (0x140267767).
@@ -272,6 +283,24 @@ impl Chain {
         (&self.joined[from as usize..between as usize], &self.joined[between as usize..to as usize])
     }
 
+    /// Every part that is joined to `i`, itself among them, exhausts too:
+    /// what `sub_1402BD5C0` of v1.15.33 damages, through both lists of
+    /// neighbours.
+    pub fn joined(&self, i: usize) -> Vec<usize> {
+        let mut met = vec![i];
+        let mut at = 0;
+        while let Some(&part) = met.get(at) {
+            let (from, _, to) = self.spans[part];
+            for &other in &self.joined[from as usize..to as usize] {
+                if !met.contains(&(other as usize)) {
+                    met.push(other as usize);
+                }
+            }
+            at += 1;
+        }
+        met
+    }
+
     /// `sub_140268E70`: a part evens out what it gives with what its
     /// neighbours toward the exhaust take, and what it takes with what
     /// those toward the intake give. It reads what they hold at this
@@ -338,6 +367,7 @@ impl Chain {
                         push = Some(Push { force: limited(force, THRUST_MOST, body.mass), at: body.point(rel), wake: Wake::OnChange });
                     }
                     if input.vehicle_damage {
+                        part.struck = input.flooded && part.rps > STRUCK_FROM && !input.damaged;
                         if input.flooded {
                             part.rps *= FLOODED_KEEP;
                         }

@@ -46,6 +46,7 @@ pub mod fluid;
 pub mod forest;
 pub mod ground;
 pub mod hash;
+pub mod hazards;
 pub mod hull;
 pub mod item;
 pub mod joint;

@@ -1083,6 +1083,14 @@ impl TileScene {
         Some((area.world, area.size()))
     }
 
+    /// The rooms it heats: its mission zones of `zone_type` (`+512`) 4, by
+    /// their place and `<size>` (`+516`), as its activation takes them
+    /// (v1.15.33 0x1404C4350).
+    pub fn halls(&self) -> impl Iterator<Item = crate::hazards::Hall> + '_ {
+        let zones = self.objects.iter().filter(|o| o.list == List::MissionZones && o.whole("zone_type", 0) == 4);
+        zones.map(|o| crate::hazards::Hall::new(&o.world, o.size()))
+    }
+
     /// The interactable a number names: the object of that number, looked
     /// for in every list (`sub_140475190`), when it is one - its vtable +96
     /// gives itself (`sub_1400C5170`); that of the other 13 classes read

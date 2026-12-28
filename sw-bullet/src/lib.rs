@@ -215,6 +215,7 @@ mod ffi {
         pub fn swb_ghost_ignore(g: *mut SwGhost, b: *mut SwBody, ignore: c_int);
         pub fn swb_ghost_contacts(w: *mut SwWorld, g: *mut SwGhost, out: *mut SwGhostContact, capacity: c_int) -> c_int;
         pub fn swb_ray_all(w: *mut SwWorld, from: *const f64, to: *const f64, group: c_int, mask: c_int, out: *mut SwRayHit, capacity: c_int) -> c_int;
+        pub fn swb_ray_solid(w: *mut SwWorld, from: *const f64, to: *const f64, group: c_int, mask: c_int, out: *mut SwRayHit, capacity: c_int) -> c_int;
         pub fn swb_sphere_overlaps(w: *mut SwWorld, centre: *const f64, radius: f64, group: c_int, mask: c_int, out: *mut u64, capacity: c_int) -> c_int;
     }
 
@@ -362,6 +363,10 @@ pub struct RayAllHit {
     pub fraction: f64,
     pub point: [f64; 3],
     pub normal: [f64; 3],
+}
+
+fn all_hit(h: &ffi::SwRayHit) -> RayAllHit {
+    RayAllHit { user: h.user, child: h.child, ghost: u32::try_from(h.ghost).ok().map(Ghost), fraction: h.fraction, point: h.point, normal: h.normal }
 }
 
 /// One point of a contact manifold after a step. Bullet's normal points
@@ -1218,7 +1223,24 @@ impl World {
             }
             buffer = vec![ffi::SwRayHit::default(); n];
         }
-        buffer.iter().map(|h| RayAllHit { user: h.user, child: h.child, ghost: u32::try_from(h.ghost).ok().map(Ghost), fraction: h.fraction, point: h.point, normal: h.normal }).collect()
+        buffer.iter().map(all_hit).collect()
+    }
+
+    /// [`World::ray_all`] by the game's own callback (v1.15.33
+    /// 0x140105980): without what has no contact response, the ghosts and
+    /// what is of group 0x1000.
+    pub fn ray_solid(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<RayAllHit> {
+        let mut buffer = [ffi::SwRayHit::default(); 16];
+        let mut more = Vec::new();
+        let n = unsafe { ffi::swb_ray_solid(self.raw, from.as_ptr(), to.as_ptr(), group, mask, buffer.as_mut_ptr(), buffer.len() as c_int) } as usize;
+        let hits = if n <= buffer.len() {
+            &buffer[..n]
+        } else {
+            more.resize(n, ffi::SwRayHit::default());
+            unsafe { ffi::swb_ray_solid(self.raw, from.as_ptr(), to.as_ptr(), group, mask, more.as_mut_ptr(), n as c_int) };
+            &more[..]
+        };
+        hits.iter().map(all_hit).collect()
     }
 
     /// The user values of the objects a sphere's box meets in the

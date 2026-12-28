@@ -125,6 +125,9 @@ pub struct Engine {
     /// Its six fluid connections in the vehicle's fluid slots
     /// ([`engine::Pipes`]).
     pub pipes: [u32; 6],
+    /// The vehicle's compartment it is in (`comp+1000` of v1.15.33),
+    /// `u32::MAX` for none.
+    pub compartment: u32,
 }
 
 /// A ray-cast wheel (class 41): brake (on/off), variable brake and
@@ -241,6 +244,8 @@ pub struct JetPart {
     /// the jet fuel of a chamber or an afterburner.
     pub fuel: u32,
     pub buffer: crate::fluid::Volume,
+    /// It blew up (`fire`, `comp+1209` of v1.15.33); damage 0 clears it.
+    pub fire: bool,
 }
 
 /// What a part of a rocket (class 47) is.
@@ -434,6 +439,11 @@ pub struct Train {
     /// The damage of its parts (`crate::damage`), as the logic hands it
     /// on.
     pub damaged: Damaged,
+    /// A jet's tick damaged its parts or blew one up: the logic takes back
+    /// their damage.
+    pub jets_struck: bool,
+    /// The engines (class 5) whose coolant boiled over in this tick.
+    pub boiled: Vec<u32>,
 }
 
 /// The damage (`comp+8`) of the parts of a drive whose ticks read it, each
@@ -684,7 +694,31 @@ impl Train {
                 wheel::turn_together(track, &mut self.wheels, |w| (&w.params, &mut w.state));
             }
             self.modular.post(numbers, self.rules.vehicle_damage);
+            // The engines' step C (`sub_1402B5BF0` of v1.15.33), the same
+            // test of the coolant as a coolant manifold's.
+            self.boiled.clear();
+            for (i, e) in self.engines.iter_mut().enumerate() {
+                if super::modular::boil(&e.state.coolant, &mut e.state.boiled) {
+                    self.boiled.push(i as u32);
+                }
+            }
         }
+    }
+
+    /// A jet part broke: it and every part joined to it get at least one
+    /// more damage than it has (`sub_1402BD5C0`), at once, for those that
+    /// tick after it too.
+    fn strike_jet(&mut self, index: u32) {
+        let j = self.jet_parts[index as usize];
+        let level = (hurt(&self.damaged.jet_parts, index) + 1).min(crate::damage::MAX_DAMAGE);
+        let joined = self.jets[j.chain as usize].joined(j.part as usize);
+        self.damaged.jet_parts.resize(self.jet_parts.len(), 0);
+        for (part, damage) in self.jet_parts.iter().zip(&mut self.damaged.jet_parts) {
+            if part.chain == j.chain && joined.contains(&(part.part as usize)) {
+                *damage = (*damage).max(level);
+            }
+        }
+        self.jets_struck = true;
     }
 
     /// The tracks of the vehicle's bodies (`sub_1403C08C0` for each body in
@@ -869,7 +903,7 @@ impl Train {
         let j = self.jet_parts[index as usize];
         // An intake under the water loses a fifth of its speed a tick, with
         // the game's `vehicle_damage` only (settings+0x4A, `read_aero.md`
-        // 5.3); its damage is not dealt here.
+        // 5.3), and breaks the engine if it was turning.
         let flooded = self.rules.vehicle_damage
             && place.is_some_and(|(frame, world)| {
                 let at = frame.point(frame.turn(self.jets[j.chain as usize].params[j.part as usize].mount.position));
@@ -929,7 +963,8 @@ impl Train {
             buffer.recount();
         }
         self.jet_parts[index as usize].buffer = buffer;
-        let part = &chain.parts[j.part as usize];
+        let part = &mut chain.parts[j.part as usize];
+        let struck = std::mem::take(&mut part.struck);
         // A turbine's electricity goes straight into its slot's store in
         // its own tick, when it made some (0x140266983..0x14026699A).
         if chain.params[j.part as usize].kind == crate::flight::attributes::JET_TURBINE && part.generated > 0.0 {
@@ -937,6 +972,27 @@ impl Train {
         }
         let out = j.outputs as usize;
         numbers[out..out + 3].copy_from_slice(&part.outputs);
+        let rps = part.rps;
+        // What blows up (`sub_1402B8DC0`): a chamber that turns too fast,
+        // which damages the whole engine (line 1513), and an exhaust that
+        // is damaged by 2 or more (line 1061). Each once, until it is
+        // repaired; the explosion itself is only seen, and every client
+        // makes its own.
+        let bursts = !j.fire
+            && self.rules.engine_overheating
+            && self.rules.vehicle_damage
+            && match kind {
+                crate::flight::attributes::JET_CHAMBER => rps > crate::flight::jet::CHAMBER_BURSTS,
+                crate::flight::attributes::JET_EXHAUST => hurt(&self.damaged.jet_parts, index) >= 2,
+                _ => false,
+            };
+        if bursts {
+            self.jet_parts[index as usize].fire = true;
+            self.jets_struck = true;
+        }
+        if struck || (bursts && kind == crate::flight::attributes::JET_CHAMBER) {
+            self.strike_jet(index);
+        }
         self.add_pushes(j.body, pushed.map(thrusting));
     }
 
@@ -1199,7 +1255,8 @@ impl Train {
         // degrees it was built with.
         let ambient = (world.clock().elapsed % engine::AMBIENT_PERIOD == 0).then(|| {
             let frame = place.map_or(&NOWHERE, |(frame, _)| frame);
-            ambient(world, frame.point(frame.turn(e.position)))
+            let room = self.fluids.compartments.get(e.compartment as usize).map(|room| (e.compartment, room.v.temp));
+            world.ambient(frame.point(frame.turn(e.position)), room)
         });
         // The misfire goes by the EMP counter of its electric slot.
         e.state.damage = self.power.slots.get(e.electric as usize).map_or(0, |s| s.emp as u32);
@@ -1381,22 +1438,24 @@ impl Train {
     /// every tick before anything else is looked at (0x1402C580E), so it
     /// runs in a tick of electricity only as well; then its input is 0 or
     /// there is no DLC, and it pushes nothing.
-    pub fn stabilizer<W: Surroundings>(&mut self, index: u32, numbers: &[f32], place: Option<(&BodyFrame, &W)>) {
+    /// So does a damaged one (`sub_140319A20` of v1.15.33).
+    pub fn stabilizer<W: Surroundings>(&mut self, index: u32, numbers: &[f32], damaged: bool, place: Option<(&BodyFrame, &W)>) {
         if !self.ticked && !self.power_only {
             return;
         }
         let w = self.stabilizers[index as usize];
         let frame = place.map_or(&NOWHERE, |(frame, _)| frame);
         let mut tap = Tap { grid: &mut self.power, slot: w.electric };
-        let pushed = gyro::reaction_wheel(&w.params, numbers[w.input as usize], false, frame, self.rules.space_dlc, &mut tap);
+        let pushed = gyro::reaction_wheel(&w.params, numbers[w.input as usize], damaged, frame, self.rules.space_dlc, &mut tap);
         if place.is_some() {
             self.add_pushes(w.body, pushed.into_iter().flatten());
         }
     }
 
     /// A parachute's tick (`sub_1402579E0`, step B); in no world it is
-    /// still air.
-    pub fn parachute<W: Surroundings>(&mut self, index: u32, bools: &[bool], place: Option<(&BodyFrame, &W)>) {
+    /// still air. A damaged one is not deployed, whatever its input
+    /// (`sub_1402ABEE0` of v1.15.33, line 88).
+    pub fn parachute<W: Surroundings>(&mut self, index: u32, bools: &[bool], damaged: bool, place: Option<(&BodyFrame, &W)>) {
         if !self.ticked {
             return;
         }
@@ -1406,7 +1465,7 @@ impl Train {
             Some((frame, world)) => (frame, wind(world, frame)),
             None => (&NOWHERE, [0.0; 3]),
         };
-        let pushed = crate::flight::parachute::tick(&p.params, &mut p.state, deploy, false, frame, air);
+        let pushed = crate::flight::parachute::tick(&p.params, &mut p.state, deploy, damaged, frame, air);
         let body = p.body;
         if place.is_some() {
             self.add_pushes(body, pushed);
@@ -1415,11 +1474,10 @@ impl Train {
 }
 
 /// The temperature of the air (or the sea, below its surface) at a point
-/// (`sub_140224EA0` without fires and heaters near, which this server has
-/// none of; `read_drive_logic.md` 3.2): the weather's, as the temperature
-/// sensor reads it.
+/// (`sub_140224EA0`; `read_drive_logic.md` 3.2): the weather's and the
+/// fires' near, as the temperature sensor reads it.
 pub fn ambient(world: &dyn crate::logic::sensor::Sensing, at: [f64; 3]) -> f32 {
-    crate::logic::sensor::temperature(world.weather_field(at[0], at[2]), world.water_height(at[0], at[2]), at)
+    world.ambient(at, None)
 }
 
 /// The frame of a vehicle's body, by its place in the vehicle's document,

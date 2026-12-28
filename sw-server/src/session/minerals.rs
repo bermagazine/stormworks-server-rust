@@ -6,6 +6,7 @@
 //! and given back in event 65 as they are now to whoever joins later.
 
 use super::*;
+use sw_core::hazards::Contamination;
 use sw_core::minerals::{Dug, Minerals, Sensor};
 
 /// Event 65's blob that carries the deposits. The peers told of them are
@@ -24,6 +25,8 @@ impl Sessions {
         self.minerals = Minerals::new(blobs.as_ref().and_then(|b| Minerals::read_blob(&b[BLOB])).unwrap_or_default());
         // The oil deposits, the third array of the first blob.
         self.oil = blobs.as_ref().and_then(|b| sw_core::oil::Oil::read_blob(&b[0])).unwrap_or_default();
+        // The contaminated places, its second.
+        self.contamination = blobs.as_ref().and_then(|b| sw_core::hazards::read_blob(&b[0])).unwrap_or_default();
     }
 
     /// The deposits of the world.
@@ -115,28 +118,28 @@ pub fn drill_pass(minerals: &mut Minerals, vehicles: &mut [crate::vehicle::Vehic
 }
 
 /// Event 65 (its body) with its fifth blob made from the mineral
-/// deposits there are now and the oil deposits of its first; a blob this
-/// server could not read stays as it was.
-pub(super) fn env_with_minerals(body: &[u8], minerals: &Minerals, oil: &sw_core::oil::Oil) -> Option<PoolItem> {
+/// deposits there are now and the oil deposits and contaminated places of
+/// its first; a blob this server could not read stays as it was.
+pub(super) fn env_with_minerals(body: &[u8], minerals: &Minerals, oil: &sw_core::oil::Oil, contamination: &[Contamination]) -> Option<PoolItem> {
     let Some(Event::LoadEnvState { mut blobs }) = Event::decode_body(65, &mut sw_proto::Reader::new(body)) else {
         return None;
     };
     if Minerals::read_blob(&blobs[BLOB]).is_some() {
         blobs[BLOB] = minerals.write_blob();
     }
-    if let Some(first) = oil.write_blob(&blobs[0]) {
+    if let Some(first) = oil.write_blob(&blobs[0]).and_then(|first| sw_core::hazards::write_blob(&first, contamination)) {
         blobs[0] = first;
     }
     Event::LoadEnvState { blobs }.to_item().ok()
 }
 
 /// Event 65 as the world is now: its fish ([`fish::env_with_wildlife`]),
-/// its mineral and oil deposits. What a joining client is told and what a
-/// save keeps.
-pub(super) fn env_now(world: &World, wildlife: &sw_core::fish::Wildlife, minerals: &Minerals, oil: &sw_core::oil::Oil) -> Option<PoolItem> {
+/// its mineral and oil deposits, its contaminated places. What a joining
+/// client is told and what a save keeps.
+pub(super) fn env_now(world: &World, wildlife: &sw_core::fish::Wildlife, minerals: &Minerals, oil: &sw_core::oil::Oil, contamination: &[Contamination]) -> Option<PoolItem> {
     let fish = fish::env_with_wildlife(world, wildlife);
     let body = fish.as_ref().map(|f| &f.body[..]).or_else(|| world.recorded(65))?;
-    env_with_minerals(body, minerals, oil)
+    env_with_minerals(body, minerals, oil, contamination)
 }
 
 #[cfg(test)]

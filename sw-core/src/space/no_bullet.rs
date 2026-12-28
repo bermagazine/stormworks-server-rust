@@ -81,6 +81,9 @@ impl Space {
     pub(super) fn bullet_ray_all(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<super::AllHit> {
         Vec::new()
     }
+    pub(super) fn bullet_ray_solid(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<super::AllHit> {
+        Vec::new()
+    }
     pub(super) fn bullet_pad_ray(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<(super::AllHit, Option<super::GroundObject>)> {
         Vec::new()
     }

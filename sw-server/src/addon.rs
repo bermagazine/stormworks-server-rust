@@ -30,10 +30,33 @@ use sw_proto::{Event, Object, PoolItem, Transform};
 /// `onVehicleSpawn` must not hold the tick up for ever).
 const CALLBACKS_PER_TICK: usize = 256;
 
-/// The callbacks the original queues itself (`game+416`, types 0 to 7 of
-/// `sub_14052E1D0`, 1.15.33); every other one it calls at once.
-const QUEUED: [&str; 8] =
-    ["onVehicleSpawn", "onVehicleLoad", "onVehicleUnload", "onVehicleTeleport", "onVehicleDespawn", "onObjectLoad", "onObjectUnload", "onGroupSpawn"];
+type Callback = (&'static str, Vec<Arg>);
+
+/// The callbacks to call, each kind in the order it happened. v1.15.33
+/// calls most of them at once, and queues others (`world+416`) for one round
+/// right before the `onTick`s (`sub_14052E1D0`, from `sub_140613750` line
+/// 1418), so after all of those: loads and unloads, and the teleports and
+/// spawns of `server.setVehiclePos`, `spawnVehicle` and the like. Which it
+/// is hangs on who calls, not on the callback: a workbench's and an addon
+/// component's spawn (`sub_140654240`, `sub_140600D70`) and a vehicle sent
+/// back to its workbench (`sub_140657B70`) are told at once.
+/// Measured: a respawn's two drops, `onPlayerRespawn`, then `onObjectLoad`
+/// twice.
+#[derive(Default)]
+struct Waiting {
+    at_once: VecDeque<Callback>,
+    queued: VecDeque<Callback>,
+}
+
+impl Waiting {
+    fn next(&mut self) -> Option<Callback> {
+        self.at_once.pop_front().or_else(|| self.queued.pop_front())
+    }
+
+    fn len(&self) -> usize {
+        self.at_once.len() + self.queued.len()
+    }
+}
 
 /// Scene slot +656: sub_1405B0EC0 -> sub_140483230 (1.15.27).
 /// The two original grids are 256x256 at (0,0,0) and 96x96 at
@@ -176,8 +199,7 @@ impl std::fmt::Debug for AddonHost {
 }
 
 struct State {
-    /// Callbacks to call, with their arguments, in the order they happened.
-    pending: VecDeque<(&'static str, Vec<Arg>)>,
+    pending: Waiting,
     map_ids: i64,
     settings: Vec<(&'static str, Setting)>,
     dlc: [bool; 3],
@@ -861,12 +883,12 @@ impl Sessions {
     /// `onDestroy`, then the playlists read anew from their folders and run
     /// with the `g_savedata` they had before it, `onCreate(false)`. What
     /// they made in the world stays. The callbacks waiting that the original
-    /// calls at once are the old scripts' still, those it queues itself
-    /// ([`QUEUED`]) the new ones'.
+    /// calls at once are the old scripts' still, those it queues itself the
+    /// new ones' ([`Waiting`]).
     pub fn reload_playlists(&mut self, cfg: &ServerConfig, server_dir: &Path) -> usize {
         for _ in 0..CALLBACKS_PER_TICK {
             let Some(pending) = self.addons.as_mut().map(|h| &mut h.state.pending) else { return 0 };
-            let Some((callback, args)) = pending.iter().position(|(callback, _)| !QUEUED.contains(callback)).and_then(|at| pending.remove(at)) else { break };
+            let Some((callback, args)) = pending.at_once.pop_front() else { break };
             let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
             self.addon_notes(notes);
         }
@@ -957,7 +979,7 @@ impl Sessions {
             addons.add_playlist(info, &source);
         }
         let state = State {
-            pending: VecDeque::new(),
+            pending: Waiting::default(),
             map_ids,
             settings: settings(cfg),
             dlc: [cfg.dlc_weapons, cfg.dlc_arid, cfg.dlc_space],
@@ -1126,10 +1148,18 @@ impl Sessions {
         self.addons.as_ref().is_some_and(|h| h.addons.handles(callback))
     }
 
-    /// Notes a callback for the addons to be told at the end of the tick.
+    /// Notes a callback for the addons, one the original calls at once
+    /// ([`Waiting`]).
     pub(super) fn addon_event(&mut self, callback: &'static str, args: Vec<Arg>) {
         if let Some(host) = &mut self.addons {
-            host.state.pending.push_back((callback, args));
+            host.state.pending.at_once.push_back((callback, args));
+        }
+    }
+
+    /// Notes one the original queues ([`Waiting`]).
+    pub(super) fn addon_queue(&mut self, callback: &'static str, args: Vec<Arg>) {
+        if let Some(host) = &mut self.addons {
+            host.state.pending.queued.push_back((callback, args));
         }
     }
 
@@ -1207,12 +1237,16 @@ impl Sessions {
     /// took of the money ([`Sessions::charge_spawn`]), a number (`(double)`
     /// of an int, `sub_1404C3D10`); 0 for every spawn but a player's.
     pub(super) fn addon_vehicle_spawned(&mut self, vehicle_id: u32, peer: Option<u16>, cost: i32) {
-        if self.addons.is_none() {
-            return;
+        if let Some(args) = self.vehicle_spawn_args(vehicle_id, peer, cost) {
+            self.addon_event("onVehicleSpawn", args);
         }
-        let Some(v) = self.world.as_ref().and_then(|w| w.record(vehicle_id)) else { return };
+    }
+
+    fn vehicle_spawn_args(&self, vehicle_id: u32, peer: Option<u16>, cost: i32) -> Option<Vec<Arg>> {
+        self.addons.as_ref()?;
+        let v = self.world.as_ref()?.record(vehicle_id)?;
         let [x, y, z] = v.transform.pos;
-        let args = vec![
+        Some(vec![
             Arg::Int(i64::from(vehicle_id)),
             Arg::Int(peer.map_or(-1, i64::from)),
             Arg::Num(x),
@@ -1220,8 +1254,7 @@ impl Sessions {
             Arg::Num(z),
             Arg::Num(f64::from(cost)),
             Arg::Int(i64::from(v.group_id)),
-        ];
-        self.addon_event("onVehicleSpawn", args);
+        ])
     }
 
     /// `onGroupSpawn(group_id, peer_id, x, y, z, cost)` for the group
@@ -1237,24 +1270,31 @@ impl Sessions {
     }
 
     /// What `server.spawnVehicle` and `spawnAddonVehicle` made: here the
-    /// group's callback is the first (`sub_1405F8290`, 1.15.33).
+    /// group's callback is the first, and all are queued (`sub_1405F8290`,
+    /// `sub_1405F84D0`, 1.15.33).
     fn addon_host_spawned(&mut self, ids: &[u32], group: u32) {
-        self.addon_group_event(ids[0], None, 0);
+        if let Some(args) = self.group_spawn_args(ids[0], None, 0) {
+            self.addon_queue("onGroupSpawn", args);
+        }
         for one in ids {
-            self.addon_vehicle_spawned(*one, None, 0);
+            if let Some(args) = self.vehicle_spawn_args(*one, None, 0) {
+                self.addon_queue("onVehicleSpawn", args);
+            }
         }
         self.addon_group_loaded(group);
     }
 
     fn addon_group_event(&mut self, vehicle_id: u32, peer: Option<u16>, cost: i32) {
-        if self.addons.is_none() {
-            return;
+        if let Some(args) = self.group_spawn_args(vehicle_id, peer, cost) {
+            self.addon_event("onGroupSpawn", args);
         }
-        let Some(v) = self.world.as_ref().and_then(|w| w.record(vehicle_id)) else { return };
+    }
+
+    fn group_spawn_args(&self, vehicle_id: u32, peer: Option<u16>, cost: i32) -> Option<Vec<Arg>> {
+        self.addons.as_ref()?;
+        let v = self.world.as_ref()?.record(vehicle_id)?;
         let [x, y, z] = v.transform.pos;
-        let group = v.group_id;
-        let args = vec![Arg::Int(i64::from(group)), Arg::Int(peer.map_or(-1, i64::from)), Arg::Num(x), Arg::Num(y), Arg::Num(z), Arg::Num(f64::from(cost))];
-        self.addon_event("onGroupSpawn", args);
+        Some(vec![Arg::Int(i64::from(v.group_id)), Arg::Int(peer.map_or(-1, i64::from)), Arg::Num(x), Arg::Num(y), Arg::Num(z), Arg::Num(f64::from(cost))])
     }
 
     fn addon_group_loaded(&mut self, group: u32) {
@@ -1268,12 +1308,15 @@ impl Sessions {
         // spawned, the others when one comes (`session::streamer`).
         let ids: Vec<u32> = self.world.as_ref().map_or_else(Vec::new, |w| w.spawned().iter().filter(|v| v.group_id == group).map(|v| v.id).collect());
         for id in ids {
-            self.addon_event("onVehicleLoad", vec![Arg::Int(i64::from(id))]);
+            self.addon_queue("onVehicleLoad", vec![Arg::Int(i64::from(id))]);
         }
     }
 
     /// The addons' part of the tick: what happened since the last, then
-    /// `onTick(1)`, then what that brought about.
+    /// `onTick` with the rate of the world's clock in this tick (v1.15.33
+    /// `sub_140613750` line 1440 asks `sub_14060ACB0`, `world+766160`: 1,
+    /// or 400 while everybody sleeps; measured), then what that brought
+    /// about.
     pub(super) fn run_addons(&mut self) {
         if self.addons.is_none() {
             return;
@@ -1281,9 +1324,10 @@ impl Sessions {
         self.own_peer_joins();
         self.drain_addon_events();
         let players = self.peer_ring().count();
+        let rate = i64::from(self.clock_went);
         let mut told = Vec::new();
         let notes = self.with_addons(|addons, game| {
-            let (notes, lines) = addons.tick(game, players);
+            let (notes, lines) = addons.tick(game, players, rate);
             told = lines;
             notes
         });
@@ -1493,7 +1537,7 @@ impl Sessions {
 
     fn drain_addon_events(&mut self) {
         for _ in 0..CALLBACKS_PER_TICK {
-            let Some((callback, args)) = self.addons.as_mut().and_then(|h| h.state.pending.pop_front()) else { return };
+            let Some((callback, args)) = self.addons.as_mut().and_then(|h| h.state.pending.next()) else { return };
             let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
             self.addon_notes(notes);
         }
@@ -1798,12 +1842,17 @@ impl Host for Game<'_> {
             // `offset_vehicle`; this puts the vehicle there at rest.
             let mut kept = self.vehicle_transform(vehicle_id)?;
             kept[12..15].copy_from_slice(&m[12..15]);
+            // Its bodies are not made anew: it stays as old as it was.
+            let age = self.s.physics.as_ref().map_or(0, |p| p.age(vehicle_id));
             self.set_vehicle_transform(vehicle_id, kept);
+            if let Some(physics) = &mut self.s.physics {
+                physics.set_age(vehicle_id, age);
+            }
         } else {
             // `sub_1405A8710` queues the teleport (type 3) with where the
             // vehicle was, for `onVehicleTeleport(vehicle_id, peer_id, x,
             // y, z)` (`sub_1404DBA40`); a script's call has peer -1.
-            self.s.addon_event("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(old[0]), Arg::Num(old[1]), Arg::Num(old[2])]);
+            self.s.addon_queue("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(old[0]), Arg::Num(old[1]), Arg::Num(old[2])]);
             // Its ropes to vehicles of other spawns go (`sub_1405FCC70` of
             // v1.15.33, event 186), and those between its spawn's other
             // vehicles; its own within the spawn stay: here the vehicle is
@@ -2072,7 +2121,7 @@ impl Host for Game<'_> {
         }
         let group = self.s.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
         self.s.part_ropes(&group, &[vehicle_id], true);
-        self.s.addon_event("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(x), Arg::Num(y), Arg::Num(z)]);
+        self.s.addon_queue("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(x), Arg::Num(y), Arg::Num(z)]);
         true
     }
 
@@ -2400,6 +2449,10 @@ impl Host for Game<'_> {
     }
 
     fn tell_item(&mut self, peer: Option<u16>, type_id: u32, body: Vec<u8>) {
+        // clearRadiation (0x140513530): the host is one of those it tells.
+        if type_id == 159 && peer.is_none() {
+            self.s.contamination.clear();
+        }
         // The original queues it on each in-game peer's connection that
         // matches (`peer+128`), 0xFFFF for every one.
         let item = PoolItem { type_id, body };
@@ -2976,7 +3029,7 @@ impl Sessions {
     /// An object of the ring `game+21224` by id: a player's character, a
     /// character a player left, a loose object, or one the streamer keeps
     /// away or is loading (the ring has them all, loaded or not).
-    fn object_ref(&self, object_id: u32) -> Option<&Object> {
+    pub(super) fn object_ref(&self, object_id: u32) -> Option<&Object> {
         self.peers
             .iter()
             .filter_map(|p| p.character.as_ref())
@@ -3122,6 +3175,7 @@ mod tests {
             map_vehicles: Default::default(),
             scope: None,
             talking: false,
+            asleep: false,
         });
         let initial = Game { s: &mut s }.player_look_direction(1).unwrap();
         assert!(
@@ -4747,6 +4801,7 @@ mod tests {
         s.spawn_vehicle("block", definition, Transform::default()).unwrap();
         let vehicles = s.world.as_ref().unwrap().records().count();
         assert!(vehicles > 0);
+        s.contamination = vec![sw_core::hazards::Contamination { at: [0.0; 3], radius: 200.0, amount: 1.0 }];
         let script = b"function onTick() if done then return end done = true\n\
               local a = server.getPlayerCharacterID(1) local b = server.getPlayerCharacterID(2)\n\
               given = server.setCharacterItem(a, 2, 15, true, 3, 50)\n\
@@ -4817,6 +4872,7 @@ mod tests {
         assert!(to_alice.contains(&Event::KillCharacter { object_id: b }.to_item().unwrap()));
         assert!(to_alice.contains(&PoolItem { type_id: 141, body: vec![2, 0, 1, 1] }));
         assert!(to_alice.contains(&PoolItem { type_id: 159, body: Vec::new() }));
+        assert!(s.contamination.is_empty(), "the server's own as well");
         assert!(to_alice.iter().any(|i| i.type_id == 90 && i.body[..12] == [0.5f32, 0.25, 0.75].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()[..]));
         assert!(to_alice.iter().any(|i| i.type_id == 169 && i.body[..8] == (1u64 | (u64::from(-1i32 as u32) << 32)).to_le_bytes()));
         let fish = Event::SpawnFish { dword_10: 8, dword_14: 3, position: [0.0; 3], direction: [0.0, 0.0, 1.0], float_3c: 1.0 };
@@ -4890,6 +4946,26 @@ mod tests {
         assert_eq!(read(&s, "id"), Some(first + 1.0));
     }
 
+    /// What the original queues is told after all it calls at once, right
+    /// before `onTick` (`sub_14052E1D0`), by where it comes from and not by
+    /// the callback's name.
+    #[test]
+    fn what_the_original_queues_is_told_last() {
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        let script = b"heard = '' local function hear(what) heard = heard .. what .. ';' end\n\
+            function onVehicleSpawn(id) hear('spawn ' .. id) end function onVehicleLoad(id) hear('load ' .. id) end\n\
+            function onToggleMap() hear('map') end function onTick(ticks) hear('tick ' .. ticks) end";
+        s.set_addons(&ServerConfig::default(), vec![("Order".into(), "missions/order".into(), script.to_vec())]);
+        s.begin_tick(16, 16);
+        s.addon_queue("onVehicleSpawn", vec![Arg::Int(5)]);
+        s.addon_queue("onVehicleLoad", vec![Arg::Int(5)]);
+        s.addon_event("onToggleMap", vec![Arg::Int(1), Arg::Bool(true)]);
+        s.addon_event("onVehicleSpawn", vec![Arg::Int(6)]);
+        s.run_addons();
+        assert_eq!(global_text(&s, "heard").as_deref(), Some("map;spawn 6;spawn 5;load 5;tick 1;"));
+    }
+
     /// `?reload_scripts`: the text read again from its folder, with the
     /// addon's `g_savedata` as it was before `onDestroy` and the zones there
     /// were. Of the callbacks waiting the old text hears what the original
@@ -4917,7 +4993,7 @@ mod tests {
             "g_savedata = {n = 2} function onCreate(new) again = new and 0 or 1 n = g_savedata.n map = g_savedata.map end\n\
              function onToggleMap() late = 1 end function onVehicleLoad(id) loaded = id end",
         );
-        s.addon_event("onVehicleLoad", vec![Arg::Int(5)]);
+        s.addon_queue("onVehicleLoad", vec![Arg::Int(5)]);
         s.addon_event("onToggleMap", vec![Arg::Int(1), Arg::Bool(true)]);
         assert_eq!(s.reload_playlists(&cfg, &folder), 1);
         s.run_addons();
@@ -4965,7 +5041,7 @@ mod tests {
         assert_eq!(["early", "first", "x", "tile"].map(|n| global_number(&s, n)), [0.0, 2.0, 3000.0, 4.0]);
         // No script here hears of the oil: nothing waits for one.
         s.nature_step();
-        assert!(s.addons.as_ref().unwrap().state.pending.is_empty());
+        assert!(s.addons.as_ref().unwrap().state.pending.len() == 0);
         // Who joins now is told of both as they are.
         tick(&mut s, &cfg, 2, 43, &[named("bob")]);
         let out = tick(&mut s, &cfg, 2, 43, &[Message::SetLoaded]);

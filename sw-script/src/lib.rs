@@ -22,9 +22,8 @@
 //!   all the same, for what a script works out in it: `getWidth` and
 //!   `getHeight` answer there, and the rest draws nothing;
 //! * `map` is two calculations; `debug.log` goes nowhere;
-//! * `async.httpGet` is still a no-op here. The original queues an HTTP
-//!   request and calls `httpReply` with the answer; that path remains
-//!   unported;
+//! * `async.httpGet` asks a port of this machine for something and
+//!   `httpReply` gets the answer ([`requests`]);
 //! * the first error - in the text, while it is first run, in `onTick` -
 //!   stops the script for good: `onTick` is not called again and its
 //!   outputs stay as they were.
@@ -47,6 +46,7 @@ use mlua::{ffi, ChunkMode, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
 pub use mlua;
 pub mod addon;
 pub mod playlist;
+pub mod requests;
 pub mod savedata;
 pub mod turn;
 
@@ -129,6 +129,8 @@ pub const SOURCE_LIMIT: usize = 8192;
 pub const STOPPED_IN_TICK: u32 = 2;
 /// The script's text is no Lua, or failed when it was first run.
 pub const STOPPED_AT_LOAD: u32 = 3;
+/// The script was stopped by an error in `httpReply` (0x14024D080).
+pub const STOPPED_IN_REPLY: u32 = 5;
 
 /// What a script sees besides the three libraries.
 pub(crate) const GLOBALS: [&str; 9] = ["ipairs", "next", "pairs", "tonumber", "tostring", "type", "math", "table", "string"];
@@ -212,6 +214,10 @@ struct Shared {
     /// Start time of the current load or onTick call, in wrapping milliseconds.
     started: AtomicU32,
     properties: Arc<[Property]>,
+    /// What `async.httpGet` asked for, and whether it ever did: a script
+    /// that never does pays for it with one look at this.
+    asked: requests::Asked,
+    asks: AtomicBool,
 }
 
 /// One script block.
@@ -228,6 +234,7 @@ pub struct Script {
     worst: i64,
     /// Its `onDraw` failed once and is not called again.
     draw_failed: Option<String>,
+    under_way: requests::UnderWay,
 }
 
 impl std::fmt::Debug for Script {
@@ -282,15 +289,17 @@ impl Script {
             instructions: AtomicI64::new(0),
             started: AtomicU32::new(0),
             properties: properties.into(),
+            asked: Default::default(),
+            asks: AtomicBool::new(false),
         });
         let lua = match sandbox(&shared) {
             Ok(lua) => lua,
             Err(e) => {
                 let failed = Some(format!("the script's state could not be made: {e}"));
-                return Script { lua: Lua::new(), shared, source, failed, stopped: STOPPED_AT_LOAD, worst: 0, draw_failed: None };
+                return Script { lua: Lua::new(), shared, source, failed, stopped: STOPPED_AT_LOAD, worst: 0, draw_failed: None, under_way: Default::default() };
             }
         };
-        let mut script = Script { lua, shared, source, failed: None, stopped: 0, worst: 0, draw_failed: None };
+        let mut script = Script { lua, shared, source, failed: None, stopped: 0, worst: 0, draw_failed: None, under_way: Default::default() };
         // Text only: a compiled chunk can be made to do anything.
         script.shared.started.store(monotonic_millis(), Relaxed);
         script.shared.instructions.store(0, Relaxed);
@@ -343,11 +352,36 @@ impl Script {
     /// One tick: the script's `onTick` is called with `input` to read and
     /// `output` to write. What it does not set in `output` stays as it
     /// was. A script without `onTick`, or one that was stopped, does
-    /// nothing.
+    /// nothing but wait for the answers to its requests.
     pub fn tick(&mut self, input: &Composite, output: &mut Composite) {
+        self.call_tick(input, output);
+        if self.shared.asks.load(Relaxed) {
+            self.requests();
+        }
+    }
+
+    /// The script's requests, after its `onTick` (0x14024CD20). The time
+    /// limit of `httpReply` runs from the last `onTick` on, as the
+    /// original's does: a stopped script's is over at its first return.
+    fn requests(&mut self) {
+        self.under_way.start(&self.shared.asked);
+        while let Some((port, request, reply)) = self.under_way.answered() {
+            // One without `httpReply` is not told.
+            let Ok(Value::Function(told)) = self.lua.globals().get::<Value>("httpReply") else { continue };
+            let running = Running::new(&self.shared);
+            let called = self.lua.create_string(&request).and_then(|request| told.call::<()>((port, request, self.lua.create_string(&reply)?)));
+            drop(running);
+            if let Err(e) = called {
+                (self.failed, self.stopped) = (Some(reason(&e)), STOPPED_IN_REPLY);
+            }
+        }
+    }
+
+    fn call_tick(&mut self, input: &Composite, output: &mut Composite) {
         if self.failed.is_some() {
             return;
         }
+        self.shared.started.store(monotonic_millis(), Relaxed);
         // Looked up by its name every tick: a script may define it late,
         // or put something else in its place.
         let on_tick = match self.lua.globals().get::<Value>("onTick") {
@@ -362,7 +396,6 @@ impl Script {
             shared.output_numbers[channel].store(output.numbers[channel].to_bits(), Relaxed);
         }
         shared.instructions.store(0, Relaxed);
-        shared.started.store(monotonic_millis(), Relaxed);
         shared.in_tick.store(true, Relaxed);
         let running = Running::new(shared);
         let called = on_tick.call::<()>(());
@@ -583,9 +616,25 @@ fn sandbox(shared: &Arc<Shared>) -> mlua::Result<Lua> {
     )?;
     globals.set("map", map)?;
 
-    // No request is ever made, and so no `httpReply` ever called.
     let r#async = lua.create_table()?;
-    r#async.set("httpGet", lua.create_function(|_, _: MultiValue| Ok(()))?)?;
+    let io = shared.clone();
+    r#async.set(
+        "httpGet",
+        lua.create_function(move |lua, args: MultiValue| {
+            if args.len() == 2 {
+                let request = match &args[1] {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Integer(_) | Value::Number(_) => lua.coerce_string(args[1].clone())?,
+                    _ => None,
+                };
+                if let Some(request) = request {
+                    io.asked.ask(whole(number(lua, &args[0])), &request.as_bytes());
+                    io.asks.store(true, Relaxed);
+                }
+            }
+            Ok(())
+        })?,
+    )?;
     globals.set("async", r#async)?;
     // The original hands the text to a debugger, if one listens.
     let debug = lua.create_table()?;
@@ -648,9 +697,13 @@ fn number(lua: &Lua, value: &Value) -> f64 {
 /// to a whole number towards 0. The original converts to 32 bits, which
 /// makes of what does not fit a number that is no channel.
 fn channel(index: f64) -> Option<usize> {
-    let whole = if index > -2_147_483_649.0 && index < 2_147_483_648.0 { index as i32 } else { i32::MIN };
-    let place = whole.wrapping_sub(1) as u32;
+    let place = whole(index).wrapping_sub(1) as u32;
     (place < CHANNELS as u32).then_some(place as usize)
+}
+
+/// `cvttsd2si` to 32 bits.
+fn whole(value: f64) -> i32 {
+    if value > -2_147_483_649.0 && value < 2_147_483_648.0 { value as i32 } else { i32::MIN }
 }
 
 /// The same for `output.setBool`, which converts to 64 bits and looks at
@@ -765,6 +818,8 @@ mod bench {
                 instructions: AtomicI64::new(0),
                 started: AtomicU32::new(0),
                 properties: Arc::from(Vec::new()),
+                asked: Default::default(),
+                asks: AtomicBool::new(false),
             })
         };
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
@@ -850,6 +905,65 @@ mod tests {
         let mut out = Composite::default();
         script.tick(&Composite::default(), &mut out);
         out
+    }
+
+    /// Makes the requests of port 7 at once and those of 8 never; the
+    /// other ports' are the other tests'.
+    fn fake_server() {
+        requests::serve(|port, request, reply| {
+            if port == 7 {
+                let _ = reply.set([b"got ", request].concat());
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_is_answered_after_a_tick() {
+        fake_server();
+        let mut script = plain(
+            "n = 0 told = {} seen = 0
+             async.httpGet(7, '/load')
+             async.httpGet(7) async.httpGet(7, '/x', 1) async.httpGet(0, '/x') async.httpGet(65536, '/x') async.httpGet(7, '')
+             async.httpGet(7, 'a\\nb') async.httpGet(7, '\\127') async.httpGet(7, string.rep('a', 4001)) async.httpGet(7, {})
+             function onTick()
+               n = n + 1
+               if n == 1 then async.httpGet('7.9', 12) async.httpGet(7, string.rep('a', 4000)) end
+               output.setNumber(1, #told)
+               output.setNumber(2, #(told[3] or ''))
+               output.setBool(1, told[1] == '7 /load got /load' and told[2] == '7 12 got 12')
+             end
+             function httpReply(port, request, reply) told[#told + 1] = port .. ' ' .. request .. ' ' .. reply end",
+        );
+        assert_eq!(script.error(), None);
+        // One is set off a tick, after the script's own; what was refused
+        // is no request.
+        let told: Vec<f32> = (0..6).map(|_| run(&mut script).numbers[0]).collect();
+        assert_eq!(told, [0.0, 1.0, 2.0, 3.0, 3.0, 3.0]);
+        let out = run(&mut script);
+        assert_eq!((out.bools, out.numbers[1]), (1, 2.0 + 4000.0 + 1.0 + 4.0 + 4000.0));
+    }
+
+    #[test]
+    fn four_requests_are_under_way_at_most_and_a_wrong_reply_stops_the_script() {
+        fake_server();
+        let mut script = plain("for i = 1, 4 do async.httpGet(8, '/slow') end async.httpGet(7, '/late') function onTick() output.setNumber(1, t or 0) end function httpReply() t = 1 end");
+        for _ in 0..20 {
+            assert_eq!(run(&mut script).numbers[0], 0.0);
+        }
+        assert_eq!(script.under_way.len(), requests::MOST_UNDER_WAY);
+        // `output` works in `onTick` only, and an error is an error.
+        let mut script = plain("async.httpGet(7, '/') function onTick() end function httpReply() output.setNumber(1, 1) end");
+        run(&mut script);
+        assert_eq!(script.stopped(), STOPPED_IN_REPLY);
+        // What waits is bounded.
+        let mut script = plain("function onTick() for i = 1, 5000 do async.httpGet(8, string.rep('a', 4000)) end end");
+        run(&mut script);
+        let waiting = std::iter::from_fn(|| script.shared.asked.take()).count();
+        assert!((4000..4200).contains(&waiting), "{waiting}");
+        // One that has no `httpReply` goes on.
+        let mut script = plain("async.httpGet(7, '/') function onTick() output.setNumber(1, 5) end");
+        run(&mut script);
+        assert_eq!((run(&mut script).numbers[0], script.stopped()), (5.0, 0));
     }
 
     #[test]

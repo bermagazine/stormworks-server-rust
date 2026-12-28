@@ -111,6 +111,15 @@ impl Sessions {
         self.loose.push(object);
     }
 
+    /// The addons are to be told `onObjectLoad(object_id)`: v1.15.33 queues
+    /// it (`sub_14052E810`) for a flare, a glowstick, a bomb, a grenade, a
+    /// drill rod and a dropped item as they are made (flare, glowstick,
+    /// grenade and dropped item measured), not only for what the streamer
+    /// loads. Coal (request 96) has no such call.
+    pub(super) fn object_made(&mut self, object_id: u32) {
+        self.addon_queue("onObjectLoad", vec![sw_script::addon::Arg::Int(i64::from(object_id))]);
+    }
+
     /// The oldest of the objects of `kinds` goes when there are 32 of them
     /// (`sub_140449360`).
     fn keep_fewer(&mut self, kinds: &[u32]) {
@@ -145,7 +154,9 @@ impl Sessions {
             movable_velocity: velocity,
             ..Object::new(world.new_object_id(), ObjectBody::Other(kind), facing(at, velocity))
         };
+        let id = object.id as u32;
         self.add_loose(object);
+        self.object_made(id);
         if flags[0] != 0 {
             self.tell_everyone_item(&PoolItem { type_id: 146, body: body[..40].to_vec() });
         }
@@ -164,7 +175,9 @@ impl Sessions {
             movable_velocity: velocity,
             ..Object::new(world.new_object_id(), ObjectBody::Other(GLOWSTICK), facing(at, velocity))
         };
+        let id = object.id as u32;
         self.add_loose(object);
+        self.object_made(id);
     }
 
     /// Request 95 `spawn_grenade` (case 0x5F): object 67.
@@ -172,7 +185,9 @@ impl Sessions {
         let (Some(at), Some(velocity)) = (vec3d(body, 0), vec3f(body, 24)) else { return };
         let Some(world) = self.world.as_mut() else { return };
         let object = Object { is_discard: true, movable_velocity: velocity, ..Object::new(world.new_object_id(), ObjectBody::Other(GRENADE), facing(at, velocity)) };
+        let id = object.id as u32;
         self.add_loose(object);
+        self.object_made(id);
     }
 
     /// Request 92 `place_bomb` (case 0x5C): a bomb (object 66, item 31 with
@@ -218,7 +233,9 @@ impl Sessions {
             component_voxel: voxel,
         };
         let object = Object { is_discard: true, char_network_peer_id: peer, ..Object::new(world.new_object_id(), ObjectBody::Bomb { item, bomb }, transform) };
+        let id = object.id as u32;
         self.add_loose(object);
+        self.object_made(id);
     }
 
     /// Request 93 `detonate_bomb` (case 0x5D): every bomb the sender placed
@@ -392,6 +409,37 @@ mod tests {
         }
         assert_eq!(told.iter().filter(|i| i.type_id == 155).count(), 1);
         assert!(!s.loose.iter().any(|o| o.kind() == GRENADE));
+    }
+
+    /// `sub_14052E810` for each of them: the addons hear of a flare, a
+    /// glowstick and a grenade once, as they are made (measured on the
+    /// original).
+    #[test]
+    fn what_is_thrown_is_told_to_the_addons_as_loaded() {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        tick(&mut s, &cfg, &[Message::Handshake(good_handshake())]);
+        tick(&mut s, &cfg, &[Message::SetLoaded]);
+        s.set_addons(&cfg, vec![("Watch".into(), "missions/watch".into(), b"seen = ''
+            function onObjectLoad(o) seen = seen .. o .. ';' end".to_vec())]);
+        let mut flare = throw([1.0, 30.0, 2.0], [0.0, 50.0, 0.0]);
+        flare.extend(2.5f32.to_le_bytes());
+        flare.extend(0x11223344u32.to_le_bytes());
+        flare.extend([1, 0, 1, 0, 1, 0]);
+        let mut ids = String::new();
+        let grenade = throw([0.0, 40.0, 0.0], [1.0, 0.0, 0.0]);
+        let glowstick = [&grenade[..], &0x11223344u32.to_le_bytes()].concat();
+        for (type_id, body) in [(87, flare), (88, glowstick), (95, grenade)] {
+            let had: Vec<i32> = s.loose.iter().map(|o| o.id as i32).collect();
+            tick(&mut s, &cfg, &[ask(type_id, body)]);
+            let new = s.loose.iter().find(|o| !had.contains(&(o.id as i32))).unwrap_or_else(|| panic!("nothing made of {type_id}"));
+            ids += &format!("{};", new.id);
+        }
+        tick(&mut s, &cfg, &[]);
+        let seen = s.addons().unwrap().list()[0].global("seen").unwrap();
+        let sw_script::mlua::Value::String(seen) = seen else { panic!("{seen:?}") };
+        assert_eq!(seen.to_str().unwrap(), ids);
     }
 
     /// In the world, with bodies for what is thrown.

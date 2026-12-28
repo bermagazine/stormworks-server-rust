@@ -29,10 +29,9 @@
 //! with its body's sample (`sub_1403C8E40`), is what a fuel rod's air
 //! drifts toward, and shares heat with an assembly's rod through the
 //! liquid in it ([`Room`]).
-//! Not ported: the world's side of a fuel rod (the fire it starts, the
-//! contamination its damage leaves, its heat zone and its radiation
-//! source), the heat zones and fires `sub_140224EA0` adds to the
-//! compartment's temperature, and the sounds.
+//! What a fuel rod does to the world around it, its heat zone, its
+//! radiation and the contamination its damage leaves, is
+//! [`crate::hazards`]. Not ported: the fire it starts, and the sounds.
 
 use std::cell::Cell;
 use crate::hash::HashMap;
@@ -60,8 +59,7 @@ pub struct Part {
     pub kind: u32,
     /// `def+184`.
     pub voxels: u32,
-    /// `comp+8`, 0 to 50 ([`Part::set_damage`]). No damage model feeds it
-    /// yet.
+    /// `comp+8`, 0 to 50 ([`Part::set_damage`]).
     pub damage: u32,
     /// `fuel_spawn` (`comp+1048`, 1 when left out, bounded to 0..1 by the
     /// reader). What reads it was not found.
@@ -80,8 +78,8 @@ pub struct Part {
     pub fuel_factor: f32,
     pub fire: bool,
     /// `comp+1104`: set when it is first damaged, cleared with the fire
-    /// when it is repaired; vt+864 then starts the damage's particles
-    /// (`sub_1402396A0`, not ported).
+    /// when it is repaired; its step C clears it and puts the part on the
+    /// list of what catches fire (`Logic::gather_ignitions`).
     pub damaged: bool,
     /// `comp+1108`: ticks over 1500 degrees, counted to 300.
     pub overheat: u32,
@@ -109,6 +107,11 @@ pub struct Part {
     /// the rotation's second column, not mirrored).
     pub voxel: [i32; 3],
     pub up: [i32; 3],
+    /// Its body in the vehicle's document.
+    pub body: u32,
+    /// What its damage left at its place and [`crate::hazards`] has not
+    /// taken yet.
+    pub spilt: f32,
     /// Its body's centre of mass from the origin of the grid
     /// ([`Nuclear::set_centre`]): what its places are taken from.
     pub centre: [f32; 3],
@@ -172,6 +175,8 @@ impl Part {
             position: [0.0; 3],
             voxel: [0; 3],
             up: [0; 3],
+            body: 0,
+            spilt: 0.0,
             centre: [0.0; 3],
             compartment: NONE,
             guest: false,
@@ -254,6 +259,8 @@ pub struct GuestState {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Nuclear {
     pub parts: Vec<Part>,
+    /// A rod's own tick damaged it: the vehicle's damage is to be told.
+    pub struck: bool,
     /// Which part a component of a body is.
     of: HashMap<(usize, usize), u32>,
 }
@@ -311,7 +318,8 @@ impl Nuclear {
     }
 
     /// Adds a part made for the component `component` of body `body`.
-    pub fn push(&mut self, body: usize, component: usize, part: Part) -> u32 {
+    pub fn push(&mut self, body: usize, component: usize, mut part: Part) -> u32 {
+        part.body = body as u32;
         self.parts.push(part);
         let index = self.parts.len() as u32 - 1;
         self.of.insert((body, component), index);
@@ -479,7 +487,11 @@ impl Nuclear {
         part.settle_clamps();
         match part.kind {
             ASSEMBLY => self.assembly(i, around),
-            FUEL_ROD => fuel_rod(part, around),
+            FUEL_ROD => {
+                let before = part.damage;
+                fuel_rod(part, around);
+                self.struck |= part.damage != before;
+            }
             // Undamaged, it moves toward its target by at most 0.005 a
             // tick (0x140330501..0x14033054B).
             CONTROL_ROD if part.damage == 0 => {
@@ -660,6 +672,7 @@ fn fuel_rod(part: &mut Part, around: &mut Around<'_>) {
         let lost = d * 0.0001;
         if part.fuel_factor > lost {
             part.fuel_factor = clamp(part.fuel_factor - lost, 0.0, 1.0);
+            part.spilt += lost * 10.0;
         }
     }
 }

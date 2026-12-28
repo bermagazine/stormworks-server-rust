@@ -58,6 +58,11 @@ fn world_of(x: i32) -> usize {
 /// `+44`, `+56`.
 const GRIDS: [(i32, i32, i32, i32, f64); 2] = [(0, 0, 256, 256, 0.0), (200, 0, 96, 96, 80_000.0)];
 
+/// The height the tiles of column `x` are at: their world's.
+pub(crate) fn world_height(x: i32) -> f64 {
+    GRIDS[world_of(x)].4
+}
+
 /// Whether a tile is on its world's grid (`sub_140481E00`, `sub_140482320`):
 /// `x` from the centre less half the width, up to and without the centre
 /// plus half; `y` the same.
@@ -222,6 +227,9 @@ pub struct Tiles {
     /// The markers that trade fluid, of every tile activated so far; empty
     /// with the game's own tiles.
     pub trades: Vec<FluidTrade>,
+    /// The heated rooms of the active tiles, by tile
+    /// ([`TileScene::halls`]).
+    halls: Vec<((i32, i32), sw_core::hazards::Hall)>,
     /// What there is to say in the server's log: (is a warning, text).
     notes: Vec<(bool, String)>,
 }
@@ -549,6 +557,7 @@ impl Tiles {
                 let rec = &mut self.worlds[w].records[r];
                 rec.scene = None;
                 rec.stage = Stage::Idle;
+                self.halls.retain(|(tile, _)| *tile != (x, y));
                 if !rec.wanted {
                     self.ground_changes.push(((x, y), false));
                 }
@@ -599,11 +608,18 @@ impl Tiles {
             let markers = scene.fluid_markers();
             self.trades.extend(markers.into_iter().map(|marker| FluidTrade { tile: (x, y), marker, vehicle: 0, active: true, look: true }));
         }
+        self.halls.extend(scene.halls().map(|hall| ((x, y), hall)));
         let open = scene.doors.iter().filter(|d| d.pos_index == 1).count();
         self.notes.push((
             false,
             format!("tiles: ({x}, {y}) {} active: {} door(s), {open} of them open or opening, {} switch(es)", rec.name, scene.doors.len(), scene.switches.len()),
         ));
+    }
+
+    /// The heated rooms of the active tiles, for the parts that read the
+    /// temperature.
+    pub fn halls(&self) -> impl Iterator<Item = sw_core::hazards::Hall> + '_ {
+        self.halls.iter().map(|(_, hall)| *hall)
     }
 
     /// The scene's tick (`sub_140474B90`), and what it moved of the ground.
@@ -1038,6 +1054,34 @@ mod tests {
             removed.extend(removes(&tiles.step(&[], &[])));
         }
         assert_eq!(removed.len(), 25);
+    }
+
+    /// The arctic base's heated rooms (its zones of type 4) are there from
+    /// the tile's activation until it is let go.
+    #[test]
+    fn a_tiles_heated_rooms_are_there_while_it_is_active() {
+        let Some(rom) = std::env::var_os("SW_GAME_ROM").map(PathBuf::from) else { return };
+        let name = "data/tiles/arctic_island_playerbase.xml";
+        let Ok(text) = std::fs::read_to_string(rom.join(name)) else { return };
+        let mut tiles = Tiles::new(Some(rom), [(3, 4, name.to_owned())], [], [], 0);
+        let bob = [player(2, [3000.0, 20.0, 4000.0])];
+        tiles.step(&bob, &[]);
+        assert_eq!(tiles.halls().count(), 0, "still read");
+        tiles.step(&bob, &[]);
+        assert!(tiles.is_active(3, 4));
+        let halls: Vec<_> = tiles.halls().collect();
+        assert_eq!(halls.len(), text.matches("zone_type=\"4\"").count());
+        assert!(!halls.is_empty());
+        let scene = tiles.active(3, 4).unwrap();
+        let zone = scene.objects.iter().find(|o| o.id == "heater_zone").unwrap().world;
+        let hazards = sw_core::hazards::Hazards { halls, ..Default::default() };
+        assert_eq!(hazards.heat([zone[12], zone[13], zone[14]], None).0, 40.0);
+        assert_eq!(hazards.heat([zone[12] - 3000.0, zone[13], zone[14] - 4000.0], None).0, 0.0);
+        for _ in 0..2000 {
+            tiles.step(&[player(2, [30000.0, 20.0, 40000.0])], &[]);
+        }
+        assert!(!tiles.is_active(3, 4));
+        assert_eq!(tiles.halls().count(), 0);
     }
 
     /// The multiplayer base's hangar from the game's own files, when they

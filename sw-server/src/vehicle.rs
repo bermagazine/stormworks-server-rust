@@ -360,6 +360,10 @@ pub struct Definition {
     /// `sub_1406FE180` finds in it); `None` for an empty grid, or one not
     /// weighed.
     pub body_boxes: Vec<Option<([i32; 3], [i32; 3])>>,
+    /// Its lights (classes 10 and 11, `vt+128`) and its monitors (class 43,
+    /// `vt+336`), for the notices of a load (`session/load_notices.rs`).
+    pub lights: u32,
+    pub monitors: u32,
     /// The shapes of its pieces in the world, made as it was read
     /// ([`Shapes`]).
     pub shapes: Shapes,
@@ -776,9 +780,18 @@ impl Definition {
             rope_links: plan.links.iter().filter(|l| l.kind == sw_core::cut::LINK_ROPE).map(|l| [l.from, l.to]).collect(),
             body_masses: vec![0.0; plan.bodies.len()],
             body_boxes: vec![None; plan.bodies.len()],
+            lights: 0,
+            monitors: 0,
             shapes: Shapes::default(),
         };
         if let Some(catalog) = catalog {
+            for component in plan.bodies.iter().flat_map(|b| &b.components) {
+                match catalog.get(&component.definition).map_or(0, |d| d.class) {
+                    10 | 11 => definition.lights += 1,
+                    43 => definition.monitors += 1,
+                    _ => {}
+                }
+            }
             definition.voxels = sw_core::mass::voxel_count(&plan.bodies, catalog);
             // With the definitions at hand the parts that have an element
             // of their own in the motion event are known by their class,

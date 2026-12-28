@@ -44,10 +44,13 @@ builds.
 - **Flooding:** water, air and gas pass through open doors, hatches, docked doors
   and breaches; a hull gets heavier, settles and sinks, and a boat floats in a
   flooded hold.
-- **Logic:** logic gates, microcontrollers and their Lua, sensors, radars,
-  cameras.
+- **Logic:** logic gates, microcontrollers and their Lua, radios, radars, cameras,
+  and sensors that feel distance, people, heat and radiation.
 - **Weapons:** guns, missiles with radar and laser seekers, warheads, bombs that
-  hold on to what they are placed on, flares, damage, fire, EMP.
+  hold on to what they are placed on, flares, fire, EMP.
+- **Damage:** a damaged part works as a damaged one: hinges go loose, doors open,
+  sensors and lamps flicker, engines and batteries catch fire, an overspeeding jet
+  blows up. `vehicle_damage` in the config turns it on.
 - **World:** the map is made from the `seed` as the original makes it, with the
   arid and space DLC lands; terrain and collisions from the game's data, waves,
   weather, wind, time of day, tornadoes, buying islands. Trees stop vehicles and
@@ -257,6 +260,7 @@ work.
 | `--rom FOLDER` | the game's data |
 | `--addons` | run the addons of the playlists in the config |
 | `--no-persist` | do not save the world: time, settings, islands, vehicles are kept by default |
+| `--no-script-http` | `async.httpGet` of microcontrollers does nothing. As in the original it otherwise reaches any port of the server's own machine (`127.0.0.1`, GET only), whoever built the vehicle |
 | `--logic-threads N` | threads for vehicle logic (1 by default) |
 | `--physics-threads N` | threads for physics |
 | `--physics bullet\|rapier` | the physics library |

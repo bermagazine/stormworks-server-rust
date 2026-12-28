@@ -226,6 +226,9 @@ pub struct EngineState {
     /// Whether it has blown up (the original makes an explosion of size
     /// `(def+184 / 24)^0.6`; nothing here deals its damage yet).
     pub exploded: bool,
+    /// Its coolant boiled over and has not cooled below 200 degrees since
+    /// (`comp+1480` of v1.15.33, `modular::boil`).
+    pub boiled: bool,
     /// Its fuel, air and two exhaust buffers, and its coolant.
     pub fuel: Held,
     pub air: Held,
@@ -254,6 +257,7 @@ impl EngineState {
             level: 0,
             overheating: 0,
             exploded: false,
+            boiled: false,
             fuel: Held::empty(cap),
             air: Held::empty(cap),
             exhaust: Held::empty(cap),

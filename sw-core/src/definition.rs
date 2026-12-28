@@ -180,6 +180,9 @@ pub struct ComponentDefinition {
     pub seat_front: [f32; 3],
     pub seat_up: [f32; 3],
     pub seat_render: [f32; 3],
+    /// `seat_camera` (def+2084 of v1.15.33): where a sitter's head is from
+    /// the capsule's.
+    pub seat_camera: [f32; 3],
     pub surfaces: Vec<Surface>,
     /// How many faces the definition has that keep water out.
     pub buoyancy_surfaces: u32,
@@ -404,6 +407,7 @@ impl ComponentDefinition {
                 (["definition"], "seat_front") => more.seat_front = tag.xyz()?,
                 (["definition"], "seat_up") => more.seat_up = tag.xyz()?,
                 (["definition"], "seat_render") => more.seat_render = tag.xyz()?,
+                (["definition"], "seat_camera") => more.seat_camera = tag.xyz()?,
                 (["definition"], "dynamic_body_position") => more.dynamic_body_position = or_given(tag, more.dynamic_body_position)?,
                 (["definition"], "bb_physics_min") => more.bb_physics[0] = tag.xyz()?,
                 (["definition"], "bb_physics_max") => more.bb_physics[1] = tag.xyz()?,

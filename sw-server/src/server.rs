@@ -704,7 +704,7 @@ mod tests {
             // What the tile streamer told of her tiles aside.
             .filter(|n| !matches!(*n, "add_tile" | "reveal_tile"))
             .collect();
-        assert_eq!(arrival, ["player_connected", "add_hud_notification", "spawn_player"]);
+        assert_eq!(arrival, ["player_connected", "add_hud_notification", "spawn_player", "set_sleep"]);
         assert_eq!(s.player_count(), 2);
     }
 

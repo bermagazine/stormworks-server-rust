@@ -134,7 +134,8 @@ impl Sessions {
     pub(super) fn sky_step(&mut self) {
         use sw_core::clouds::{self, EMP_INNER, EMP_OUTER, EMP_TICKS};
         let centre = sw_core::weather::WAVE_SAMPLE_POINT;
-        self.clouds.step(1, &self.sky.weather.tornadoes, centre);
+        let rate = self.clock_rate();
+        self.clouds.step(rate, &self.sky.weather.tornadoes, centre);
         self.lightning.flash.step(sw_core::fish::crt_rand);
         let sample = self.sky.weather.sample(centre);
         let rain = sample.field[1];

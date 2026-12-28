@@ -61,6 +61,8 @@ pub const MAGALL_DRAW: f32 = 0.000_099_999_997;
 /// How fast a heater warms up and cools down, a tick (0x1403006B8).
 const HEATER_UP: f32 = 0.003_333_333_4;
 const HEATER_DOWN: f32 = -0.000_833_333_35;
+/// How warm it has to be to warm what is around it (0x140354490).
+const HEATER_WARM: f32 = 0.009_999_999_8;
 /// The ticks a tool of `tool_type` 0 waits after it acted (0x14035F743).
 const TOOL_COOLDOWN: u32 = 60;
 /// The power a fish finder needs (`>= 0.0099999998`, 0x14036A603) and
@@ -583,6 +585,15 @@ impl Parts {
         (part.compartment != u32::MAX).then_some((part.compartment, *heat_factor))
     }
 
+    /// The heaters that are warm: body, voxel, compartment (`u32::MAX` for
+    /// none), and how warm.
+    pub fn warm(&self) -> impl Iterator<Item = (u32, [i32; 3], u32, f32)> + '_ {
+        self.list.iter().filter_map(|part| match part.work {
+            Work::Heater { heat_factor, .. } if heat_factor > HEATER_WARM => Some((part.body, part.voxel, part.compartment, heat_factor)),
+            _ => None,
+        })
+    }
+
     /// Gives a sonar, a fish finder or a lobster pot the grid pose of its
     /// component.
     pub fn set_mount(&mut self, index: u32, mount: Mount) {
@@ -757,10 +768,11 @@ impl Parts {
                 m.cooldown = m.cooldown.saturating_sub(1);
                 before != m.is_attracting || m.announce.is_some() || m.request.is_some()
             }
-            // `sub_140312340`: lit with its input, whatever it was given.
+            // `sub_140312340`: lit with its input, whatever it was given;
+            // damaged, it is dark (`sub_140366310` of v1.15.33).
             Work::Sign { value_bool } => {
                 let before = *value_bool;
-                *value_bool = bools[p.places[0] as usize];
+                *value_bool = damage == 0 && bools[p.places[0] as usize];
                 if *value_bool {
                     power.consume(p.electric, SIGN_DRAW);
                 }
@@ -768,9 +780,10 @@ impl Parts {
             }
             // `sub_14035F210`: on with its input when its slot had power
             // as of step A (or infinite batteries); then it draws and acts
-            // once every 61 ticks (type 0) or every tick (type 1).
+            // once every 61 ticks (type 0) or every tick (type 1). Damaged,
+            // it is off (`sub_1403B32D0` of v1.15.33).
             Work::Tool { tool_type, cooldown, active, .. } => {
-                let on = bools[p.places[0] as usize] && power.held_level(p.electric) != 0.0;
+                let on = damage == 0 && bools[p.places[0] as usize] && power.held_level(p.electric) != 0.0;
                 *active = false;
                 if on {
                     power.consume(p.electric, TOOL_DRAW);

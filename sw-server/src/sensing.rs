@@ -4,9 +4,10 @@
 //! [`Board`] is what is the same for every vehicle in a tick: the clock,
 //! where the players are, the bodies a radar can see (collected once a
 //! tick, and only when some vehicle has a radar), and what sensors leave
-//! for each other - laser spots, active transponders, radar contacts -
-//! which the original passes on within its tick and which here are seen
-//! by the others one tick later. Every radar contact is also an event 148
+//! for each other. Laser spots and the radios' records reach the others at
+//! the end of the same tick (`crate::physics::late`), as in the original;
+//! active transponders and radar contacts, which the original passes on
+//! within its tick, are seen one tick later. Every radar contact is also an event 148
 //! to every peer ([`Board::take_reports`]), so that the players' copies
 //! of the radar detectors go on as the server's do. Jammer and active sonar sources are
 //! collected from all vehicles' step A and available in the same tick's step B; the
@@ -14,20 +15,25 @@
 //! asks it, with the rays of its sensors cast into the [`Space`].
 //!
 //! The weather is the session's (`crate::weather`), copied onto the board
-//! each tick. What the server does not have is answered as by a world
-//! without it: no radiation, no characters but the players.
+//! each tick.
 
 use std::cell::{Cell, RefCell};
 
-use sw_core::logic::sensor::{Clock, Field, Hit, LaserSpot, Sensing, Sight, SonarSource, Target};
+use sw_core::logic::sensor::{Clock, Field, Hit, LaserSpot, Person, Sensing, Sight, SonarSource, Target};
 use sw_core::world_fire::Chaff;
-use sw_core::logic::signal::{self, Heard, RadioKey, RadioRecord};
+use sw_core::logic::signal::{Heard, RadioKey, RadioRecord};
 use sw_core::space::{BodyId, Space};
 use sw_core::weather::Weather;
 
 #[derive(Debug, Default)]
 pub struct Board {
     pub clock: Clock,
+    /// What the world's clock ran ahead of the ticks while everybody slept
+    /// (`session::sleep`); 0 in the replays.
+    pub slept: u32,
+    /// Whether everybody sleeps, so what the parts charge by the clock's
+    /// rate goes 400 times faster (`session::sleep`).
+    pub asleep: bool,
     /// The weather, as the session has it this tick.
     pub weather: Weather,
     /// The game's settings the vehicles' parts read, as the session has
@@ -35,6 +41,11 @@ pub struct Board {
     pub rules: sw_core::drive::Rules,
     /// Where the players are.
     pub people: Vec<[f64; 3]>,
+    /// The characters with bodies, for the player sensors; kept up only
+    /// while a vehicle has one (`Physics::collect_persons`).
+    pub persons: Vec<Person>,
+    /// The characters' bodies and whose they are, kept up with `targets`.
+    pub person_bodies: Vec<(BodyId, u32)>,
     /// The bodies a radar can see, this tick.
     pub targets: Vec<Target>,
     /// The world's chaff clouds (the manager's list `+248`), as the
@@ -48,31 +59,37 @@ pub struct Board {
     /// Every rigid body of a vehicle, its parts' too, and the vehicle's
     /// id: what the owner record of its object (`obj+192`) holds at `+4`.
     pub owners: sw_core::hash::HashMap<BodyId, u32>,
+    /// What reactors and fires do to the places around them.
+    pub hazards: sw_core::hazards::Hazards,
     /// The world's fish, by id, in the manager's order.
     pub fish: Vec<(u32, [f64; 3])>,
     /// The oil on the sea, lent by the session for the vehicles' tick, and
     /// what they let out in it: the place, how much, whose.
     pub spill: sw_core::oil_spill::OilSpill,
     spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
-    spots: Vec<LaserSpot>,
+    /// The radiation that went out through open doors, and where: the next
+    /// tick's contaminated places have it, as what the fuel rods lost
+    /// (`Physics::collect_hazards`).
+    pub(crate) leaked: RefCell<Vec<([f64; 3], f32)>>,
+    /// The laser spots of this tick, for the late pass.
+    pub(crate) spots: Vec<LaserSpot>,
     transponders: Vec<[f64; 3]>,
     /// The transponders of vehicles that are not loaded: where the parts of
     /// one sent when it was let go, or where the vehicle was when an addon
     /// gave it one.
     beacons: Vec<(u32, [f64; 3])>,
     pinged: Vec<u32>,
-    next_spots: RefCell<Vec<LaserSpot>>,
+    pub(crate) next_spots: RefCell<Vec<LaserSpot>>,
     next_transponders: RefCell<Vec<(u32, [f64; 3])>>,
     next_pinged: RefCell<Vec<u32>>,
     /// Every report of a vehicle by a radar this tick, in the order the
     /// radars made them, one for each (a vehicle reported twice is in it
     /// twice): each is an event 148 to every peer.
     reports: RefCell<Vec<u32>>,
-    /// What the radios left last tick, and what each receiver got of it
+    /// What the radios left this tick, and what each receiver got of it
     /// (`sw_core::logic::signal::match_radios`).
-    radios: Vec<RadioRecord>,
-    heard: Vec<(RadioKey, Heard)>,
-    next_radios: RefCell<Vec<RadioRecord>>,
+    pub(crate) radios: RefCell<Vec<RadioRecord>>,
+    pub(crate) heard: Vec<(RadioKey, Heard)>,
     /// The world's rails (`sw_core::rail`), once built.
     pub rails: sw_core::rail::Rails,
 }
@@ -80,18 +97,24 @@ pub struct Board {
 impl Board {
     /// A new tick: what the sensors left last tick is what they see now.
     pub fn turn(&mut self, elapsed: u32) {
-        self.clock.elapsed = elapsed;
+        self.clock.elapsed = elapsed.wrapping_add(self.slept);
         self.sonar_sources.clear();
-        std::mem::swap(&mut self.spots, self.next_spots.get_mut());
         std::mem::swap(&mut self.pinged, self.next_pinged.get_mut());
         self.next_spots.get_mut().clear();
         self.transponders.clear();
         self.transponders.extend(self.next_transponders.get_mut().drain(..).chain(self.beacons.iter().copied()).map(|(_, at)| at));
         self.next_pinged.get_mut().clear();
         self.reports.get_mut().clear();
-        std::mem::swap(&mut self.radios, self.next_radios.get_mut());
-        self.next_radios.get_mut().clear();
-        signal::match_radios(&mut self.radios, &mut self.heard);
+        self.radios.get_mut().clear();
+    }
+
+    /// The rate of the world's clock (`world+766160`).
+    pub fn clock_rate(&self) -> u32 {
+        if self.asleep {
+            crate::session::SLEEPING_RATE
+        } else {
+            1
+        }
     }
 
     /// What a vehicle's sensors left, after its tick: appended in the
@@ -109,8 +132,9 @@ impl Board {
         }
         drop(pinged);
         self.reports.borrow_mut().extend(left.reports.into_inner());
-        self.next_radios.borrow_mut().extend(left.radios.into_inner());
+        self.radios.borrow_mut().extend(left.radios.into_inner());
         self.spilt.borrow_mut().extend(left.spilt.into_inner());
+        self.leaked.borrow_mut().extend(left.leaked.into_inner());
     }
 
     /// The oil back as the vehicles' tick left it.
@@ -166,10 +190,10 @@ impl Board {
         std::mem::take(self.reports.get_mut())
     }
 
-    /// How many radios there were last tick, and how many of them heard
+    /// How many radios there were this tick, and how many of them heard
     /// one.
     pub fn radio_counts(&self) -> (usize, usize) {
-        (self.radios.len(), self.heard.len())
+        (self.radios.borrow().len(), self.heard.len())
     }
 
     /// Whether a radar reported the vehicle last tick.
@@ -182,11 +206,11 @@ impl Board {
 pub struct Looking<'a> {
     pub space: &'a Space,
     pub board: &'a Board,
-    /// The vehicle's own bodies, which its rays pass.
+    /// The vehicle's own bodies, its parts' too, its pieces first.
     pub own: &'a [BodyId],
+    /// Which piece each body of the vehicle's document is.
+    pub piece_of: &'a [usize],
     pub vehicle: u32,
-    /// Whether rays are cast this tick.
-    pub fresh: bool,
     /// The last wind asked for, by the bits of the place: every part of a
     /// body asks at the body's frame, and the weather cannot change while
     /// the board is lent to this vehicle's tick.
@@ -210,6 +234,36 @@ pub struct Left {
     reports: RefCell<Vec<u32>>,
     radios: RefCell<Vec<RadioRecord>>,
     spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
+    leaked: RefCell<Vec<([f64; 3], f32)>>,
+}
+
+impl Looking<'_> {
+    /// What the segment meets, group 127 and mask 255, its hits walked by
+    /// their f32 squared distance as 0x140105980 sorts them: the first, or
+    /// with `last` the last, that is not of the body `past`. Rapier has
+    /// neither those filters nor a ray that leaves the shape it starts in,
+    /// so there the vehicle's own bodies are passed as before.
+    fn walk(&self, from: [f64; 3], to: [f64; 3], past: Option<BodyId>, last: bool) -> Option<[f64; 3]> {
+        if !self.space.is_bullet() {
+            let d = [0, 1, 2].map(|k| to[k] - from[k]);
+            let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            return self.ray(from, d, length).map(|hit| [0, 1, 2].map(|k| from[k] + d[k] / length * hit.distance));
+        }
+        self.out.rays.borrow_mut().push((from, to));
+        let mut found: Option<(f32, [f64; 3])> = None;
+        for hit in self.space.ray_solid(from, to, 127, 255) {
+            if past.is_some() && hit.body == past {
+                continue;
+            }
+            let point = [0, 1, 2].map(|k| (to[k] - from[k]) * hit.fraction + from[k]);
+            let d = [0, 1, 2].map(|k| point[k] - from[k]);
+            let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32;
+            if found.map_or(true, |(best, _)| if last { far >= best } else { far < best }) {
+                found = Some((far, point));
+            }
+        }
+        found.map(|(_, point)| point)
+    }
 }
 
 impl Sensing for Looking<'_> {
@@ -221,8 +275,8 @@ impl Sensing for Looking<'_> {
         self.out.spilt.borrow_mut().push((at, amount, self.vehicle));
     }
 
-    fn fresh(&self) -> bool {
-        self.fresh
+    fn contaminate(&self, at: [f64; 3], amount: f32) {
+        self.out.leaked.borrow_mut().push((at, amount));
     }
 
     fn rail_junction(&self, at: [f64; 3], radius: f32) -> Option<u32> {
@@ -235,6 +289,10 @@ impl Sensing for Looking<'_> {
 
     fn clock(&self) -> Clock {
         self.board.clock
+    }
+
+    fn clock_rate(&self) -> u32 {
+        self.board.clock_rate()
     }
 
     fn weather_field(&self, x: f64, z: f64) -> Field {
@@ -267,10 +325,34 @@ impl Sensing for Looking<'_> {
         if size > 0.0 && size.is_finite() && length > 0.0 {
             self.out.rays.borrow_mut().push((from, [0, 1, 2].map(|k| from[k] + direction[k] / size * length)));
         }
-        let skip: &[BodyId] = if sw_core::logic::sensor::RAYS_PASS_OWN_VEHICLE { self.own } else { &[] };
-        let hit = self.space.cast_ray_past(from, direction, length, skip)?;
+        let hit = self.space.cast_ray_past(from, direction, length, self.own)?;
         let vehicle = hit.body.and_then(|body| self.board.owners.get(&body).copied());
         Some(Hit { distance: hit.distance, vehicle })
+    }
+
+    fn meets(&self, from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+        self.walk(from, to, None, false)
+    }
+
+    fn meets_past(&self, on: u32, from: [f64; 3], to: [f64; 3], last: bool) -> Option<[f64; 3]> {
+        let piece = self.piece_of.get(on as usize).copied().unwrap_or(0);
+        self.walk(from, to, self.own.get(piece).copied(), last)
+    }
+
+    fn hides(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        if !self.space.is_bullet() {
+            return self.meets(from, to).is_some();
+        }
+        self.out.rays.borrow_mut().push((from, to));
+        !self.space.ray_all(from, to, 127, 255).is_empty()
+    }
+
+    fn heat(&self, at: [f64; 3], room: Option<u32>) -> (f32, f32) {
+        self.board.hazards.heat(at, room.map(|room| (self.vehicle, room)))
+    }
+
+    fn radiation_in(&self, at: [f64; 3], room: Option<(u32, f32)>) -> f32 {
+        self.board.hazards.radiation(at, room.map(|(room, own)| ((self.vehicle, room), own)))
     }
 
     fn targets(&self) -> &[Target] {
@@ -310,9 +392,13 @@ impl Sensing for Looking<'_> {
             if body.key() == target.key {
                 return true;
             }
-            // Something with no owner: the ground, a character (whose
-            // owner, of kind 2, never has the radar's vehicle's id).
-            let Some(&vehicle) = self.board.owners.get(&body) else { return false };
+            // Something with no owner: the ground; or a character, whose
+            // three bodies have one owner, of no vehicle: seen if it is the
+            // one looked for, else in the way.
+            let Some(&vehicle) = self.board.owners.get(&body) else {
+                let person = |key: u64| self.board.person_bodies.iter().find(|(b, _)| b.key() == key).map(|&(_, id)| id);
+                return person(body.key()).is_some_and(|id| person(target.key) == Some(id));
+            };
             // The radar's own vehicle is passed; the advanced radar also
             // passes the target vehicle's other bodies.
             let own = self.vehicle != 0 && vehicle == self.vehicle;
@@ -326,6 +412,10 @@ impl Sensing for Looking<'_> {
 
     fn people(&self) -> &[[f64; 3]] {
         &self.board.people
+    }
+
+    fn persons(&self) -> &[Person] {
+        &self.board.persons
     }
 
     fn sonar_sources(&self) -> &[SonarSource] {
@@ -371,11 +461,10 @@ impl Sensing for Looking<'_> {
     fn put_radio(&self, record: RadioRecord) {
         self.out.radios.borrow_mut().push(record);
     }
-
-    fn heard(&self, key: RadioKey) -> Option<Heard> {
-        signal::find(&self.board.heard, key)
-    }
 }
+
+#[cfg(test)]
+mod around_tests;
 
 #[cfg(test)]
 mod tests {
@@ -387,7 +476,7 @@ mod tests {
     use sw_core::logic::Logic;
     use sw_proto::Transform;
 
-    fn catalog() -> Catalog {
+    pub(super) fn catalog() -> Catalog {
         let cell = || vec![Voxel { position: [0; 3], flags: 1, shape: 0 }];
         let node = |is_output, kind| LogicNode { is_output, kind, position: [0; 3] };
         let mut catalog = Catalog::empty();
@@ -501,8 +590,7 @@ mod tests {
     /// A fixed plate with an altimeter and a distance sensor looking down
     /// on a floor, and a plate at rest with the same: both read their
     /// numbers after their first tick, as the original's do
-    /// (`reference/notes/read_drive_logic.md` 3.8), not 0 until the next
-    /// look ([`crate::physics::LOOK_PERIOD_TICKS`]).
+    /// (`reference/notes/read_drive_logic.md` 3.8).
     #[test]
     fn sensors_have_their_numbers_from_the_first_tick() {
         let rom = floored("sensors-first", 10.0);
@@ -513,8 +601,6 @@ mod tests {
         for v in &mut vehicles {
             assert!(physics.add(v));
         }
-        // Neither tick 1 nor 2 is a tick to look again for vehicles 1, 2.
-        assert!((1 + 1) % crate::physics::LOOK_PERIOD_TICKS != 0 && (1 + 2) % crate::physics::LOOK_PERIOD_TICKS != 0);
         physics.tick_logic(&mut vehicles, 1);
         let reading = |v: &Vehicle, gate_type: u8| {
             let logic = v.logic.as_ref().unwrap();
@@ -524,15 +610,14 @@ mod tests {
         let resting = (reading(&vehicles[1], 23), reading(&vehicles[1], 18));
         eprintln!("physics: first tick: a fixed plate 20 m up reads {:.3} m down to the floor and {:.2} m high; one on the floor {:.3} m and {:.2} m", fixed.0, fixed.1, resting.0, resting.1);
         // The floor's tile is read in when a vehicle first comes near it,
-        // after this tick: the ray meets the sea below (19.625 m), and once
-        // the tile is there the next look finds the floor.
-        assert!(((fixed.0 - 19.625).abs() < 0.05 || (fixed.0 - 9.625).abs() < 0.05) && (fixed.1 - 20.25).abs() < 0.2, "{fixed:?}");
+        // after this tick: until then the ray goes on through the sea.
+        assert!((fixed.0 > 19.7 || (fixed.0 - 9.625).abs() < 0.05) && (fixed.1 - 20.25).abs() < 0.2, "{fixed:?}");
         assert!(resting.1 > 10.0, "{resting:?}");
         std::fs::remove_dir_all(&rom).unwrap();
     }
 
     /// A plate of three by three blocks, fixed or not, with `more` on it.
-    fn vehicle(catalog: &mut Catalog, id: u32, pos: [f64; 3], fixed: bool, more: &str) -> Vehicle {
+    pub(super) fn vehicle(catalog: &mut Catalog, id: u32, pos: [f64; 3], fixed: bool, more: &str) -> Vehicle {
         let mut text = format!("<vehicle is_static=\"{fixed}\"><bodies><body unique_id=\"1\"><components>");
         for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
             text += &format!("<c><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\" z=\"{z}\"/></o></c>");
@@ -550,12 +635,12 @@ mod tests {
         Vehicle { transform: Transform { pos, ..Transform::default() }, definition, logic, ..crate::vehicle::tests::small(id) }
     }
 
-    fn gate(logic: &Logic, gate_type: u8) -> Gate {
+    pub(super) fn gate(logic: &Logic, gate_type: u8) -> Gate {
         *logic.gates().iter().find(|g| g.gate_type == gate_type).expect("the sensor")
     }
 
     /// A distance sensor under a fixed plate, pointing down: over a floor
-    /// at 10 m and over the open sea. A radar on a fixed plate looks
+    /// at 10 m and over the open sea, whose surface it does not see. A radar on a fixed plate looks
     /// along +z: a plate ahead of it is seen, one beside it is not, and
     /// the one seen has a radar detector that goes on.
     #[test]
@@ -606,10 +691,64 @@ mod tests {
         eprintln!("physics: radar at (0, 20.25, -20) facing -z, both plates outside its cone: found {away_found}, distance {away_distance}");
         assert!((ground - 9.625).abs() < 0.05, "{ground}");
         assert!(!away_found && away_distance == 0.0);
-        assert!((water - 19.625).abs() < 0.01, "{water}");
+        // The original's reads the sea's floor (83.83 m from 5.9 m up where
+        // the lab measured it), never the surface.
+        assert!(water > 19.7, "{water}");
         assert!(found && (radar_out[0] - 41.3).abs() < 1.0 && radar_out[1] > 15.0 && radar_out[2] < 0.0, "{radar_out:?}");
         assert!(detected > 0);
         std::fs::remove_dir_all(&rom).unwrap();
+    }
+
+    /// A sensor's ray meets its own vehicle (0x140105980 leaves nothing
+    /// out): a block of its own five voxels above its face, one flush
+    /// before it, and the lab's numbers for the two on the original, 1.252
+    /// and 0.252 m. And it looks every tick, at rest or fixed too: a
+    /// vehicle that comes to stand before a fixed one's sensor is read in
+    /// the very next tick, and so is its going away.
+    #[test]
+    fn a_distance_sensor_sees_its_own_vehicle_and_looks_every_tick() {
+        let mut catalog = catalog();
+        let up = |x: i32| format!("<c d=\"distance_sensor\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\" y=\"1\"/></o></c>");
+        let block = |x: i32, y: i32| format!("<c><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\" y=\"{y}\"/></o></c>");
+        let mut physics = Physics::new(None, Vec::new());
+        let mut vehicles = vec![
+            vehicle(&mut catalog, 1, [0.0, 50.0, 0.0], true, &(up(0) + &block(0, 7))),
+            vehicle(&mut catalog, 2, [20.0, 50.0, 0.0], true, &(up(0) + &block(0, 3))),
+            vehicle(&mut catalog, 3, [40.0, 50.0, 0.0], true, &up(0)),
+            vehicle(&mut catalog, 4, [80.0, 60.0, 0.0], true, ""),
+        ];
+        for v in &mut vehicles {
+            assert!(physics.add(v));
+        }
+        let reading = |v: &Vehicle| {
+            let logic = v.logic.as_ref().unwrap();
+            logic.number(gate(logic, 23).numbers + 3)
+        };
+        physics.tick_logic(&mut vehicles, 1);
+        let (own, flush, free) = (reading(&vehicles[0]), reading(&vehicles[1]), reading(&vehicles[2]));
+        eprintln!("physics: a distance sensor below a block of its own vehicle reads {own:.4} m, one flush before it {flush:.4} m, one under the sky {free}");
+        assert!((own - 1.252).abs() < 0.0005 && (flush - 0.252).abs() < 0.0005, "{own} {flush}");
+        assert_eq!(free, 500.0);
+        // The plate goes over the third's sensor between two ticks.
+        for tick in 2..5 {
+            physics.tick_logic(&mut vehicles, tick);
+        }
+        vehicles[3].transform.pos = [40.0, 60.0, 0.0];
+        physics.remove(4);
+        assert!(physics.add(&mut vehicles[3]));
+        physics.tick_logic(&mut vehicles, 5);
+        let under = reading(&vehicles[2]);
+        assert!((under - 9.502).abs() < 0.01, "{under}");
+        physics.remove(4);
+        physics.tick_logic(&mut vehicles, 6);
+        assert_eq!(reading(&vehicles[2]), 500.0);
+        // Nor does a person over it stop the ray, whose filter passes the
+        // ghosts and the characters (measured with a player).
+        if physics.is_bullet() {
+            physics.stand(9, [40.0, 51.5, 0.0]);
+            physics.tick_logic(&mut vehicles, 7);
+            assert_eq!(reading(&vehicles[2]), 500.0);
+        }
     }
 
     use sw_core::chip::Composite;
@@ -618,7 +757,7 @@ mod tests {
 
     /// The radios and the advanced radar of these tests, with their nodes
     /// in the game's order.
-    fn signal_catalog() -> Catalog {
+    pub(super) fn signal_catalog() -> Catalog {
         let mut catalog = catalog();
         let cell = || vec![Voxel { position: [0; 3], flags: 1, shape: 0 }];
         let node = |is_output, kind| LogicNode { is_output, kind, position: [0; 3] };
@@ -652,7 +791,7 @@ mod tests {
         catalog
     }
 
-    fn radio_of(v: &crate::vehicle::Vehicle) -> sw_core::logic::signal::Radio {
+    pub(super) fn radio_of(v: &crate::vehicle::Vehicle) -> sw_core::logic::signal::Radio {
         v.logic.as_ref().unwrap().signals().iter().find_map(|s| if let Signal::Radio(r) = s { Some(*r) } else { None }).expect("a radio")
     }
 

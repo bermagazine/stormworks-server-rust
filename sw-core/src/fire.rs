@@ -77,6 +77,8 @@ pub struct Geometry {
     door_faces: Vec<(u32, Cell, u8)>,
     volumes: Vec<Vec<(Cell, u64)>>,
     sides: Vec<(u32, Cell, u8)>,
+    /// The volume of each cell inside one (`B+2144`), sorted by cell.
+    inside: Vec<(Cell, u32)>,
 }
 
 fn word(list: &[(Cell, u64)], cell: Cell) -> Option<u64> {
@@ -95,7 +97,18 @@ impl Geometry {
                 v
             })
             .collect();
-        Geometry { faces, doors, door_faces, volumes, sides }
+        Geometry { faces, doors, door_faces, volumes, sides, inside: Vec::new() }
+    }
+
+    /// With the volumes' cells, sorted.
+    pub(crate) fn with_inside(self, inside: Vec<(Cell, u32)>) -> Geometry {
+        Geometry { inside, ..self }
+    }
+
+    /// The compartment of this body a cell is in, by its number there
+    /// (0x1403F3700).
+    pub fn volume_of(&self, cell: Cell) -> Option<usize> {
+        self.inside.binary_search_by(|(c, _)| c.cmp(&cell)).ok().map(|i| self.inside[i].1 as usize)
     }
 
     /// The faces a cell has (`B+1632`), 0 for none.

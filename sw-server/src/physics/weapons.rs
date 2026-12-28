@@ -30,7 +30,7 @@ fn unturn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
 }
 
 /// `v` turned by the rotation `q` (x, y, z, w).
-fn turn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
+pub(super) fn turn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
     let [x, y, z, w] = q.map(f64::from);
     let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])];
     [v[0] + w * t[0] + (y * t[2] - z * t[1]), v[1] + w * t[1] + (z * t[0] - x * t[2]), v[2] + w * t[2] + (x * t[1] - y * t[0])]
@@ -242,12 +242,12 @@ impl Physics {
     /// A part's object that carries its body's owner record (a class-41
     /// wheel's ball, a door's leaf): the vehicle's place in `bodies` and the
     /// document body (`parts::Placed::owned`).
-    fn owner_of_part(&self, id: BodyId) -> Option<(usize, u32)> {
+    pub(super) fn owner_of_part(&self, id: BodyId) -> Option<(usize, u32)> {
         self.bodies.iter().enumerate().find_map(|(at, b)| b.parts.owner_of(id).map(|body| (at, body)))
     }
 
     /// A world point in a piece's grid (metres).
-    fn grid_of(&self, at: usize, piece: usize, point: [f64; 3]) -> Option<[f64; 3]> {
+    pub(super) fn grid_of(&self, at: usize, piece: usize, point: [f64; 3]) -> Option<[f64; 3]> {
         let p = &self.bodies[at].pieces[piece];
         let f = self.space.frame(p.id)?;
         let local = unturn(f.rotation, [0, 1, 2].map(|i| point[i] - f.centre[i]));
@@ -286,7 +286,13 @@ impl Range<'_> {
         if let Some((at, body)) = id.and_then(|id| self.physics.owner_of_part(id)) {
             return Target::Body { vehicle: self.physics.bodies[at].vehicle, body };
         }
-        let Some((at, piece)) = id.and_then(|id| self.physics.piece_of_id(id)) else { return Target::Other };
+        let Some((at, piece)) = id.and_then(|id| self.physics.piece_of_id(id)) else {
+            // A rotor's or propeller's blades (type 5).
+            if let Some((vehicle, body)) = id.and_then(|id| self.physics.owner_of_blades(self.vehicles, id)) {
+                return Target::Part { vehicle, body };
+            }
+            return Target::Other;
+        };
         let vehicle_id = self.physics.bodies[at].vehicle;
         let grid = self.physics.grid_of(at, piece, point);
         let voxel = grid.map(|g| sw_core::damage::voxel(g.map(|v| v as f32)));
@@ -327,6 +333,10 @@ impl Flight for Range<'_> {
     /// distance is not the original's [I].
     fn passed_voxels(&self, vehicle: u32, from: [f64; 3], to: [f64; 3], out: &mut Vec<PassedVoxel>) -> bool {
         let Some(v) = self.vehicle(vehicle) else { return false };
+        // `sub_1404F01C0`, line 544: none of an invulnerable vehicle.
+        if v.record.invulnerable {
+            return false;
+        }
         let Some(logic) = v.logic.as_ref() else { return false };
         let Some(at) = self.physics.bodies.iter().position(|b| b.vehicle == vehicle) else { return false };
         let mut found: Vec<(f64, PassedVoxel)> = Vec::new();
@@ -408,19 +418,26 @@ impl Field<'_> {
     fn vehicle_now(&self, vehicle: u32) -> Option<VehicleAt> {
         let v = self.vehicles.iter().find(|v| v.id == vehicle)?;
         let at = self.at_of(vehicle)?;
-        let bodies = self.physics.bodies[at]
-            .pieces
+        let b = &self.physics.bodies[at];
+        let damage = v.logic.as_ref().map(|logic| logic.damage());
+        let mut bodies: Vec<([f64; 3], f32)> = b
+            .piece_of
             .iter()
-            .filter_map(|p| {
-                let (lo, hi) = self.physics.space.bounds(p.id)?;
-                let centre = [0, 1, 2].map(|i| (lo[i] + hi[i]) * 0.5);
-                let half = (0..3).map(|i| hi[i] - lo[i]).fold(0.0f64, f64::max) as f32 * 0.5;
-                Some((centre, half))
+            .enumerate()
+            .filter_map(|(body, piece)| {
+                let p = b.pieces.get(*piece)?;
+                let f = self.physics.space.frame(p.id)?;
+                let [low, high] = damage?.extent(body as u32)?;
+                let w = turn(f.rotation, [0, 1, 2].map(|i| (low[i] + high[i]) * 0.5 - p.centre[i]));
+                let half = (0..3).map(|i| high[i] - low[i]).fold(0.0f64, f64::max) as f32 * 0.5;
+                Some(([0, 1, 2].map(|i| f.centre[i] + w[i]), half))
             })
             .collect();
-        // `setVehicleInvulnerable` (`rec+72`) is not kept here: none is.
-        let _ = v;
-        Some(VehicleAt { invulnerable: false, bodies })
+        if bodies.is_empty() {
+            // Nothing known of its shape: it fits in no blast.
+            bodies.push(([f64::INFINITY; 3], 0.0));
+        }
+        Some(VehicleAt { invulnerable: v.record.invulnerable, bodies })
     }
 
     fn at_of(&self, vehicle: u32) -> Option<usize> {
@@ -433,9 +450,10 @@ impl Blast for Field<'_> {
         self.vehicle_damage
     }
 
-    /// A vehicle in the world with logic; the box of each piece in the
-    /// world for the whole-vehicle test (the original's per document body,
-    /// `body+888..+928`).
+    /// A vehicle in the world with logic; for the whole-vehicle test the
+    /// box of each document body as it is in the body, whichever way that
+    /// is turned: its centre in the world and half its longest side
+    /// (`sub_1404F6220` of v1.15.33, lines 330..362, `body+800..+840`).
     fn vehicle(&self, vehicle: u32) -> Option<VehicleAt> {
         if let Some(found) = self.boxes.borrow().get(&vehicle) {
             return found.clone();

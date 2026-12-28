@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Tasks under way at most (`sub_1404A3530`: `< 0xA`).
@@ -60,18 +60,26 @@ pub struct Task {
     outcome: Arc<Mutex<Outcome>>,
 }
 
-/// The game's requests (`game+440`): those waiting and those under way,
-/// and the "http" thread.
+/// The game's requests (`game+440`): those waiting and those under way.
+#[derive(Default)]
 pub struct Requests {
     waiting: VecDeque<Task>,
     under_way: Vec<Task>,
-    thread: Option<Sender<(u32, Vec<u8>, Arc<Mutex<Outcome>>)>>,
 }
 
-impl Default for Requests {
-    fn default() -> Self {
-        Requests { waiting: VecDeque::new(), under_way: Vec::new(), thread: None }
-    }
+/// Has the "http" thread do something after what it was given before. There
+/// is one in the whole program (`+168` of the platform's one object,
+/// v1.15.33 0x140151DC0): the addons' requests (0x1404F78D0) and the
+/// microprocessors' (0x14024CD20) wait for each other.
+fn on_thread(job: impl FnOnce() + Send + 'static) {
+    static THREAD: OnceLock<Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
+        let run = move || rx.into_iter().for_each(|job| job());
+        std::thread::Builder::new().name("http".into()).spawn(run).expect("the http thread starts");
+        tx
+    });
+    let _ = thread.send(Box::new(job));
 }
 
 impl Requests {
@@ -86,22 +94,13 @@ impl Requests {
     pub fn tick(&mut self) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
         if !self.waiting.is_empty() && self.under_way.len() < MOST_UNDER_WAY {
             let task = self.waiting.pop_front().expect("one is waiting");
-            let thread = self.thread.get_or_insert_with(|| {
-                let (tx, rx) = channel::<(u32, Vec<u8>, Arc<Mutex<Outcome>>)>();
-                std::thread::Builder::new()
-                    .name("http".into())
-                    .spawn(move || {
-                        for (port, request, outcome) in rx {
-                            let (result, reply) = run(port as u16, &request);
-                            if let Ok(mut o) = outcome.lock() {
-                                (o.result, o.reply, o.over) = (result, reply, true);
-                            }
-                        }
-                    })
-                    .expect("the http thread starts");
-                tx
+            let (port, request, outcome) = (task.port, task.request.clone(), task.outcome.clone());
+            on_thread(move || {
+                let (result, reply) = run(port as u16, &request, TIMEOUT_MS);
+                if let Ok(mut o) = outcome.lock() {
+                    (o.result, o.reply, o.over) = (result, reply, true);
+                }
             });
-            let _ = thread.send((task.port, task.request.clone(), task.outcome.clone()));
             self.under_way.push(task);
         }
         let mut answers = Vec::new();
@@ -591,10 +590,10 @@ impl Response {
 }
 
 /// `sub_1400E1C50`: the request made and pumped; (result, reply).
-pub fn run(port: u16, request: &[u8]) -> (u32, Vec<u8>) {
+pub fn run(port: u16, request: &[u8], timeout: u128) -> (u32, Vec<u8>) {
     let start = Instant::now();
     let mut response = Response::default();
-    match exchange(port, request, start, &mut response) {
+    match exchange(port, request, start, timeout, &mut response) {
         Ok(Some(())) => (1, response.body),
         Ok(None) => (2, b"timeout".to_vec()),
         Err(Wobbly(text)) => (2, text.into_bytes()),
@@ -602,7 +601,7 @@ pub fn run(port: u16, request: &[u8]) -> (u32, Vec<u8>) {
 }
 
 /// Connects, sends, pumps; `None` for the timeout.
-fn exchange(port: u16, request: &[u8], start: Instant, response: &mut Response) -> Result<Option<()>, Wobbly> {
+fn exchange(port: u16, request: &[u8], start: Instant, timeout: u128, response: &mut Response) -> Result<Option<()>, Wobbly> {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = std::net::TcpStream::connect(address).map_err(|e| socket_error("connect()", &e))?;
     let text = request_text(request);
@@ -629,11 +628,30 @@ fn exchange(port: u16, request: &[u8], start: Instant, response: &mut Response) 
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(socket_error("recv()", &e)),
         }
-        if start.elapsed().as_millis() > TIMEOUT_MS {
+        if start.elapsed().as_millis() > timeout {
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The timeout of a script block's request (v1.15.33 0x14024CB60).
+pub const CHIP_TIMEOUT_MS: u128 = 1000;
+
+/// Makes the requests of the microprocessors' scripts
+/// ([`sw_script::requests`]), one after another: measured on the original,
+/// which has a slow one's timeout pass before it sends the next. Like the
+/// addons' they go to 127.0.0.1 and nowhere else.
+pub fn serve_scripts() {
+    sw_script::requests::serve(|port, request, reply| {
+        let request = request.to_vec();
+        on_thread(move || {
+            // Nobody waits for it any more: its script is gone.
+            if Arc::strong_count(&reply) > 1 {
+                let _ = reply.set(run(port, &request, CHIP_TIMEOUT_MS).1);
+            }
+        });
+    });
 }
 
 #[cfg(test)]
@@ -707,7 +725,7 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();
         drop(closed);
-        assert_eq!(run(port, b"/"), (2, b"connect(): Connection refused".to_vec()));
+        assert_eq!(run(port, b"/", TIMEOUT_MS), (2, b"connect(): Connection refused".to_vec()));
     }
 
     #[test]
@@ -719,5 +737,38 @@ mod tests {
         }
         requests.tick();
         assert_eq!(requests.counts(), (11, 1));
+    }
+
+    /// A microprocessor's script asks a port of this machine, and gives up
+    /// on one that says nothing after a second (v1.15.33 0x14024CB60).
+    #[test]
+    fn a_script_asks_over_the_wire() {
+        use sw_script::{Composite, Script};
+        serve_scripts();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silence = silent.local_addr().unwrap().port();
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut text = vec![0; 1000];
+            let n = stream.read(&mut text).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n42").unwrap();
+            text.truncate(n);
+            text
+        });
+        let source = format!(
+            "async.httpGet({port}, '/a?b=c d') async.httpGet({silence}, '/') function onTick() output.setNumber(1, n or 0) output.setBool(1, late or false) end
+             function httpReply(p, q, r) if p == {port} then n = r + #q else late = r == 'timeout' end end"
+        );
+        let mut script = Script::new(source, Vec::new());
+        let (start, mut out) = (Instant::now(), Composite::default());
+        while out.bools == 0 && start.elapsed().as_secs() < 20 {
+            script.tick(&Composite::default(), &mut out);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((script.error(), out.numbers[0], out.bools), (None, 50.0, 1));
+        assert!(start.elapsed().as_millis() > CHIP_TIMEOUT_MS);
+        assert_eq!(asked.join().unwrap(), request_text(b"/a?b=c d"));
     }
 }

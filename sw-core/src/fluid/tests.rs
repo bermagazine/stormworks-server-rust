@@ -1321,3 +1321,22 @@ fn a_fluid_trade_takes_the_first_largest_compartment_and_its_one_fluid() {
     assert!(!fluids.trade(0, 1, 13, 0.1) && !fluids.trade(0, 2, 1, 0.1) && !fluids.trade(2, 0, 1, 0.1));
     assert_eq!(fluids, same);
 }
+
+/// A heater goes by what is in its compartment (`+132`), not by what fits:
+/// a room of air comes a 500th of the way to 40 degrees each tick, one of
+/// 1000 units of water a 10000th, an empty one not at all (0x140354490).
+#[test]
+fn a_heater_warms_its_room_by_what_is_in_it() {
+    use net::{Compartment, Fluids};
+    let warmed = |total: f32, heat: f32| {
+        let v = Volume { total, temp: 20.0, ..Volume::empty(1500.0) };
+        let mut f = Fluids::default();
+        f.compartments.push(Compartment { body: 0, v, around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], walls: [[0; 3]; 2], state: usize::MAX });
+        f.heat_compartment(0, heat);
+        f.compartments[0].v.temp - 20.0
+    };
+    for (total, heat, by) in [(25.0, 1.0, 0.04), (50.0, 0.5, 0.02), (1000.0, 1.0, 0.002), (0.0, 1.0, 0.0), (25.0, 0.0, 0.0)] {
+        let got = warmed(total, heat);
+        assert!((got - by).abs() < 1e-5, "{total} units, {heat}: {got}");
+    }
+}

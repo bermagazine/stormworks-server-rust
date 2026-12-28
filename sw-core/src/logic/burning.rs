@@ -45,6 +45,11 @@ pub struct Fires {
     doors: Vec<Vec<Door>>,
     /// Each joint half's other half, by body and component.
     partners: HashMap<(u32, u32), (u32, u32)>,
+    /// The components (body, place in it) that were put on the list of
+    /// what catches fire this tick (`sub_14028DA40`): a broken engine or
+    /// battery, a boiling coolant. The next [`Logic::fire_tick`] sets them
+    /// alight.
+    alight: Vec<(u32, u32)>,
 }
 
 /// What a tick of a vehicle's fires did.
@@ -98,9 +103,21 @@ impl Fires {
             .collect();
     }
 
-    /// Whether some body burns, or did in the last tick.
+    /// Whether some body burns, or did in the last tick, or something is
+    /// about to catch fire.
     pub fn any(&self) -> bool {
-        self.bodies.iter().any(|b| !b.is_quiet())
+        !self.alight.is_empty() || self.bodies.iter().any(|b| !b.is_quiet())
+    }
+
+    /// The list of what catches fire, for the tests.
+    #[cfg(test)]
+    pub(super) fn about_to_burn(&self) -> &[(u32, u32)] {
+        &self.alight
+    }
+
+    /// Puts a component on the list of what catches fire.
+    pub(super) fn light(&mut self, body: u32, component: u32) {
+        self.alight.push((body, component));
     }
 
     /// The fire set of a body.
@@ -130,6 +147,30 @@ impl Logic {
         self.fires.bodies.get(body as usize).is_some_and(|f| f.near(crate::damage::voxel(at)))
     }
 
+    /// What was about to catch fire does not: an invulnerable vehicle's
+    /// parts are not put on the list (`sub_14028DA40`, whose last argument
+    /// is the vehicle's record's `+72`, handed on by `sub_14041FEC0`).
+    pub fn spare_from_fire(&mut self) {
+        self.fires.alight.clear();
+    }
+
+    /// The compartment a point of a body (its grid, metres) is in, by its
+    /// index in the vehicle's fluids: the cell test of `sub_1403F3700` of
+    /// v1.15.33.
+    pub fn compartment_at(&self, body: u32, at: [f64; 3]) -> Option<usize> {
+        let compartments = &self.drive().fluids.compartments;
+        if compartments.is_empty() {
+            return None;
+        }
+        let cell = at.map(|v| (v * 4.0 + 0.5).floor() as i32);
+        let within = |c: &crate::fluid::net::Compartment| c.body == body && (0..3).all(|k| (c.low[k]..=c.high[k]).contains(&cell[k]));
+        if !compartments.iter().any(within) {
+            return None;
+        }
+        let nth = self.fires.geometry.get(body as usize)?.volume_of(cell)?;
+        compartments.iter().enumerate().filter(|(_, c)| c.body == body).nth(nth).map(|(i, _)| i)
+    }
+
     /// A body's fire put out (`sub_1403B9040`).
     pub fn extinguish(&mut self, body: u32) {
         if let Some(fire) = self.fires.bodies.get_mut(body as usize) {
@@ -157,7 +198,14 @@ impl Logic {
         if !self.fires.any() {
             return done;
         }
-        let mut alight = Vec::new();
+        // What the parts' ticks put on the list, with `vehicle_damage`
+        // only (`sub_14028DA40`): set alight whole after every body's
+        // fire ticked (`sub_1404AC420`, its loop over the vehicles' list
+        // `+112`), as are the joints' other halves.
+        let mut alight = std::mem::take(&mut self.fires.alight);
+        if !vehicle_damage {
+            alight.clear();
+        }
         for b in 0..self.fires.bodies.len() {
             let Some(frame) = frames.get(b) else { continue };
             let body = b as u32;

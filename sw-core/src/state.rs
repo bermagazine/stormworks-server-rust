@@ -266,8 +266,10 @@ pub struct Layout {
     /// Class-54 reactor parts' compartments from vt+424 (`comp+1056`):
     /// body, component, global compartment index.
     pub reactors: Vec<(u32, u32, u32)>,
-    /// Class-16 type-53 temperature probes linked to a closed air volume
-    /// by sub_1402D5EC0: body, component, global compartment index.
+    /// Class-16 temperature probes, player sensors and radiation detectors
+    /// linked to a closed air volume by sub_1402D5EC0, and the steam parts
+    /// and class-5 engines in one: body, component, global compartment
+    /// index.
     pub temperature_probes: Vec<(u32, u32, u32)>,
     /// The base colour of each sail hook (class 48, subtype 10): body,
     /// component, `comp+96`.
@@ -404,7 +406,7 @@ impl Layout {
             let fluid = body.grid.networks(body.components, &body.kinds, 2, 3)?;
             let torque = body.grid.networks(body.components, &body.kinds, 1, 2)?;
             let coupled = body.grid.engines(body.components, &body.kinds)?;
-            Ok((found, std::sync::Arc::new(fire), mouths, heaters, reactors, temperature_probes, (fluid, torque, coupled), (objects, portals, cells)))
+            Ok((found, std::sync::Arc::new(fire.with_inside(inside)), mouths, heaters, reactors, temperature_probes, (fluid, torque, coupled), (objects, portals, cells)))
         });
         let mut networks: Vec<(usize, usize, Coupled)> = Vec::with_capacity(bodies.len());
         let mut spaces: Vec<Vec<volumes::Found>> = Vec::with_capacity(bodies.len());

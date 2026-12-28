@@ -1306,7 +1306,8 @@ impl Addons {
         notes
     }
 
-    /// `onTick` of every addon, and what its failures come to
+    /// `onTick` of every addon, with the `rate` of the world's clock, and
+    /// what its failures come to
     /// (`sub_1404FAE30`, 1.15.33). `onTick` is called while nothing has
     /// failed; then, once per failure, every peer is told the messages kept
     /// and the failure of a callback other than `onTick` is forgiven. The
@@ -1315,12 +1316,12 @@ impl Addons {
     /// `onTick`, and with a player in the game the failure stays marked as
     /// told: the next one is not forgiven and ends the addon's `onTick`
     /// (until `?reload_scripts`). Both seen on the original.
-    pub fn tick(&mut self, host: &mut dyn Host, players: usize) -> (Vec<Note>, Vec<Told>) {
+    pub fn tick(&mut self, host: &mut dyn Host, players: usize, rate: i64) -> (Vec<Note>, Vec<Told>) {
         let mut notes = Vec::new();
         let mut told = Vec::new();
         for index in 0..self.list.len() {
             if self.list[index].standing == Standing::Runs {
-                notes.extend(self.lend(index, host, |addon, host, ctx| addon.call(host, ctx, "onTick", &[Arg::Int(1)])));
+                notes.extend(self.lend(index, host, |addon, host, ctx| addon.call(host, ctx, "onTick", &[Arg::Int(rate)])));
             }
             let addon = &mut self.list[index];
             if addon.told || addon.standing == Standing::Runs {
@@ -4116,19 +4117,19 @@ mod tests {
         let (mut addons, mut game, _) = one(source);
         for _ in 0..5 {
             assert_eq!(addons.fire(&mut game, "onCustomCommand", &[]).len(), 1);
-            assert_eq!(addons.tick(&mut game, 0), (vec![], vec![]));
+            assert_eq!(addons.tick(&mut game, 0, 1), (vec![], vec![]));
         }
         // The tick right after a failure is left out.
         assert_eq!((number(global(&addons, "ticks")), number(global(&addons, "heard"))), (0.0, 5.0));
         for _ in 0..3 {
-            assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+            assert_eq!(addons.tick(&mut game, 1, 1), (vec![], vec![]));
         }
         assert_eq!(number(global(&addons, "ticks")), 3.0);
         assert!(!addons.list()[0].tick_stopped());
         for _ in 0..2 {
             addons.fire(&mut game, "onCustomCommand", &[]);
             for _ in 0..3 {
-                assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+                assert_eq!(addons.tick(&mut game, 1, 1), (vec![], vec![]));
             }
         }
         assert!(addons.list()[0].tick_stopped());
@@ -4141,18 +4142,18 @@ mod tests {
     fn the_players_are_told_once_of_a_failed_on_tick() {
         let source = "ticks = 0\nfunction onTick()\n  ticks = ticks + 1\n  server.getPlayerName()\nend";
         let (mut addons, mut game, _) = one(source);
-        let (notes, told) = addons.tick(&mut game, 1);
+        let (notes, told) = addons.tick(&mut game, 1, 1);
         assert_eq!(notes.len(), 1);
         assert_eq!(told, [Told { path: "missions/test".into(), messages: vec![" 4: Wrong number of args".into()] }]);
-        assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+        assert_eq!(addons.tick(&mut game, 1, 1), (vec![], vec![]));
         assert_eq!(number(global(&addons, "ticks")), 1.0);
         // Nobody there: nobody is told, later neither.
         let (mut addons, mut game, _) = one(source);
-        assert_eq!(addons.tick(&mut game, 0).1, []);
-        assert_eq!(addons.tick(&mut game, 1), (vec![], vec![]));
+        assert_eq!(addons.tick(&mut game, 0, 1).1, []);
+        assert_eq!(addons.tick(&mut game, 1, 1), (vec![], vec![]));
         // An error of Lua's own has no space in front.
         let (mut addons, mut game, _) = one("function onTick() local a = nil + 1 end");
-        let told = addons.tick(&mut game, 1).1;
+        let told = addons.tick(&mut game, 1, 1).1;
         assert!(told[0].messages[0].starts_with("1: attempt to perform arithmetic"), "{told:?}");
     }
 

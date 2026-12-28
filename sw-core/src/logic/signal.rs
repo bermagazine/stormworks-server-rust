@@ -6,9 +6,9 @@
 //! `reference/notes/radio_radar_io.md` is the reading of the original
 //! this follows; each tick below names its section. What crosses
 //! vehicles goes through [`Sensing`]: a radio leaves its record for the
-//! board ([`Sensing::put_radio`]) and reads what the board matched for it
-//! from the records of the tick before ([`Sensing::heard`]); the board
-//! matches them with [`match_radios`]. An advanced radar reads the
+//! board ([`Sensing::put_radio`]), which matches them with
+//! [`match_radios`] once every vehicle has ticked and hands each what it
+//! hears ([`super::Logic::hear_radios`]). An advanced radar reads the
 //! world's one list of bodies ([`Sensing::targets`]).
 //!
 //! Cost: nothing here allocates; a vehicle without these parts has none
@@ -16,7 +16,7 @@
 //! marked `UNVERIFIED`.
 
 use super::gate::{clean, TURN};
-use super::sensor::{LaserSpot, Sensing};
+use super::sensor::{apart, LaserSpot, Sensing, SHORT_OF};
 use crate::blueprint::SignalSettings;
 use crate::chip::Composite;
 use crate::definition::ComponentDefinition;
@@ -204,14 +204,17 @@ pub struct RadioRecord {
     pub position: [f64; 3],
     pub dish: V3,
     pub transmitting: bool,
-    /// What its data input holds.
+    /// What its data input holds, as the links of this tick left it
+    /// ([`super::Logic::fill_radios`]).
     pub data: Composite,
 }
 
 /// What a receiving radio got.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Heard {
-    pub data: Composite,
+    /// The transmitter's data; `None` when one of the two has no data
+    /// link, which leaves what the receiver gives as it was.
+    pub data: Option<Composite>,
     pub strength: f32,
 }
 
@@ -285,7 +288,7 @@ pub fn match_radios(records: &mut [RadioRecord], heard: &mut Vec<(RadioKey, Hear
                 }
             }
             if let Some((b, s)) = best {
-                let data = if i.flags & REC_DATA != 0 && run[b].flags & REC_DATA != 0 { run[b].data } else { Composite::default() };
+                let data = (i.flags & REC_DATA != 0 && run[b].flags & REC_DATA != 0).then_some(run[b].data);
                 heard.push((i.key, Heard { data, strength: s }));
             }
         }
@@ -323,6 +326,8 @@ pub struct Radio {
     /// the tick before (comp+0xA21, what its draw goes by).
     pub electric: u32,
     pub was_transmitting: bool,
+    /// The power in its record (`comp+2528`).
+    pub power: f32,
 }
 
 /// An advanced radar (3).
@@ -418,6 +423,9 @@ pub struct Camera {
     /// 0th composite input node, `sub_1402368E0`: whether the node exists,
     /// not whether something is linked to it).
     pub pivots: bool,
+    /// The body of the vehicle's document it is on: its ray passes that
+    /// one and no other of the vehicle's (0x1402C99E0, `a5`).
+    pub on: u32,
 }
 
 /// A flare launcher's `muzzle_velocity` when its component states none
@@ -533,6 +541,7 @@ impl Signal {
                     strength: 0.0,
                     electric: NONE,
                     was_transmitting: false,
+                    power: 0.0,
                 })
             }
             CLASS_RADAR => {
@@ -607,6 +616,7 @@ impl Signal {
                 look: [0.0; 3],
                 target: [0.0; 3],
                 pivots: flags & CAMERA_PIVOT != 0 && bound[8],
+                on: 0,
             }),
             CLASS_SCOPE => Signal::Scope { occupied: places[0], by: None },
             CLASS_FLARE => Signal::Flare {
@@ -658,11 +668,22 @@ impl Signal {
         }
     }
 
-    /// One tick. Returns whether a value it gives changed.
-    pub fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid) -> bool {
+    /// A radio takes what the matching of this tick found for it, by its
+    /// vehicle's id.
+    pub(super) fn hear(&mut self, vehicle: u32, heard: &[(RadioKey, Heard)], numbers: &mut [f32], composites: &mut [Composite]) -> bool {
         match self {
-            Signal::Radio(r) => r.tick(bools, numbers, composites, place, power),
-            Signal::Radar(r) => r.tick(bools, numbers, composites, place, power),
+            Signal::Radio(r) => r.hear(find(heard, (vehicle, r.index)), numbers, composites),
+            _ => false,
+        }
+    }
+
+    /// One tick. `damaged`: its component's damage is not 0, which stops
+    /// a radar, a camera and a radio's dish; no other of these looks at
+    /// it. Returns whether a value it gives changed.
+    pub fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid, damaged: bool) -> bool {
+        match self {
+            Signal::Radio(r) => r.tick(bools, numbers, composites, place, power, damaged),
+            Signal::Radar(r) => r.tick(bools, numbers, composites, place, power, damaged),
             Signal::Monitor(m) => {
                 let mut c = Composite::default();
                 if bools[m.power as usize] {
@@ -679,6 +700,13 @@ impl Signal {
                 let changed = *out != c;
                 *out = c;
                 changed
+            }
+            // Damaged, its composite is cleared, all of it, and it does
+            // nothing else (`sub_1402C99E0`, lines 184..205): the distance
+            // it gives stays, no laser spot is left.
+            Signal::Camera(c) if damaged => {
+                let out = &mut composites[c.out as usize];
+                std::mem::take(out) != Composite::default()
             }
             Signal::Camera(c) => c.tick(bools, numbers, composites, place, power),
             // `Occupied = comp+1040 != 0` (`sub_14036E200`).
@@ -787,14 +815,23 @@ fn monitor_bounds(definition: &ComponentDefinition, mirror: bool) -> ([i32; 3], 
 }
 
 impl Radio {
-    /// 2.3, and what the board matched for it last tick (2.4).
-    fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place_in: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid) -> bool {
+    /// 2.3. What it hears it is given later ([`Radio::hear`]). A damaged
+    /// radio draws nothing for its range and its dish stands (its power
+    /// `comp+2312` is 0), but the power in its record (`comp+2528`), which
+    /// the matching goes by, is only written while it is whole
+    /// (`sub_14039A8A0`, lines 92..111): it goes on hearing and sending
+    /// with the last it had. The original's, kept.
+    fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place_in: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid, damaged: bool) -> bool {
         // 0x1403468DC..0x140346969: it draws by its range, four times as
         // much the tick after it transmitted; its power is what its
         // network held (1 with infinite batteries).
-        let draw = if self.was_transmitting { 4.0f32 } else { 1.0 };
-        power.consume(self.electric, draw * 0.000_099_999_997 * self.range / 10000.0);
-        let level = power.held_level(self.electric);
+        let mut level = 0.0;
+        if !damaged {
+            let draw = if self.was_transmitting { 4.0f32 } else { 1.0 };
+            power.consume(self.electric, draw * 0.000_099_999_997 * self.range / 10000.0);
+            level = power.held_level(self.electric);
+            self.power = level;
+        }
         let n = |k: usize| numbers[self.numbers[k] as usize];
         let frequency = (n(0) + 0.5).floor();
         self.frequency = if frequency.is_finite() { frequency as i32 } else { 0 };
@@ -812,23 +849,28 @@ impl Radio {
             self.yaw += yaw_step * level;
             self.pitch = (pitch_step * level + self.pitch).max(-0.1).min(0.1);
         }
-        let heard = place_in.and_then(|(frame, world)| {
+        if let Some((frame, world)) = place_in {
             let (at, _) = place(&self.mount, frame);
             // `unit(X * C * diag(s) * Ry * Rz * (0, 1, 0))`.
             let along = mirrored(dish_axis(self.pitch, self.yaw), self.mount.signs());
             let dish = frame.turn(self.mount.turn(along));
             let key = (world.vehicle(), self.index);
-            let record = RadioRecord { key, flags: self.flags, frequency: self.frequency, range: self.range, power: level, position: at, dish, transmitting, data: composites[self.data_in as usize] };
+            let record = RadioRecord { key, flags: self.flags, frequency: self.frequency, range: self.range, power: self.power, position: at, dish, transmitting, data: composites[self.data_in as usize] };
             world.put_radio(record);
-            world.heard(key)
-        });
-        let receiving = self.flags & REC_RECEIVES != 0 || !transmitting;
-        let (data, strength) = match heard {
-            Some(h) if receiving => (h.data, h.strength),
-            _ => (Composite::default(), 0.0),
-        };
+        }
+        // 0x140346F3F..0x140346F4E.
+        self.was_transmitting = transmitting;
+        false
+    }
+
+    /// What the matching found for it (2.4, 0x1404AD7C0), straight into its
+    /// outputs, from where next tick's links take it. A radio that only
+    /// sends hears nothing.
+    fn hear(&mut self, heard: Option<Heard>, numbers: &mut [f32], composites: &mut [Composite]) -> bool {
+        let heard = heard.filter(|_| self.flags & REC_RECEIVES != 0 || !self.was_transmitting);
+        let (data, strength) = heard.map_or((Some(Composite::default()), 0.0), |h| (h.data, h.strength));
         let mut changed = false;
-        if self.flags & REC_DATA != 0 {
+        if let Some(data) = data.filter(|_| self.flags & REC_DATA != 0) {
             let out = &mut composites[self.data_out as usize];
             changed |= *out != data;
             *out = data;
@@ -836,15 +878,13 @@ impl Radio {
         self.strength = strength;
         changed |= numbers[self.signal as usize] != strength;
         numbers[self.signal as usize] = strength;
-        // 0x140346F3F..0x140346F4E.
-        self.was_transmitting = transmitting;
         changed
     }
 }
 
 impl Radar {
-    /// 3.3.
-    fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place_in: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid) -> bool {
+    /// 3.3. A damaged one is switched off (`sub_140320DF0`, line 397).
+    fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place_in: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid, damaged: bool) -> bool {
         // The laser seeker works in step C ([`super::seeker`]; 0x140320DF0
         // returns at once for it).
         if self.radar_type == 2 {
@@ -853,7 +893,7 @@ impl Radar {
         // 0x1402CCC8C..0x1402CCD2B: a radar whose network holds nothing
         // works as one switched off; one that works draws by its range.
         let held = power.held_level(self.electric);
-        let active = bools[self.active as usize] && held != 0.0;
+        let active = !damaged && bools[self.active as usize] && held != 0.0;
         if active {
             power.consume(self.electric, self.range * 0.009_999_999_8 / 100_000.0);
         }
@@ -1256,7 +1296,8 @@ impl Camera {
         // switched on the first thing met that is not its own body ends
         // it: the distance, and the point 0.1 short of what was met, a
         // laser spot for a laser camera. With the laser off whatever is met
-        // gives the distance 0 and is kept as the point.
+        // gives the distance 0 and is kept as the point: the walk goes on
+        // to the last thing along the ray.
         let range = if self.laser { 4000.0f32 } else { 500.0 };
         let mut hit = false;
         let distance = if level <= CAMERA_LEAST_POWER {
@@ -1265,20 +1306,19 @@ impl Camera {
             // `F = X * [C | p] * M_def * Ry * [Rx | c]`: the look is F's y,
             // the start F applied to (0, 0, -0.1, 1).
             let (along, start) = self.aim(frame, self.yaw, self.pitch);
-            match world.ray(start, along.map(f64::from), f64::from(range)) {
+            let end = [0, 1, 2].map(|k| start[k] + f64::from(along[k]) * f64::from(range));
+            match world.meets_past(self.on, start, end, !b(1)) {
                 Some(met) if b(1) => {
                     hit = true;
-                    self.point = [0, 1, 2].map(|k| start[k] + f64::from(along[k]) * (met.distance - 0.1));
+                    let far = apart(met, start);
+                    self.point = [0, 1, 2].map(|k| met[k] - (met[k] - start[k]) / far * SHORT_OF);
                     if self.laser {
                         world.put_laser_spot(LaserSpot { at: self.point, wavelength: (n(3) + 0.5).floor() as i32, infrared: self.infrared });
                     }
-                    met.distance as f32
+                    far as f32
                 }
-                // The original keeps the last thing met along the whole
-                // ray, here the first (they are the same when one thing is
-                // in the way).
                 Some(met) => {
-                    self.point = [0, 1, 2].map(|k| start[k] + f64::from(along[k]) * met.distance);
+                    self.point = met;
                     0.0
                 }
                 None => range,
@@ -1337,13 +1377,14 @@ impl Lamp {
     }
 
     /// One tick: `on` its `value_bool` this tick, `first` its first
-    /// number input.
-    pub fn tick(&self, on: bool, first: f32, place: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid) {
+    /// number input; `damaged`, a beacon draws and lights nothing
+    /// (`sub_14034CA80`, line 163).
+    pub fn tick(&self, on: bool, first: f32, place: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid, damaged: bool) {
         if !(self.draws && on) {
             return;
         }
         let got = power.consume(self.electric, LAMP_DRAW);
-        if let (Some((mount, infrared)), Some((frame, world)), true) = (self.beacon, place, got > 0.0) {
+        if let (Some((mount, infrared)), Some((frame, world)), true) = (self.beacon, place, got > 0.0 && !damaged) {
             let s = mount.signs();
             let at = frame.point(frame.turn(add(mount.position, mount.turn(mirrored([0.0, 0.25, 0.0], s)))));
             world.put_laser_spot(LaserSpot { at, wavelength: (first + 0.5).floor() as i32, infrared });
@@ -1407,7 +1448,7 @@ mod tests {
         let mut bools = [true, false];
         assert!(signal.launches(&bools).is_some());
         let mut power = Grid::default();
-        signal.tick(&mut bools, &mut [], &mut [], None, &mut power);
+        signal.tick(&mut bools, &mut [], &mut [], None, &mut power, false);
         assert!(signal.launches(&bools).is_none());
     }
 
@@ -1426,7 +1467,7 @@ mod tests {
     #[test]
     fn a_camera_gimbal_by_rates_has_no_limit() {
         let mount = Mount::new([0, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3]);
-        let mut camera = Camera { bools: 0, numbers: 0, distance: 5, out: 0, mount, gimbal: true, laser: false, rated: true, infrared: false, yaw: 0.0, pitch: 0.0, electric: NONE, child: [0.0; 3], point: [0.0; 3], look: [0.0; 3], target: [0.0; 3], pivots: false };
+        let mut camera = Camera { bools: 0, numbers: 0, distance: 5, out: 0, mount, gimbal: true, laser: false, rated: true, infrared: false, yaw: 0.0, pitch: 0.0, electric: NONE, child: [0.0; 3], point: [0.0; 3], look: [0.0; 3], target: [0.0; 3], pivots: false, on: 0 };
         let (mut bools, mut numbers, mut composites) = ([false; 4], [0.0f32; 6], [Composite::default(); 1]);
         let mut power = Grid::default();
         power.infinite = true;
@@ -1469,7 +1510,7 @@ mod tests {
         impl Sensing for Nothing {}
         let world = Nothing;
         let mount = Mount::new([0, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3]);
-        let mut camera = Camera { bools: 0, numbers: 0, distance: 5, out: 0, mount, gimbal: true, laser: false, rated: true, infrared: false, yaw: 0.0, pitch: 0.0, electric: NONE, child: [0.0; 3], point: [0.0; 3], look: [0.0; 3], target: [0.0; 3], pivots: false };
+        let mut camera = Camera { bools: 0, numbers: 0, distance: 5, out: 0, mount, gimbal: true, laser: false, rated: true, infrared: false, yaw: 0.0, pitch: 0.0, electric: NONE, child: [0.0; 3], point: [0.0; 3], look: [0.0; 3], target: [0.0; 3], pivots: false, on: 0 };
         let (mut bools, mut numbers, mut composites) = ([false; 4], [0.0f32; 6], [Composite::default(); 1]);
         let mut power = Grid::default();
         power.infinite = true;
@@ -1576,13 +1617,13 @@ mod tests {
         let frame = BodyFrame::new([0.0, 10.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 1.0);
         let mount = Mount::new([4, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1], 2, [0.0; 3]);
         let lamp = Lamp { part: 0, electric: NONE, draws: true, beacon: Some((mount, true)) };
-        lamp.tick(true, 2.6, Some((&frame, &world)), &mut Grid::default());
+        lamp.tick(true, 2.6, Some((&frame, &world)), &mut Grid::default(), false);
         assert!(world.0.borrow().is_empty());
         let mut power = Grid::default();
         power.infinite = true;
-        lamp.tick(false, 2.6, Some((&frame, &world)), &mut power);
+        lamp.tick(false, 2.6, Some((&frame, &world)), &mut power, false);
         assert!(world.0.borrow().is_empty());
-        lamp.tick(true, 2.6, Some((&frame, &world)), &mut power);
+        lamp.tick(true, 2.6, Some((&frame, &world)), &mut power, false);
         let spot = world.0.borrow()[0];
         assert_eq!((spot.at, spot.wavelength, spot.infrared), ([1.0, 9.75, 0.0], 3, true));
         assert!(Lamp::of(10) && Lamp::of(0) && !Lamp::of(8) && !Lamp::of(12));
@@ -1654,12 +1695,12 @@ mod tests {
         match_radios(&mut records, &mut heard);
         // 2 hears 1 at 100 m of 200: 0.5; 5 at 600 of 1100: 0.4545.
         let h = find(&heard, (2, 0)).expect("2 hears");
-        assert!((h.strength - 0.5).abs() < 1e-4 && h.data.numbers[0] == 1.5, "{h:?}");
+        assert!((h.strength - 0.5).abs() < 1e-4 && h.data.unwrap().numbers[0] == 1.5, "{h:?}");
         // 3 is on another frequency; 4 is 250 m from 1 (out of 200) but
         // 750 m from 5 (of 1100).
         assert_eq!(find(&heard, (3, 0)), None);
         let h = find(&heard, (4, 0)).expect("4 hears 5");
-        assert!((h.strength - (1.0 - 750.0 / 1100.0)).abs() < 1e-4 && h.data.numbers[0] == 2.5);
+        assert!((h.strength - (1.0 - 750.0 / 1100.0)).abs() < 1e-4 && h.data.unwrap().numbers[0] == 2.5);
         // A sender hears nothing.
         assert_eq!(find(&heard, (1, 0)), None);
         // A video radio does not carry data to a v2 one.
@@ -1671,7 +1712,7 @@ mod tests {
         let mut records = vec![record(1, old, 3, 100.0, [0.0; 3], false, 1.0), record(2, old, 3, 100.0, [50.0, 0.0, 0.0], false, 0.0)];
         match_radios(&mut records, &mut heard);
         assert_eq!(heard.len(), 2);
-        assert!(heard.iter().all(|(_, h)| h.data == Composite::default() && (h.strength - 0.75).abs() < 1e-4));
+        assert!(heard.iter().all(|(_, h)| h.data.is_none() && (h.strength - 0.75).abs() < 1e-4));
     }
 
     #[test]

@@ -1233,18 +1233,20 @@ impl Fluids {
         true
     }
 
-    /// Class-39 heater step B (sub_1403005D0): after its local heat factor
-    /// has moved, warm the attached compartment toward 40 C. Preserve
-    /// the source's f32 subtraction/addition sequence and cap based on
-    /// the compartment's capacity at Cv+112.
+    /// Class-39 heater step B (v1.15.33 0x140354490): after its local heat
+    /// factor has moved, warm the attached compartment toward 40 C. Preserve
+    /// the source's f32 subtraction/addition sequence. What slows it down is
+    /// how much is in the compartment (Cv+132, before the temperature at
+    /// +136), not what fits: a room of air closes a 500th of the way each
+    /// tick (measured).
     pub fn heat_compartment(&mut self, index: u32, heat: f32) -> bool {
         let Some(compartment) = self.compartments.get_mut(index as usize) else { return false };
-        if !(heat > 0.0) || !(compartment.v.cap > 0.0) {
+        if !(heat > 0.0) || !(compartment.v.total > 0.0) {
             return false;
         }
         let before = compartment.v.temp;
         let delta = (((40.0 - before) * heat) + before) - before;
-        let scale = ((100.0 / compartment.v.cap).max(0.001).min(2.0)) * 0.001;
+        let scale = ((100.0 / compartment.v.total).max(0.001).min(2.0)) * 0.001;
         compartment.v.temp = delta * scale + before;
         compartment.v.temp.to_bits() != before.to_bits()
     }
@@ -1386,6 +1388,7 @@ impl Fluids {
     /// respective component ticks (sub_14030B300, sub_140302340).
     pub fn set_pressed(&mut self, body: usize, component: usize, pressed: bool, release_all: bool) -> bool {
         let Some(&index) = self.index.get(&(body as u32, component as u32)) else { return false };
+        let damaged = self.parts[index as usize].damaged;
         match &mut self.parts[index as usize].kind {
             Kind::Valve { kind: 21, pressed: was, .. } => {
                 // sub_14030B300: each press toggles; release does not.
@@ -1399,7 +1402,9 @@ impl Fluids {
             }
             Kind::ManualPump { pressed: was, .. } => {
                 // Type 22 uses held input_interactive in case 0x16.
-                let now = pressed && !release_all;
+                // Damaged, it stays as it is until all is let go of
+                // (`sub_14035F1C0` of v1.15.33).
+                let now = if damaged && !release_all { *was } else { pressed && !release_all };
                 if *was != now {
                     *was = now;
                     self.moved = 1.0;
@@ -1574,7 +1579,7 @@ impl Fluids {
         // world's clock is a multiple of 16.
         let looked = match (here, place) {
             (Some((at, _)), Some((_, world))) if world.sensing().clock().elapsed % LOOK_PERIOD == 0 => Some(match compartments.get(part.compartment as usize) {
-                Some(c) => c.v.temp,
+                Some(c) => world.sensing().ambient(at, Some((part.compartment, c.v.temp))),
                 None => crate::drive::train::ambient(world.sensing(), at),
             }),
             _ => None,

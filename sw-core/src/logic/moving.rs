@@ -47,6 +47,8 @@ pub struct Disc {
     pub variable: u32,
     pub steering: u32,
     pub slot: u32,
+    /// Whether it was damaged when it ticked last.
+    pub damaged: bool,
 }
 
 /// A door with a leaf: its input ("Open/Close" or "Lock") and electric
@@ -59,6 +61,8 @@ pub struct Door {
     pub component: u32,
     pub input: u32,
     pub electric: u32,
+    /// Whether it was damaged when it ticked last.
+    pub damaged: bool,
     /// A dock door's (class 29) other slots and what it keeps of them.
     pub dock: Option<Dock>,
 }
@@ -315,7 +319,7 @@ impl Moving {
         match kind.class {
             CLASS_WHEEL => {
                 let params = disc::Params::of(kind, plan, settings.grip_factor.unwrap_or(1.0))?;
-                self.discs.push(Disc { params, state: disc::State::default(), body, brake: places[0], variable: places[1], steering: places[2], slot });
+                self.discs.push(Disc { params, state: disc::State::default(), body, brake: places[0], variable: places[1], steering: places[2], slot, damaged: false });
                 Some(Which::Disc(self.discs.len() as u32 - 1))
             }
             CLASS_SKI => {
@@ -378,24 +382,27 @@ impl Moving {
                     composite_out: places[8],
                     ..Dock::default()
                 });
-                self.doors.push(Door { params, state, body, component, input: places[0], electric: wire, dock });
+                self.doors.push(Door { params, state, body, component, input: places[0], electric: wire, damaged: false, dock });
                 Some(Which::Door(index))
             }
         }
     }
 
     /// Whether they have to tick now: `stir` (the vehicle moves), an input
-    /// that changed, or a part still on its way.
+    /// that changed, or a part still on its way. What damage makes of an
+    /// input is as in [`Moving::tick`]; a change of it is the caller's to
+    /// see.
     pub fn due(&self, stir: bool, bools: &[bool], numbers: &[f32]) -> bool {
         if self.is_empty() {
             return false;
         }
         stir || self.discs.iter().any(|d| {
-            let steering = (numbers[d.steering as usize] * d.params.steer).clamp(-1.0, 1.0);
-            bools[d.brake as usize] != d.state.is_on || (steering - d.state.steering_rotation).abs() > 1e-4 || disc::is_moving(&d.state)
+            let input = if d.damaged { d.state.steering_rotation } else { numbers[d.steering as usize] };
+            let steering = (input * d.params.steer).clamp(-1.0, 1.0);
+            (bools[d.brake as usize] && !d.damaged) != d.state.is_on || (steering - d.state.steering_rotation).abs() > 1e-4 || disc::is_moving(&d.state)
         }) || self.doors.iter().any(|d| {
             d.state.wake
-                || (d.params.drive == door::Drive::Input && bools[d.input as usize] != d.state.is_on)
+                || (d.params.drive == door::Drive::Input && (d.damaged || bools[d.input as usize]) != d.state.is_on)
                 || door::is_moving(&d.params, &d.state)
                 || d.dock.is_some_and(|k| bools[k.attract as usize] != k.is_attract || bools[k.connected as usize] != k.partner)
         }) || self.winches.iter().any(|w| rope::is_moving(bools[w.up as usize], bools[w.down as usize]))
@@ -415,7 +422,7 @@ impl Moving {
 
     /// One part's tick, in the order of the vehicle's parts. Whether what
     /// a dock door gives or keeps in its state changed. `damage` is the
-    /// part's (`comp+8`); the winch and the ski (not 0) look at it.
+    /// part's (`comp+8`).
     pub fn tick(&mut self, which: Which, bools: &mut [bool], numbers: &mut [f32], net: &mut Net, power: &mut Grid, damage: u32) -> bool {
         if !self.ticked {
             return false;
@@ -424,9 +431,8 @@ impl Moving {
         match which {
             Which::Disc(i) => {
                 let d = &mut self.discs[i as usize];
-                // No component is damaged yet (`comp+8`, the damage
-                // package's): the class-4 wheel takes it when there is one.
-                let damaged = false;
+                let damaged = damage != 0;
+                d.damaged = damaged;
                 disc::steer(&d.params, &mut d.state, numbers[d.steering as usize], damaged);
                 let mut none = crate::drive::torque::Slot::default();
                 let slot = net.slots.get_mut(d.slot as usize).unwrap_or(&mut none);
@@ -434,10 +440,19 @@ impl Moving {
             }
             Which::Door(i) => {
                 let d = &mut self.doors[i as usize];
-                // A damaged dock door (`comp+8`) is driven open and does
-                // not attract (`sub_1402ECDD0`, 0x1402ECF06..).
-                let damaged = d.dock.is_some() && damage != 0;
-                door::tick(&d.params, &mut d.state, damaged || bools[d.input as usize], power.level(d.electric));
+                // A damaged door driven by its input is driven open
+                // (`sub_14033E940` of v1.15.33 for class 13; a dock door,
+                // `sub_1402ECDD0`, 0x1402ECF06.., does not attract either);
+                // one moved by hand is not locked (`sub_140343930`,
+                // `sub_1403442D0`).
+                let damaged = damage != 0;
+                d.damaged = damaged;
+                let input = bools[d.input as usize];
+                let input = match d.params.drive {
+                    door::Drive::Input => damaged || input,
+                    door::Drive::Hand => !damaged && input,
+                };
+                door::tick(&d.params, &mut d.state, input, power.level(d.electric));
                 // Then, on its way, it draws (0x1402EA8DA, 0x1402ED001: a
                 // dock door's draw, `sub_1402ECDD0`, is this one).
                 let draw = door::draw(&d.params, &d.state);

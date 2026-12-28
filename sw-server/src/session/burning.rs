@@ -26,6 +26,10 @@ impl Sessions {
         let mut out = Vec::new();
         for vehicle in world.spawned_mut() {
             let Some(logic) = vehicle.logic.as_mut() else { continue };
+            // A broken part sets nothing alight in an invulnerable one.
+            if vehicle.record.invulnerable {
+                logic.spare_from_fire();
+            }
             if !logic.fires().any() {
                 continue;
             }

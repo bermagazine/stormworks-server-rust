@@ -338,7 +338,7 @@ pub struct Part {
     pub kind: u32,
     /// `def+184`.
     pub voxels: u32,
-    /// `comp+8`. No damage model feeds it yet.
+    /// `comp+8`, as the vehicle's damage hands it on.
     pub damage: u32,
     /// Its fluid connections in the vehicle's list of them; [`NONE`] until
     /// the fluid networks give them.
@@ -378,7 +378,8 @@ pub struct Part {
     pub voxel_position: [i32; 3],
     /// `comp+1968`: set when a firebox or furnace hotter than 150 degrees
     /// is damaged, cleared with the fire when it is repaired
-    /// ([`Part::set_damage`]). Nothing in the tick reads it.
+    /// ([`Part::set_damage`]); its step C clears it and puts the part on
+    /// the list of what catches fire (`Logic::gather_ignitions`).
     pub hot_damage: bool,
     /// The state's writer bounds both volumes' temperatures after it has
     /// written them ([`write_volume`]): set by a write, the bound is put
@@ -400,6 +401,9 @@ pub struct Part {
     pub blend: Blend,
     /// Where it is, from the origin of the vehicle's grid.
     pub position: [f32; 3],
+    /// The vehicle's compartment it is in (`comp+440` of v1.15.33),
+    /// [`NONE`] for none.
+    pub compartment: u32,
     /// A train piston's (type 10) island of wheels (`+2792`,
     /// `crate::logic::rail_wheels::Island`), [`NONE`] for none; its two
     /// phase latches (`+2800`, `+2801`) and its definition's
@@ -529,6 +533,7 @@ impl Part {
             speed: 0.0,
             blend: Blend::default(),
             position: [0.0; 3],
+            compartment: NONE,
             train: NONE,
             train_latch: [false; 2],
             train_force: definition.drive.force_emitter_max_force,
@@ -574,7 +579,7 @@ impl Part {
     /// 150 degrees marks [`Part::hot_damage`] when damaged; one set to no
     /// damage loses that mark and its fire.
     pub fn set_damage(&mut self, damage: u32) {
-        if matches!(self.kind, FIREBOX | FURNACE_ELECTRIC | FURNACE_INDUSTRIAL) {
+        if self.burns() {
             if damage != 0 {
                 if self.temperature > 150.0 {
                     self.hot_damage = true;
@@ -585,6 +590,11 @@ impl Part {
             }
         }
         self.damage = damage.min(50);
+    }
+
+    /// Whether it is a firebox or a furnace.
+    pub fn burns(&self) -> bool {
+        matches!(self.kind, FIREBOX | FURNACE_ELECTRIC | FURNACE_INDUSTRIAL)
     }
 
     /// The bound the state's writer leaves on the live volumes.

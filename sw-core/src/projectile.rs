@@ -322,8 +322,9 @@ pub enum Effect {
     /// a body (`amount`, `radius`); `ignite` drawn per peer from
     /// `fire_chance` (0 for none); `effects` its bool B.
     Damage { vehicle: u32, body: u32, at: [f64; 3], amount: f32, radius: f32, fire_chance: f32, effects: bool },
-    /// Event 52 of kind 1 (a blade struck) to every peer.
-    Strike { vehicle: u32, body: u32, at: [f64; 3], amount: f32, radius: f32 },
+    /// Event 52 of kind 1 (a blade struck) to every peer; `object` the
+    /// blades' body as a physics object (its key).
+    Strike { vehicle: u32, body: u32, object: u64, at: [f64; 3], amount: f32, radius: f32 },
     /// The vehicle fits in the explosion: it is destroyed and despawned
     /// (`rec+1`, `rec+0`, `rec+69`; `sub_1404DBAC0` with peer -1).
     Destroy { vehicle: u32 },
@@ -875,7 +876,7 @@ impl Projectiles {
                         amount *= 0.5;
                     }
                     if amount >= 130.0 {
-                        out.push(Effect::Strike { vehicle, body, at: impact.position, amount, radius: (amount / 2000.0).min(4.0) });
+                        out.push(Effect::Strike { vehicle, body, object: impact.object, at: impact.position, amount, radius: (amount / 2000.0).min(4.0) });
                     }
                 }
             }

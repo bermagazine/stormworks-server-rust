@@ -227,14 +227,13 @@ struct Body {
     /// Its voxels by [`key`], sorted, each with its component.
     voxels: Vec<(u64, u32)>,
     /// For each component, in the body's order: its damage, its place,
-    /// its `phys_collision_dampen`, its setter, the flags its setter keeps
-    /// and its temperature as a steam part's setter reads it.
+    /// its `phys_collision_dampen`, its setter and the flags its setter
+    /// keeps.
     damage: Vec<u32>,
     places: Vec<[i32; 3]>,
     dampen: Vec<f32>,
     setters: Vec<Setter>,
     flags: Vec<[u8; 2]>,
-    heat: Vec<f32>,
     /// Each component's mass (its vt+664) and its definition's voxel
     /// count (`def+184`): what an armour-piercing round loses in it.
     mass: Vec<(f32, u32)>,
@@ -250,6 +249,8 @@ struct Body {
     /// Some component's damage went to 0 since the holes were last gone
     /// over.
     mended: bool,
+    /// The lowest and the highest cell of its voxels, on each axis.
+    span: Option<[[i32; 3]; 2]>,
 }
 
 /// A hole that damage made (a record of `body+456`, 0x40 bytes, pushed by
@@ -324,14 +325,17 @@ impl Body {
     }
 
     /// The setter (vtable +32) of component `c` given `new`: whether the
-    /// damage changed.
-    fn store(&mut self, c: usize, new: u32) -> bool {
+    /// damage changed, and whether it or a flag did. How hot a steam part
+    /// is is not known here: its flag is set as if it were hot, and looked
+    /// at again when the part is handed its damage.
+    fn store(&mut self, c: usize, new: u32) -> (bool, bool) {
         let old = self.damage[c];
-        self.flags[c] = self.setters[c].flags(old, new, self.heat[c], self.flags[c]);
+        let flags = self.setters[c].flags(old, new, f32::INFINITY, self.flags[c]);
         let now = new.min(MAX_DAMAGE);
+        let marked = std::mem::replace(&mut self.flags[c], flags) != flags;
         self.damage[c] = now;
         self.mended |= now == 0 && old != 0;
-        now != old
+        (now != old, now != old || marked)
     }
 
     /// A new hole. One with the box and the rooms of an older one makes that
@@ -367,7 +371,8 @@ impl Body {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Damage {
     bodies: Vec<Body>,
-    /// Some component's damage changed since [`Damage::take_changed`].
+    /// Some component's damage or flag changed since
+    /// [`Damage::take_changed`].
     changed: bool,
     /// Room for a sphere's work: the components met, in the order met,
     /// with the square of the distance of the nearest voxel of each.
@@ -408,7 +413,6 @@ impl Damage {
                 b.damage.push(0);
                 b.places.push(component.position);
                 b.flags.push([0; 2]);
-                b.heat.push(0.0);
                 let Ok(definition) = catalog.get(&component.definition) else {
                     b.mass.push((0.0, 0));
                     b.dampen.push(0.0);
@@ -424,6 +428,14 @@ impl Damage {
                 mine.extend(definition.voxels.iter().map(|v| key(component.place(v.position))));
                 if mine.iter().any(|k| taken.contains(k)) {
                     continue;
+                }
+                for v in &definition.voxels {
+                    let at = component.place(v.position);
+                    let [low, high] = b.span.get_or_insert([at; 2]);
+                    for i in 0..3 {
+                        low[i] = low[i].min(at[i]);
+                        high[i] = high[i].max(at[i]);
+                    }
                 }
                 taken.extend(mine.iter().copied());
                 b.voxels.extend(mine.iter().map(|k| (*k, c as u32)));
@@ -467,6 +479,14 @@ impl Damage {
         self.bodies.iter().any(|b| !b.breaches.is_empty())
     }
 
+    /// The box about a body's voxels in its grid (metres), a voxel's cell
+    /// being its centre +-0.125 m (`body+800..+840` of v1.15.33, there less
+    /// the centre of mass); `None` for a body without voxels.
+    pub fn extent(&self, body: u32) -> Option<[[f64; 3]; 2]> {
+        let [low, high] = self.bodies.get(body as usize)?.span?;
+        Some([low.map(|v| f64::from(v) * 0.25 - 0.125), high.map(|v| f64::from(v) * 0.25 + 0.125)])
+    }
+
     /// A component's mass and its definition's voxel count.
     pub fn mass(&self, body: u32, component: u32) -> Option<(f32, u32)> {
         self.bodies.get(body as usize)?.mass.get(component as usize).copied()
@@ -482,7 +502,7 @@ impl Damage {
     pub fn set(&mut self, body: u32, component: u32, value: u32) {
         if let Some(b) = self.bodies.get_mut(body as usize) {
             if (component as usize) < b.damage.len() {
-                self.changed |= b.store(component as usize, value);
+                self.changed |= b.store(component as usize, value).1;
             }
         }
     }
@@ -490,6 +510,13 @@ impl Damage {
     /// The two flag bytes a component's setter keeps ([`Setter`]).
     pub fn flags(&self, body: u32, component: u32) -> [u8; 2] {
         self.bodies.get(body as usize).and_then(|b| b.flags.get(component as usize)).copied().unwrap_or([0; 2])
+    }
+
+    /// Takes note of a component's first flag as its class's step C does:
+    /// whether it was set, which it is no more.
+    pub fn spend_flag(&mut self, body: u32, component: u32) -> bool {
+        let flag = self.bodies.get_mut(body as usize).and_then(|b| b.flags.get_mut(component as usize));
+        flag.is_some_and(|f| std::mem::take(&mut f[0]) == 1)
     }
 
     /// Sets a flag byte as the class's own tick does (an engine's `fire`,
@@ -500,16 +527,15 @@ impl Damage {
         }
     }
 
-    /// The temperature of a steam part, which its setter reads.
-    pub fn set_heat(&mut self, body: u32, component: u32, heat: f32) {
-        if let Some(h) = self.bodies.get_mut(body as usize).and_then(|b| b.heat.get_mut(component as usize)) {
-            *h = heat;
-        }
-    }
-
-    /// Whether any component's damage changed since this was last asked.
+    /// Whether any component's damage, or a flag its setter keeps, changed
+    /// since this was last asked.
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    /// The same without taking note of it.
+    pub fn is_changed(&self) -> bool {
+        self.changed
     }
 
     /// Whether any component is damaged.
@@ -619,8 +645,8 @@ impl Damage {
         for &(c, d2) in &met {
             let inc = increment(depth, d2);
             let new = b.damage[c as usize].wrapping_add(inc);
-            let stored = b.store(c as usize, new);
-            self.changed |= stored;
+            let (stored, noted) = b.store(c as usize, new);
+            self.changed |= noted;
             // Not the original's (which lists every component given some):
             // only those whose damage changed. One at its most (50) taking
             // more is nothing new, and the list marks the vehicle to be

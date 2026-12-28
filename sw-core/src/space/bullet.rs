@@ -167,6 +167,15 @@ fn handle_of(user: u64) -> Option<RigidBodyHandle> {
     Some(RigidBodyHandle::from_raw_parts(raw as u32, (raw >> 32) as u32))
 }
 
+/// A hit of a ray, of a wheel's ghost sphere the body whose it is.
+fn all_hit(side: &Side, h: sw_bullet::RayAllHit) -> super::AllHit {
+    let body = match h.ghost {
+        Some(ghost) => side.ghost_records.get(&ghost).copied(),
+        None => handle_of(h.user),
+    };
+    super::AllHit { body: body.map(BodyId), ground: is_ground(h.user), child: h.child, fraction: h.fraction, point: h.point, normal: h.normal }
+}
+
 fn pose_of(pose: &Pose) -> sw_bullet::Pose {
     let (t, r) = (pose.translation, pose.rotation);
     sw_bullet::Pose { position: [t.x, t.y, t.z], rotation: [r.x, r.y, r.z, r.w] }
@@ -947,22 +956,12 @@ impl Space {
 
     pub(super) fn bullet_ray_all(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<super::AllHit> {
         let Some(side) = self.bullet.as_deref() else { return Vec::new() };
-        side.world
-            .ray_all(from, to, group, mask)
-            .into_iter()
-            .map(|h| super::AllHit {
-                body: match h.ghost {
-                    Some(ghost) => side.ghost_records.get(&ghost).copied(),
-                    None => handle_of(h.user),
-                }
-                .map(BodyId),
-                ground: is_ground(h.user),
-                child: h.child,
-                fraction: h.fraction,
-                point: h.point,
-                normal: h.normal,
-            })
-            .collect()
+        side.world.ray_all(from, to, group, mask).into_iter().map(|h| all_hit(side, h)).collect()
+    }
+
+    pub(super) fn bullet_ray_solid(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<super::AllHit> {
+        let Some(side) = self.bullet.as_deref() else { return Vec::new() };
+        side.world.ray_solid(from, to, group, mask).into_iter().map(|h| all_hit(side, h)).collect()
     }
 
     /// The object of the ground beside each hit ([`Space::pad_ray`]). A

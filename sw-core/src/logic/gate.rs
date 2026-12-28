@@ -201,6 +201,9 @@ pub struct Gate {
     pub memory: [f32; 4],
     pub count: u32,
     pub point: Option<[f64; 3]>,
+    /// How far a laser point sensor sees at the end of this tick
+    /// ([`super::parts::laser_point_power`]); `None` leaves its output.
+    pub late: Option<f32>,
     /// A rail junction's `rail_node_state` (`comp+2120`), a sonar
     /// jammer's jamming (`comp+1753`): [`super::parts::gate_tick`].
     pub rail_node_state: bool,
@@ -276,6 +279,7 @@ impl Gate {
             memory: [0.0; 4],
             count: 0,
             point: None,
+            late: None,
             rail_node_state: false,
             rail_node: None,
             rail_searched: false,

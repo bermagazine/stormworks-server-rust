@@ -23,8 +23,9 @@
 //! one of its seats, when something of it turns or is asked to (a motor's
 //! throttle, an engine's starter, a wheel's steering or brake, a rudder),
 //! or once in [`LOOK_PERIOD_TICKS`] ticks, to notice that what it stands
-//! on has gone or moves. Otherwise no ray is cast and no part ticked;
-//! its buttons, lamps and microprocessors run as ever.
+//! on has gone or moves. Otherwise none of its wheels casts a ray and no
+//! such part is ticked; its buttons, lamps, microprocessors and sensors
+//! run as ever.
 
 use sw_core::hash::{HashMap, HashSet};
 
@@ -52,6 +53,8 @@ pub(crate) use characters::seat_at_of;
 pub(crate) use characters::Keys as CharacterKeys;
 mod connection;
 mod ground_ahead;
+mod hazards;
+mod late;
 mod crossing;
 mod damage;
 mod docks;
@@ -71,6 +74,8 @@ pub mod oil_rig;
 pub(crate) use damage::{pair_contacts, Met, VehicleHit};
 pub use vacuum::LoosePiece;
 mod weapons;
+#[cfg(test)]
+pub(crate) mod struck;
 #[cfg(test)]
 mod weapons_truth;
 pub(crate) use weapons::{Field, Range};
@@ -139,11 +144,6 @@ struct Body {
     /// Whether it moved when last looked at: the clients are told once
     /// more when it has come to rest.
     moving: bool,
-    /// Whether its sensors have cast their rays once since it was put in
-    /// the world: in its first tick they do, moving or not, as the
-    /// original's do in every tick (`reference/notes/read_drive_logic.md`
-    /// 3.8).
-    looked: bool,
 }
 
 struct Piece {
@@ -386,7 +386,6 @@ struct Plan {
     full: Option<usize>,
     /// Where each of its bodies is, when its sensors or drive read it.
     frames: Option<Vec<BodyFrame>>,
-    fresh: bool,
     stir: bool,
 }
 
@@ -892,7 +891,7 @@ impl Physics {
                     joints[pair] = Some(id);
                 }
                 let links = assembly.links.iter().map(|l| l.pieces).collect();
-                Body { vehicle: vehicle.id, pieces, ids: placed.pieces.clone(), piece_of, joints, links, parts: parts::Placed::default(), told_wheels: Vec::new(), welds: Vec::new(), magalls: Vec::new(), pads: Vec::new(), bogies: rails::Bogies::default(), held: false, moving: true, looked: false }
+                Body { vehicle: vehicle.id, pieces, ids: placed.pieces.clone(), piece_of, joints, links, parts: parts::Placed::default(), told_wheels: Vec::new(), welds: Vec::new(), magalls: Vec::new(), pads: Vec::new(), bogies: rails::Bogies::default(), held: false, moving: true }
             }
             None => {
                 let world = wheels[0].wheels();
@@ -920,7 +919,6 @@ impl Physics {
                     bogies: rails::Bogies::default(),
                     held: false,
                     moving: true,
-                    looked: false,
                 }
             }
         };
@@ -1044,6 +1042,7 @@ impl Physics {
     }
 
     pub fn remove(&mut self, vehicle_id: u32) {
+        self.set_age(vehicle_id, 0);
         self.connections.remove(vehicle_id, &mut self.space);
         // Its oil rig parts let go of their rods (`sub_1404521B0`'s side).
         self.rigs_forget(vehicle_id);
@@ -1174,11 +1173,15 @@ impl Physics {
         }
         self.board.turn(tick);
         self.collect_acoustic_sources(vehicles);
+        self.collect_hazards(vehicles);
         // The oil rigs' parts and the world's drill rods, before the parts'
         // own ticks (`oil_rig`).
         self.rigs_before(vehicles);
         if vehicles.iter().any(|v| v.logic.as_ref().is_some_and(|l| l.radars())) {
             self.collect_targets();
+        }
+        if vehicles.iter().any(|v| v.logic.as_ref().is_some_and(|l| l.counts_people())) {
+            self.collect_persons(vehicles);
         }
         drop(before);
         // Each vehicle in turn: what its tick needs worked out, its tick,
@@ -1207,7 +1210,7 @@ impl Physics {
             self.connections.after_tick(vehicle);
             self.after_logic(vehicle, plan);
         }
-        self.seekers_tick(vehicles);
+        self.late_pass(vehicles);
         self.pads_tick(vehicles);
         // The custom doors' panels: shut or apart, welded or not
         // (`welds`).
@@ -1256,14 +1259,6 @@ impl Physics {
         let body = at.filter(|at| self.bodies[*at].moves() && vehicle.circles.is_none());
         let look = logic.drive().is_bodily() && tick.wrapping_add(vehicle.id) % LOOK_PERIOD_TICKS == 0;
         let stir = body.is_some_and(|at| self.bodies[at].moving || look);
-        // Sensors cast their rays while the vehicle moves, in its first
-        // tick in the world - fixed or at rest, its sensors then hold the
-        // original's first numbers, not 0 for a script to divide by
-        // (`read_drive_logic.md` 3.8) - and now and then when it does
-        // not move. A ray at rest reads what it read until something
-        // else moves across it; that is left to the next look.
-        let first = at.is_some_and(|at| !std::mem::replace(&mut self.bodies[at].looked, true));
-        let fresh = first || body.is_some_and(|at| self.bodies[at].moving) || tick.wrapping_add(vehicle.id) % LOOK_PERIOD_TICKS == 0;
         let due = logic.drive_due(stir);
         let Some(full) = body.filter(|_| due) else {
             // Not in the world, or at rest: nothing is asked of the
@@ -1285,11 +1280,11 @@ impl Physics {
             // A weapon fires from where its body is, at rest too.
             let sensed = at.filter(|_| vehicle.circles.is_none() && (logic.senses() || logic.has_weapons() || !logic.drive().fluids.compartments.is_empty()));
             let frames = sensed.map(|at| self.body_frames(at));
-            return Some(Plan { at, full: None, frames, fresh, stir });
+            return Some(Plan { at, full: None, frames, stir });
         };
         self.bodies[full].held = false;
         let frames = Some(self.body_frames(full));
-        Some(Plan { at, full: Some(full), frames, fresh, stir })
+        Some(Plan { at, full: Some(full), frames, stir })
     }
 
     /// One vehicle's logic tick, which reads the world and changes only the
@@ -1299,7 +1294,7 @@ impl Physics {
         match (plan.full, plan.at, &plan.frames) {
             (Some(at), _, Some(frames)) | (None, Some(at), Some(frames)) => {
                 let own = &self.bodies[at].ids;
-                let looking = Looking { space: &self.space, board: &self.board, own, vehicle: vehicle.id, fresh: plan.fresh, wind_seen: Default::default(), out: Default::default() };
+                let looking = Looking { space: &self.space, board: &self.board, own, piece_of: &self.bodies[at].piece_of, vehicle: vehicle.id, wind_seen: Default::default(), out: Default::default() };
                 let around = Around { space: &self.space, own, bodies: &self.bodies, rigid: &self.rigid, parts: &self.part_bodies, looking };
                 let stir = plan.full.is_some() && plan.stir;
                 let said = vehicle.tick_logic_bodies(tick, Some((&frames[..], &around)), stir);
@@ -1676,6 +1671,7 @@ impl Physics {
                 targets.push(sw_core::logic::sensor::Target { vehicle, key: id.key(), centre: f.centre, mass: f.mass as f32, low, high });
             }
         }
+        self.collect_people_targets();
     }
 
     /// Each body of a vehicle where its piece is: a frame for each body of

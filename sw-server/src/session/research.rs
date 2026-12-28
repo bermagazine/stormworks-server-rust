@@ -65,8 +65,8 @@ pub(super) struct Begun {
     kind: u32,
     id: u32,
     name: Vec<u8>,
-    /// The ticks of it, this one with them: clients are told of those
-    /// before it.
+    /// The ticks of it by the world's clock, those of this tick with them:
+    /// clients are told of those before it.
     ticks: u32,
     /// The ticks it takes; `None` until they are worked out, for one a save
     /// brought.
@@ -74,13 +74,14 @@ pub(super) struct Begun {
 }
 
 impl Begun {
-    fn event(&self) -> Event {
-        Event::AddLocalResearch { kind: self.kind, id: self.id, name: self.name.clone(), ticks: self.ticks.saturating_sub(1) }
+    /// `went`: how far the clock went in this tick.
+    fn event(&self, went: u32) -> Event {
+        Event::AddLocalResearch { kind: self.kind, id: self.id, name: self.name.clone(), ticks: self.ticks.saturating_sub(went) }
     }
 
     /// What a joining client is told of it, and what a save keeps.
-    pub(super) fn item(&self) -> Option<PoolItem> {
-        self.event().to_item().ok()
+    pub(super) fn item(&self, went: u32) -> Option<PoolItem> {
+        self.event(went).to_item().ok()
     }
 }
 
@@ -238,11 +239,11 @@ impl Sessions {
             Node::Component(name, _) => (0, name.as_bytes().to_vec()),
         };
         // The tick it begins in counts.
-        let begun = Begun { kind, id, name, ticks: 1, takes: Some(takes) };
+        let begun = Begun { kind, id, name, ticks: self.clock_went, takes: Some(takes) };
         self.info(format!("{} began a research ({}) for {cost} point(s)", self.peers[index].label(), named(&begun)));
-        self.tell_everyone(&begun.event());
+        self.tell_everyone(&begun.event(self.clock_went));
         if let Some(world) = &mut self.world {
-            world.set_research(begun.item());
+            world.set_research(begun.item(self.clock_went));
         }
         self.begun = Some(begun);
         let left = self.set_currency(i64::from(self.money as i32), Some(i64::from((self.research as i32).wrapping_sub(cost))));
@@ -258,11 +259,13 @@ impl Sessions {
         };
     }
 
-    /// A tick of the research under way (`sub_1403D4C30`): over its time it
+    /// A tick of the research under way (`sub_1403D4C30`), as many as the
+    /// world's clock goes on by (`sub_14060ACB0`): over its time it
     /// is no longer under way (event 126) and done (event 127).
     pub(super) fn research_step(&mut self) {
+        let rate = self.clock_rate();
         let Some(begun) = &mut self.begun else { return };
-        begun.ticks = begun.ticks.wrapping_add(1);
+        begun.ticks = begun.ticks.wrapping_add(rate);
         if begun.takes.is_none() {
             let Some(node) = find(begun.kind, begun.id, &begun.name) else {
                 // Not of the tree: taken off without a word
@@ -519,15 +522,21 @@ mod tests {
         for _ in 0..9 {
             tick(&mut s, &cfg, 2, 43, &[]);
         }
-        let now = Event::AddLocalResearch { kind: 0, id: 5, name: vec![], ticks: 9 }.to_item().unwrap();
+        let now = |ticks| Event::AddLocalResearch { kind: 0, id: 5, name: vec![], ticks }.to_item().ok();
         let save = s.world_to_keep(None, &[]).unwrap();
-        assert_eq!(save.events.iter().filter(|e| e.type_id == 125).collect::<Vec<_>>(), [&now]);
+        assert_eq!(save.events.iter().filter(|e| e.type_id == 125).collect::<Vec<_>>(), [&now(9).unwrap()]);
         // Before the finished ones, once.
         let world = s.world.as_mut().unwrap();
-        world.set_research(Some(now.clone()));
-        world.set_research(Some(now));
+        world.set_research(now(9));
+        world.set_research(now(9));
         let order: Vec<u32> = world.joining_events(&[], 1).unwrap().iter().map(|i| i.type_id).filter(|t| [122, 125, 128].contains(t)).collect();
         assert_eq!(order, [125, 122, 128]);
+        // While everybody sleeps it goes on by the clock's rate.
+        s.everyone_sleeps = true;
+        tick(&mut s, &cfg, 2, 43, &[]);
+        assert_eq!(s.begun.as_ref().unwrap().item(s.clock_went), now(10));
+        tick(&mut s, &cfg, 2, 43, &[]);
+        assert_eq!(s.begun.as_ref().unwrap().item(s.clock_went), now(410));
     }
 
     /// Without a word of what is unlocked everything is; else the parts

@@ -250,7 +250,25 @@ impl Sessions {
                 // first (`sub_1403B01A0`).
                 self.damage_own_copy(VehicleDamage { vehicle_id: vehicle, body, position, amount, radius, ignite, effects });
             }
-            Effect::Strike { .. } => {}
+            // `sub_1404F4E10` of v1.15.33, case 5: the point hit in the
+            // body's frame, and in the blades' own as the normal.
+            Effect::Strike { vehicle, body, object, at, amount, radius } => {
+                let (Some(world), Some(physics)) = (self.world.as_ref(), self.physics.as_ref()) else { return };
+                let vehicles = world.spawned();
+                let Some(centre) = vehicles.iter().find(|v| v.id == vehicle).and_then(|v| v.definition.centres.get(body as usize).copied()) else { return };
+                let Some(position) = physics.body_local(vehicle, body, centre, at) else { return };
+                let Some(normal) = physics.blade_local(vehicles, vehicle, object, at) else { return };
+                self.contact_vehicle(sw_proto::damage::VehicleContact {
+                    kind: sw_core::damage::CONTACT_STRIKES_BLADE,
+                    vehicle_id: vehicle,
+                    body,
+                    position,
+                    normal,
+                    amount,
+                    flag: false,
+                    radius,
+                });
+            }
             Effect::PushCharacter { id, force, at } => {
                 if let Some(physics) = self.physics.as_mut() {
                     physics.push_character(id, force, at);

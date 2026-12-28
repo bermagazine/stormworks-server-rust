@@ -9,12 +9,10 @@
 //! physics (`sw-server/src/sensing.rs`), [`Quiet`] is a world with
 //! nothing in it - no ground, no water, no weather, nobody.
 //!
-//! Cost: nothing here allocates. Rays are cast only when the world says
-//! it is time to look ([`Sensing::fresh`]: the vehicle moves, or once in a
-//! while) or when what the sensor is asked has changed; otherwise a sensor
-//! keeps what it last read. A radar goes through the world's one list of
-//! the bodies there are ([`Sensing::targets`]), collected once a tick for
-//! all radars.
+//! Every sensor looks every tick, as the original's do, its vehicle at rest
+//! or not: what a ray meets moves while the sensor stands. A radar goes
+//! through the world's one list of the bodies there are
+//! ([`Sensing::targets`]), collected once a tick for all radars.
 //!
 //! What was not confirmed from the note or the code is in a named
 //! constant or said in a comment marked `UNVERIFIED`.
@@ -59,16 +57,6 @@ pub fn is_world_sensor(gate_type: u32) -> bool {
 pub const FLAG_LASER: u64 = 0x800_0000;
 pub const FLAG_PIVOT: u64 = 0x4_0000;
 
-/// UNVERIFIED (`world_sensors.md` 9.4): whether a distance sensor's ray
-/// stops at the sea's surface. What the original's ray group 0x7F / mask
-/// 0xFF meets was not read; here a ray that comes down to the water reads
-/// the water.
-pub const RAYS_STOP_AT_WATER: bool = true;
-/// UNVERIFIED deviation: the original's rays do not pass the sensor's own
-/// vehicle (4.1). Here they do, because the hull here is boxes round whole
-/// voxels and a ray that starts on the face of the sensor's own voxel
-/// would read 0.
-pub const RAYS_PASS_OWN_VEHICLE: bool = true;
 /// `M_def` (def+1920) of the distance sensors' frame is `diag(sx, sy,
 /// sz)`, the definition's mirror signs (`sub_1402305F0`, 0x140230C70; see
 /// `signal::camera_turn`): the ray's direction is `C * diag(s) * P * y`.
@@ -80,9 +68,6 @@ pub const RAYS_PASS_OWN_VEHICLE: bool = true;
 /// which is `Rz * Ry * Rx` (column-major): a turn about the component's x
 /// by `-pivot[1] * pi/4` first, then about its z by `-pivot[0] * pi/4`.
 const PIVOT_TURN: f32 = std::f32::consts::FRAC_PI_4;
-/// How far short of a laser spot a laser point sensor's ray stops, not to
-/// meet what the spot lies on.
-const SPOT_MARGIN: f64 = 0.05;
 
 /// The time of the world, as the clock sensor and the weather read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,8 +122,8 @@ impl Sight {
 /// A body a radar can see: every rigid body with mass of the world's
 /// scene (`sub_140722490` over its object lists) whose owner record
 /// (`obj+192`) is not of kind 3, 5, 7 or 11: here a vehicle's pieces and
-/// its parts' bodies of kind 1 (a fixed piece has no mass). `vehicle` 0
-/// is a body of no vehicle.
+/// its parts' bodies of kind 1 (a fixed piece has no mass), and people on
+/// foot. `vehicle` 0 is a body of no vehicle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
     pub vehicle: u32,
@@ -259,18 +244,17 @@ pub const CALM: Field = [0.5, 0.0, 0.0, 0.0, 0.0];
 /// What the sensors ask of the world. Every method has the answer of a
 /// world with nothing in it; the server's world overrides them.
 pub trait Sensing {
-    /// Whether sensors are to cast their rays this tick: the vehicle
-    /// moves, or it is time to look again. Otherwise they keep what they
-    /// read, unless what they are asked changed.
-    fn fresh(&self) -> bool {
-        true
-    }
     /// The id of the vehicle that is ticked.
     fn vehicle(&self) -> u32 {
         0
     }
     fn clock(&self) -> Clock {
         Clock::default()
+    }
+    /// How many ticks the world's clock goes on in one tick (CL+0): 1, or
+    /// 400 while everybody sleeps.
+    fn clock_rate(&self) -> u32 {
+        1
     }
     /// The noise field of the weather at a place (2.4).
     fn weather_field(&self, _x: f64, _z: f64) -> Field {
@@ -300,8 +284,51 @@ pub trait Sensing {
     fn ray(&self, _from: [f64; 3], _direction: [f64; 3], _length: f64) -> Option<Hit> {
         None
     }
-    /// The radiation at a place (3.3).
-    fn radiation(&self, _at: [f64; 3]) -> f32 {
+    /// Where the segment from `from` to `to` first meets something, as the
+    /// distance sensors look (0x140105980, group 127, mask 255): the
+    /// ground and every vehicle, the sensor's own too; never the sea, which
+    /// is no body, nor a remote player, whose bodies on the host are without
+    /// contact response. Here, without every hit: what [`Sensing::ray`]
+    /// meets.
+    fn meets(&self, from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+        let d = [0, 1, 2].map(|k| to[k] - from[k]);
+        let length = apart(to, from);
+        if !(length > 0.0) {
+            return None;
+        }
+        self.ray(from, d.map(|v| v / length), length).map(|hit| [0, 1, 2].map(|k| from[k] + d[k] / length * hit.distance))
+    }
+    /// The same past the body `on` of the ticked vehicle's document (a
+    /// camera's own, 0x1402C99E0): the first place, or with `last` the
+    /// last along the segment.
+    fn meets_past(&self, _on: u32, from: [f64; 3], to: [f64; 3], _last: bool) -> Option<[f64; 3]> {
+        self.meets(from, to)
+    }
+    /// Whether anything at all stands in the segment, as the laser point
+    /// sensors look (0x1401053D0, Bullet's closest hit of group 127 and mask
+    /// 255): people too.
+    fn hides(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        self.meets(from, to).is_some()
+    }
+    /// What reactors and fires add to the temperature of a place in one of
+    /// this vehicle's compartments, or in none
+    /// ([`crate::hazards::Hazards::heat`]).
+    fn heat(&self, _at: [f64; 3], _room: Option<u32>) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    /// The temperature a part reads around it (v1.15.33 0x140278100), in a
+    /// compartment of the temperature given or in none.
+    fn ambient(&self, at: [f64; 3], room: Option<(u32, f32)>) -> f32 {
+        let base = room.map_or_else(|| temperature(self.weather_field(at[0], at[2]), self.water_height(at[0], at[2]), at), |(_, t)| t);
+        crate::hazards::heated(base, self.heat(at, room.map(|(index, _)| index)))
+    }
+    /// The radiation at a place (3.3), outside any compartment.
+    fn radiation(&self, at: [f64; 3]) -> f32 {
+        self.radiation_in(at, None)
+    }
+    /// The same in a compartment, which has its own
+    /// ([`crate::hazards::Hazards::radiation`]).
+    fn radiation_in(&self, _at: [f64; 3], _room: Option<(u32, f32)>) -> f32 {
         0.0
     }
     /// Radiation put at a place (`sub_140277AD0`, v1.15.33).
@@ -340,8 +367,12 @@ pub trait Sensing {
             Some(hit) => hit.vehicle == Some(target.vehicle),
         }
     }
-    /// Where the characters are that a player sensor counts.
+    /// Where the players are, as the monitors go by.
     fn people(&self) -> &[[f64; 3]] {
+        &[]
+    }
+    /// The characters the player sensors count.
+    fn persons(&self) -> &[Person] {
         &[]
     }
     /// Acoustic sources collected from every vehicle's step A this tick.
@@ -362,11 +393,12 @@ pub trait Sensing {
     fn transponders(&self) -> &[[f64; 3]] {
         &[]
     }
-    /// The laser spots of last tick.
+    /// The laser spots of this tick, for the laser point sensors at its
+    /// end ([`Gate::look_late`]).
     fn laser_spots(&self) -> &[LaserSpot] {
         &[]
     }
-    /// A laser spot for the laser point sensors of next tick.
+    /// A laser spot for the laser point sensors.
     fn put_laser_spot(&self, _spot: LaserSpot) {}
     /// An active transponder, for the locators of next tick.
     fn put_transponder(&self, _at: [f64; 3]) {}
@@ -376,13 +408,21 @@ pub trait Sensing {
     fn pinged(&self) -> bool {
         false
     }
-    /// A radio's record, for the board to match next tick
-    /// ([`super::signal::match_radios`]).
+    /// A radio's record, for the board to match once every vehicle has
+    /// ticked ([`super::signal::match_radios`]).
     fn put_radio(&self, _record: super::signal::RadioRecord) {}
-    /// What the board matched for a radio from last tick's records.
-    fn heard(&self, _key: super::signal::RadioKey) -> Option<super::signal::Heard> {
-        None
-    }
+}
+
+/// A character as a player sensor counts it (0x140630780).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Person {
+    /// Its object's type: 0 a player, 1 an NPC, 2 a creature.
+    pub kind: u8,
+    /// Where it is (`+104`).
+    pub at: [f64; 3],
+    /// The closed air volume its head is in (`+1568..+1576`): the vehicle
+    /// and which of its compartments. `None` in the open.
+    pub room: Option<(u32, u32)>,
 }
 
 /// A world with nothing in it.
@@ -416,11 +456,12 @@ pub struct Setup {
     /// The centre of mass of the body it is on, from the origin of the
     /// vehicle's grid ([`Gate::set_centre`]).
     pub centre: V3,
-    /// The Cv bound by sub_1402D5EC0, if the probe samples a closed room.
+    /// The Cv bound by sub_1402D5EC0, if a temperature probe, a player
+    /// sensor or a radiation detector samples a closed room.
     pub compartment: Option<u32>,
-    /// Its temperature at this component's step B, before the probe's
-    /// sixteen-tick blend reads it.
-    pub compartment_temperature: Option<f32>,
+    /// That room and its temperature, or for a radiation detector its
+    /// radiation, at this component's step B.
+    pub room: Option<(u32, f32)>,
 }
 
 impl Setup {
@@ -439,7 +480,7 @@ impl Setup {
             threshold: s.impact_sensor_threshold.unwrap_or(1.0),
             centre: [0.0; 3],
             compartment: None,
-            compartment_temperature: None,
+            room: None,
         }
     }
 }
@@ -513,15 +554,12 @@ impl Gate {
             TEMPERATURE => {
                 let at = self.place(frame).at;
                 if world.clock().elapsed & 0xF == 0 {
-                    let ambient = self.sensor.compartment_temperature.unwrap_or_else(||
-                        temperature(world.weather_field(at[0], at[2]), world.water_height(at[0], at[2]), at)
-                    );
-                    self.blend_set(ambient);
+                    self.blend_set(world.ambient(at, self.sensor.room));
                 }
                 self.blend_update();
                 n[3] = clean(self.memory[0]);
             }
-            RADIATION => n[3] = clean(world.radiation(self.place(frame).at)),
+            RADIATION => n[3] = clean(world.radiation_in(self.place(frame).at, self.sensor.room)),
             ASTRONOMY => {
                 if let Some(c) = composites.get_mut(out) {
                     self.astronomy(frame, c);
@@ -535,11 +573,6 @@ impl Gate {
             DISTANCE => {
                 let pivot = composites.get(self.composites as usize).map(|c| c.numbers);
                 self.distance(frame, world, b, n, pivot.map(|p| [p[0], p[1]]));
-            }
-            LASER_POINT => {
-                if let Some(c) = composites.get_mut(out) {
-                    self.laser_point(frame, world, n[0], c);
-                }
             }
             RADAR => self.radar(frame, world, n, b, composites.get_mut(out)),
             PLAYER => {
@@ -677,8 +710,9 @@ impl Gate {
         };
     }
 
-    /// 4.2: the distance and laser distance sensors. `pivot` is what the
-    /// composite input holds on its first two channels.
+    /// 4.2 (0x14032B9B0 case 0x17): the distance and laser distance
+    /// sensors. `pivot` is what the composite input holds on its first two
+    /// channels.
     fn distance(&mut self, frame: &BodyFrame, world: &dyn Sensing, b: &mut [bool; 4], n: &mut [f32; 7], pivot: Option<[f32; 2]>) {
         let s = self.sensor;
         // Without electricity it reads as one turned off
@@ -690,7 +724,6 @@ impl Gate {
                 turn = p.map(|v| v.max(-1.0).min(1.0));
             }
         }
-        let asked = active != self.input_bool_1_val || turn != [self.memory[0], self.memory[1]];
         self.memory[0] = turn[0];
         self.memory[1] = turn[1];
         if !active {
@@ -700,14 +733,6 @@ impl Gate {
             return;
         }
         self.input_bool_1_val = true;
-        let wavelength = n[0].round() as i32;
-        if !(world.fresh() || asked) {
-            // What it read stands, and so does its spot.
-            if let (true, Some(at)) = (s.laser, self.point) {
-                world.put_laser_spot(LaserSpot { at, wavelength, infrared: s.infrared });
-            }
-            return;
-        }
         let m = self.mount;
         let sign = m.signs();
         let start = frame.point(frame.turn(add(m.position, m.turn(super::signal::mirrored(s.offset, sign)))));
@@ -723,50 +748,65 @@ impl Gate {
         self.input_bool_2_val = false;
         self.point = None;
         n[3] = clean(range as f32);
-        if let Some(d) = reach(world, start, direction, range) {
+        if let Some(met) = world.meets(start, [0, 1, 2].map(|i| start[i] + direction[i] * range)) {
+            let d = apart(met, start);
             n[3] = clean(d as f32);
             self.input_bool_2_val = true;
-            let at = [0, 1, 2].map(|i| start[i] + direction[i] * (d - 0.1));
+            let at = [0, 1, 2].map(|i| met[i] - (met[i] - start[i]) / d * SHORT_OF);
             self.point = Some(at);
             if s.laser {
-                world.put_laser_spot(LaserSpot { at, wavelength, infrared: s.infrared });
+                world.put_laser_spot(LaserSpot { at, wavelength: (n[0] + 0.5).floor() as i32, infrared: s.infrared });
             }
         }
     }
 
-    /// 4.3: the spot nearest the middle of its view. Power is taken to be
-    /// full, which gives it its 2000 m.
-    fn laser_point(&mut self, frame: &BodyFrame, world: &dyn Sensing, wavelength: f32, c: &mut Composite) {
-        let asked = self.input_float_val[0] != wavelength;
-        self.input_float_val[0] = wavelength;
-        if !(world.fresh() || asked) {
-            return;
+    /// A distance or radiation sensor with damage 1, in a tick its flicker
+    /// lets it work: it gives 0, a laser leaves no spot, and its pivot
+    /// stands. Whether that is news.
+    pub(super) fn measures_nothing(&mut self, numbers: &mut [f32]) -> bool {
+        let out = &mut numbers[self.numbers as usize + 3];
+        let before = (self.input_bool_1_val, self.input_bool_2_val, out.to_bits());
+        *out = 0.0;
+        if self.gate_type == DISTANCE {
+            (self.input_bool_1_val, self.input_bool_2_val) = (false, false);
+            self.point = None;
         }
+        before != (self.input_bool_1_val, self.input_bool_2_val, 0)
+    }
+
+    /// 4.3 (0x140330300): the spot of this tick nearest the middle of its
+    /// view. The world calls it once every vehicle has ticked, as the
+    /// original's step C comes after everybody's step B. Whether its output
+    /// changed.
+    pub fn look_late(&mut self, frame: &BodyFrame, world: &dyn Sensing, composites: &mut [Composite]) -> bool {
+        let Some(range) = self.late.take() else { return false };
+        let Some(c) = composites.get_mut(self.composites as usize + 1) else { return false };
         let p = self.place(frame);
         let up = self.mirrored_axis(frame, 1);
         let centre = [0, 1, 2].map(|i| p.at[i] + 0.5 * f64::from(up[i]));
-        let wanted = wavelength.round() as i32;
+        let wanted = (self.input_float_val[0] + 0.5).floor() as i32;
         let (mut best, mut best_dot) = (None, 0.0f32);
-        for spot in world.laser_spots() {
+        for spot in if range > 0.0 { world.laser_spots() } else { &[] } {
             if spot.infrared != self.sensor.infrared || spot.wavelength != wanted {
                 continue;
             }
-            let d = [0, 1, 2].map(|i| spot.at[i] - centre[i]);
-            let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            if !(distance < 2000.0) || distance <= 0.0 {
+            let distance = apart(spot.at, centre);
+            if range <= distance as f32 || distance <= 0.0 {
                 continue;
             }
-            let unit = d.map(|v| v / distance);
-            let u = unit.map(|v| v as f32);
+            let u = [0, 1, 2].map(|i| ((spot.at[i] - centre[i]) / distance) as f32);
             let q = dot(up, u);
             if q <= 0.5 || q <= best_dot {
                 continue;
             }
-            if world.ray(centre, unit, distance - SPOT_MARGIN).is_some() {
+            // Whatever is between hides it, its own vehicle too; the spot
+            // itself lies short of what the beam met.
+            if world.hides(centre, spot.at) {
                 continue;
             }
             (best, best_dot) = (Some(u), q);
         }
+        let before = (c.numbers[0].to_bits(), c.numbers[1].to_bits(), c.bools);
         c.numbers[0] = 0.0;
         c.numbers[1] = 0.0;
         c.bools &= !1;
@@ -775,6 +815,7 @@ impl Gate {
             c.numbers[1] = dot(u, p.axes[2]) / 0.87758255;
             c.bools |= 1;
         }
+        before != (c.numbers[0].to_bits(), c.numbers[1].to_bits(), c.bools)
     }
 
     /// 7: a radar of any kind.
@@ -804,9 +845,6 @@ impl Gate {
             self.blanked = true;
             return;
         }
-        // No rest rule here, unlike the other sensors: what a radar looks
-        // for moves while the radar stands, and the original looks every
-        // tick (case 0x32 runs whole each tick).
         self.blanked = false;
         clear(n, b, &mut composite);
         let [fov, yaw, pitch] = given;
@@ -833,6 +871,13 @@ impl Gate {
         let half_v = if st == 2 { half_h } else { 1.0 };
         let range = self.sensor.range;
         let far = range * 0.25 * 0.01 / self.sensor.radar_fov + range * 0.75;
+        // With no `radar_fov` stated that is infinite, and the far plane's
+        // point, its direction times that, no number where a component of
+        // the direction is 0: nothing is before that plane (0x14032B9B0;
+        // measured, a level radar without it sees nothing).
+        if z.iter().any(|c| (c * far).is_nan()) {
+            return;
+        }
         let own = world.vehicle();
         let targets = world.targets();
         let score = |t: &Target| -> Option<(f32, f64, V3)> {
@@ -899,20 +944,28 @@ impl Gate {
         }
     }
 
-    /// 6.1: how many characters are within its sphere or half of it.
-    /// UNVERIFIED: rooms are not known here, the sensor and every
-    /// character are taken to be in none; the world's people are players,
-    /// whom types 0 and 1 count and type 2 does not.
+    /// 6.1: how many characters are within its sphere or half of it, of
+    /// those in the same closed air volume as the sensor, or with it in the
+    /// open (0x140630780 against the key 0x14032A1F0 gave the sensor).
+    /// Type 0 counts everybody, 1 the players, 2 the others.
     fn people(&self, frame: &BodyFrame, world: &dyn Sensing) -> u32 {
-        if self.sensor.kind == 2 {
+        let persons = world.persons();
+        if persons.is_empty() {
             return 0;
         }
+        let kinds: u8 = match self.sensor.kind {
+            0 => 0b111,
+            1 => 0b001,
+            2 => 0b110,
+            _ => 0,
+        };
+        let room = self.sensor.compartment.map(|index| (world.vehicle(), index));
         let p = self.place(frame);
         let axis = self.mirrored_axis(frame, 1).map(f64::from);
         let r = f64::from(self.sensor.radius);
         let mut count = 0;
-        for at in world.people() {
-            let d = [0, 1, 2].map(|i| at[i] - p.at[i]);
+        for person in persons.iter().filter(|p| kinds >> p.kind & 1 != 0 && p.room == room) {
+            let d = [0, 1, 2].map(|i| person.at[i] - p.at[i]);
             let near = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < r * r;
             let ahead = self.sensor.mode == 0 || d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2] > 0.0;
             count += u32::from(near && ahead);
@@ -950,20 +1003,14 @@ impl Gate {
     }
 }
 
-/// The nearest a ray reaches: what it meets, or the sea's surface when it
-/// comes down to it first ([`RAYS_STOP_AT_WATER`]).
-fn reach(world: &dyn Sensing, from: [f64; 3], direction: [f64; 3], range: f64) -> Option<f64> {
-    let mut nearest = world.ray(from, direction, range).map(|h| h.distance);
-    if RAYS_STOP_AT_WATER && direction[1] < 0.0 {
-        let water = world.water_height(from[0], from[2]);
-        if from[1] >= water {
-            let t = (from[1] - water) / -direction[1];
-            if t <= range && nearest.map_or(true, |d| t < d) {
-                nearest = Some(t);
-            }
-        }
-    }
-    nearest
+/// How far short of what it met a sensor's or a camera's beam leaves its
+/// point (the f32 0.1).
+pub(super) const SHORT_OF: f64 = 0.1f32 as f64;
+
+/// How far apart two places are.
+pub(super) fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = [0, 1, 2].map(|k| a[k] - b[k]);
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
 /// The weather at a place (2.3, without storms and overrides): what the
@@ -1064,12 +1111,11 @@ mod tests {
         water: Option<f64>,
         field: Option<Field>,
         clock: Option<Clock>,
-        stale: bool,
         blocked: bool,
         /// Vehicles something stands in front of.
         hidden: Vec<u32>,
         targets: Vec<Target>,
-        people: Vec<[f64; 3]>,
+        persons: Vec<Person>,
         transponders: Vec<[f64; 3]>,
         spots: Vec<LaserSpot>,
         pinged: bool,
@@ -1078,9 +1124,6 @@ mod tests {
     }
 
     impl Sensing for Fake {
-        fn fresh(&self) -> bool {
-            !self.stale
-        }
         fn vehicle(&self) -> u32 {
             1
         }
@@ -1107,8 +1150,8 @@ mod tests {
         fn targets(&self) -> &[Target] {
             &self.targets
         }
-        fn people(&self) -> &[[f64; 3]] {
-            &self.people
+        fn persons(&self) -> &[Person] {
+            &self.persons
         }
         fn transponders(&self) -> &[[f64; 3]] {
             &self.transponders
@@ -1284,15 +1327,14 @@ mod tests {
         assert!(!distance.gate.sensor.laser);
         distance.tick(&at(10.0), &ground);
         assert!(close(distance.numbers[3], 7.875) && distance.gate.input_bool_2_val, "{:?}", distance.numbers);
-        // Over nothing it reads its range; over the sea, the sea.
+        // Over nothing it reads its range; the sea is no body, its ray goes
+        // through to the floor (0x140105980 is a ray test of the scene's
+        // bodies).
         distance.tick(&at(10.0), &Quiet);
         assert_eq!((distance.numbers[3], distance.gate.input_bool_2_val), (500.0, false));
-        let sea = Fake { water: Some(0.0), ..Fake::default() };
+        let sea = Fake { water: Some(0.0), ground: Some(-40.0), ..Fake::default() };
         distance.tick(&at(10.0), &sea);
-        assert!(close(distance.numbers[3], 9.875));
-        // Not fresh and asked nothing new: it keeps what it read.
-        distance.tick(&at(20.0), &Fake { stale: true, ..Fake::default() });
-        assert!(close(distance.numbers[3], 9.875));
+        assert!(close(distance.numbers[3], 49.875));
         // A laser: only while active, 4 km, and it leaves a spot.
         let laser_flags = FLAG_LASER | FLAG_PIVOT;
         let mut laser = bench(DISTANCE, DOWN, |d| d.flags = laser_flags, |s| s.is_infrared = true);
@@ -1333,20 +1375,36 @@ mod tests {
         let spot = |at: [f64; 3], wavelength: i32| LaserSpot { at, wavelength, infrared: false };
         let world = Fake { spots: vec![spot([0.0, 10.0, 1.0], 2), spot([0.0, -10.0, 0.0], 2), spot([3.0, 10.0, 0.0], 5)], ..Fake::default() };
         let mut sensor = bench(LASER_POINT, PLAIN, |_| {}, |_| {});
+        let mut power = crate::drive::power::Grid::default();
+        let mut see = |sensor: &mut Bench, world: &dyn Sensing| {
+            crate::logic::parts::laser_point_power(&mut sensor.gate, 0, &sensor.numbers, &mut power, u32::MAX);
+            sensor.gate.late = Some(2000.0);
+            sensor.gate.look_late(&at(0.0), world, &mut sensor.composites)
+        };
         sensor.numbers[0] = 2.0;
-        sensor.tick(&at(0.0), &world);
+        see(&mut sensor, &world);
         let c = *sensor.out();
         let u = 1.0 / (9.5f32 * 9.5 + 1.0).sqrt();
         assert!(c.bools & 1 == 1 && c.numbers[0] == 0.0 && close(c.numbers[1], u / 0.87758255), "{:?}", &c.numbers[..2]);
         // Another wavelength: that spot lies off along its x.
         sensor.numbers[0] = 5.0;
-        sensor.tick(&at(0.0), &world);
+        see(&mut sensor, &world);
         let u = 3.0 / (9.5f32 * 9.5 + 9.0).sqrt();
         assert!(sensor.out().bools == 1 && close(sensor.out().numbers[0], u / 0.87758255) && sensor.out().numbers[1] == 0.0);
         // One nobody shines: nothing.
         sensor.numbers[0] = 7.0;
-        sensor.tick(&at(0.0), &world);
+        see(&mut sensor, &world);
         assert_eq!((sensor.out().bools, sensor.out().numbers[0]), (0, 0.0));
+        // No further than its electricity lets it; damaged once it is blind,
+        // twice it stays as it was.
+        sensor.numbers[0] = 2.0;
+        for (damage, late, lit) in [(0, Some(9.0), 0), (0, Some(10.0), 1), (2, None, 1), (1, Some(0.0), 0), (2, None, 0)] {
+            crate::logic::parts::laser_point_power(&mut sensor.gate, damage, &sensor.numbers, &mut power, u32::MAX);
+            assert_eq!(sensor.gate.late.is_some(), late.is_some());
+            sensor.gate.late = late;
+            sensor.gate.look_late(&at(0.0), &world, &mut sensor.composites);
+            assert_eq!(sensor.out().bools, lit, "{damage} {late:?}");
+        }
     }
 
     fn target(vehicle: u32, centre: [f64; 3], mass: f32) -> Target {
@@ -1366,6 +1424,10 @@ mod tests {
         assert!(small.bools[2], "found");
         assert!(close(small.numbers[3], 100.0) && close(small.numbers[4], 10.0) && small.numbers[5].abs() < 1e-6, "{:?}", small.numbers);
         assert_eq!(*world.contacts.borrow(), [3]);
+        // A level one whose file states no `radar_fov` sees nothing.
+        let mut unstated = bench(RADAR, PLAIN, |d| (d.logic_gate_subtype, d.radar_range) = (0, 5000.0), |_| {});
+        unstated.tick(&at(10.0), &world);
+        assert!(!unstated.bools[2] && unstated.numbers[3] == 0.0);
         // Above it a little, within the vertical half: elevation up.
         let above = Fake { targets: vec![target(3, [0.0, 60.0, 100.0], 1000.0)], ..Fake::default() };
         small.tick(&at(10.0), &above);
@@ -1404,10 +1466,10 @@ mod tests {
         assert_eq!(c.bools, 0b11);
         assert!(close(c.numbers[0], 100.0) && close(c.numbers[4], 200.0) && close(c.numbers[5], 5.0), "{:?}", &c.numbers[..8]);
         // Standing, it still looks every tick: a target that moved is
-        // followed at once, not on the next look of the rest rule.
+        // followed at once.
         let mut standing = radar(0);
-        standing.tick(&at(10.0), &Fake { stale: true, targets: vec![target(3, [0.0, 10.0, 100.0], 1000.0)], ..Fake::default() });
-        standing.tick(&at(10.0), &Fake { stale: true, targets: vec![target(3, [0.0, 10.0, 150.0], 1000.0)], ..Fake::default() });
+        standing.tick(&at(10.0), &Fake { targets: vec![target(3, [0.0, 10.0, 100.0], 1000.0)], ..Fake::default() });
+        standing.tick(&at(10.0), &Fake { targets: vec![target(3, [0.0, 10.0, 150.0], 1000.0)], ..Fake::default() });
         assert!(standing.bools[2] && close(standing.numbers[3], 150.0), "{:?}", standing.numbers);
         // However many candidates are hidden, it goes on to the one it
         // sees: twenty stronger ones behind something, then the target.
@@ -1427,7 +1489,7 @@ mod tests {
     /// Case 0x32 clears every output - "Target Found", the four numbers
     /// and the composite, whatever the subtype - before it asks for
     /// electricity, so a radar without it shows nothing; given it again it
-    /// looks at once, even in a tick that is not fresh.
+    /// looks at once.
     #[test]
     fn a_radar_without_electricity_clears_what_it_showed() {
         let world = Fake { targets: vec![target(3, [0.0, 10.0, 100.0], 1000.0)], ..Fake::default() };
@@ -1439,7 +1501,7 @@ mod tests {
         radar.tick(&at(10.0), &world);
         assert!(!radar.bools[2] && radar.numbers[3..7] == [0.0; 4] && radar.out().bools == 0, "{:?}", radar.numbers);
         radar.gate.powered = true;
-        radar.tick(&at(10.0), &Fake { stale: true, ..world });
+        radar.tick(&at(10.0), &world);
         assert!(radar.bools[2] && close(radar.numbers[3], 100.0));
     }
 
@@ -1447,13 +1509,25 @@ mod tests {
     fn people_transponders_and_impacts() {
         // Within five metres: two of three; in the half along its y, not
         // the one below.
-        let world = Fake { people: vec![[0.0, -3.0, 0.0], [0.0, 7.0, 0.0], [3.0, 1.0, 0.0]], ..Fake::default() };
+        let person = |at: [f64; 3]| Person { kind: 0, at, room: None };
+        let world = Fake { persons: [[0.0, -3.0, 0.0], [0.0, 7.0, 0.0], [3.0, 1.0, 0.0]].map(person).to_vec(), ..Fake::default() };
         let mut sphere = bench(PLAYER, PLAIN, |_| {}, |s| s.sensor_mode = 0);
         sphere.tick(&at(0.0), &world);
         assert_eq!((sphere.numbers[3], sphere.bools[2]), (2.0, true));
         let mut half = bench(PLAYER, PLAIN, |_| {}, |_| {});
         half.tick(&at(0.0), &world);
         assert_eq!(half.numbers[3], 1.0);
+        // Only who is in the sensor's own room, or with it in none.
+        let near = |kind: u8, room| Person { kind, at: [0.5, 0.0, 0.0], room };
+        let rooms = Fake { persons: vec![near(0, None), near(0, Some((1, 0))), near(0, Some((1, 0))), near(1, Some((1, 1))), near(0, Some((8, 1)))], ..Fake::default() };
+        let count = |kind: u32, compartment: Option<u32>| {
+            let mut sensor = bench(PLAYER, PLAIN, |_| {}, |s| (s.sensor_mode, s.sensor_type) = (0, kind));
+            sensor.gate.sensor.compartment = compartment;
+            sensor.tick(&at(0.0), &rooms);
+            sensor.numbers[3]
+        };
+        assert_eq!([None, Some(0), Some(1), Some(2)].map(|room| count(0, room)), [1.0, 2.0, 1.0, 0.0]);
+        assert_eq!([0, 1, 2].map(|kind| count(kind, Some(1))), [1.0, 0.0, 1.0]);
         // A transponder near: a pulse every tenth tick or so.
         let near = Fake { transponders: vec![[0.0, 0.0, 1.0]], ..Fake::default() };
         let mut locator = bench(LOCATOR, PLAIN, |_| {}, |_| {});

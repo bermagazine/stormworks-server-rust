@@ -1839,6 +1839,12 @@ impl Space {
         self.bullet_ray_all(from, to, group, mask)
     }
 
+    /// The same as the distance sensors and the cameras cast it (v1.15.33
+    /// 0x140105980): a remote player's bodies and the ghosts are no hits.
+    pub fn ray_solid(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<AllHit> {
+        self.bullet_ray_solid(from, to, group, mask)
+    }
+
     /// What a sphere's box meets in the broadphase (`sub_1400F5410`).
     /// Only under Bullet.
     pub fn sphere_overlaps(&mut self, centre: [f64; 3], radius: f64, group: i32, mask: i32) -> Vec<Option<BodyId>> {

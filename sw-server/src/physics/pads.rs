@@ -79,7 +79,7 @@ impl Physics {
     /// held on to (0x140316F40: the record's component with the pad's
     /// `+40`).
     pub(super) fn passed_by_pad(&self, at: usize, body: u32, id: BodyId, logic: &Logic) -> bool {
-        self.bodies[at].parts.component_body(id, logic.moving(), logic.drive()) == Some(body) || self.character_of_body(id).is_some()
+        self.bodies[at].parts.component_body(id, logic.drive()) == Some(body) || self.character_of_body(id).is_some()
     }
 
     fn thing(&self, id: BodyId) -> Option<Thing> {

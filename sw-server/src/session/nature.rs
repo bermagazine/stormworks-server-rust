@@ -126,7 +126,7 @@ impl Sessions {
     pub(super) fn nature_now(&self) -> Vec<PoolItem> {
         let Some(world) = self.world.as_ref() else { return Vec::new() };
         let mut events = Vec::new();
-        if let Some(env) = minerals::env_now(world, &self.wildlife, &self.minerals, &self.oil) {
+        if let Some(env) = minerals::env_now(world, &self.wildlife, &self.minerals, &self.oil, &self.contamination) {
             events.push(self.env_with_nature(&env).unwrap_or(env));
         }
         if self.oil_recorded || !self.oil_spill.is_empty() {

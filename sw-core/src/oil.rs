@@ -26,8 +26,8 @@ const RECORD: usize = 36;
 /// The bytes of one meteor (`sub_140221AE0`: pos, vel, scale,
 /// tsunami_impact) and of one fallout record (`sub_1402216F0`: pos,
 /// radius, rad) before the deposits in that blob.
-const METEOR: usize = 24 + 24 + 4 + 1;
-const FALLOUT: usize = 24 + 4 + 4;
+pub(crate) const METEOR: usize = 24 + 24 + 4 + 1;
+pub(crate) const FALLOUT: usize = 24 + 4 + 4;
 
 /// The deposits of a world, in the order of the manager's list.
 #[derive(Debug, Clone, Default, PartialEq)]

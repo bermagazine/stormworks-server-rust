@@ -10,14 +10,20 @@
 //! damage are handed it: seats, motors and generators, batteries,
 //! breakers, relays, solar panels and diodes, engines, ray-cast wheels,
 //! rudders and wings, clutches and gearboxes, gyros, jet parts, rockets,
-//! microprocessors, the class-16 type-60 sonar jammer, and class-57 sonar.
-//! The others
-//! (buttons, lights, gates and sensors, joints, connectors, signals, the
-//! older wheels, doors, winches) work
-//! as if undamaged: their ticks' tests were not ported.
+//! microprocessors, joints, holders, steam and nuclear parts, and a rope
+//! hook, which only lets go. The parts that keep nothing of it - buttons,
+//! lamps, dials, gates, doors, class-4 wheels, winches, signals, the
+//! smaller classes - are given it as they tick (`Logic::tick_bodies`), and
+//! a lamp's flicker is [`super::flicker`]'s.
+//!
+//! What breaks may catch fire: [`Logic::gather_ignitions`].
 
 use super::{Kind, Logic};
 use crate::damage::Damage;
+
+/// The modular engine parts (`def+11456`) that catch fire when they break:
+/// the cylinders (`sub_1403B1A10`, cases 1, 22 and 27).
+const BURNING_MODULES: [u32; 3] = [1, 22, 27];
 
 impl Logic {
     /// The damage of the vehicle's components.
@@ -106,11 +112,12 @@ impl Logic {
     }
 
     /// Hands every part that reads its damage the damage of its
-    /// component, when any changed.
-    pub(super) fn hand_on_damage(&mut self) {
+    /// component, when any changed. Whether any did.
+    pub(super) fn hand_on_damage(&mut self) -> bool {
         if !self.damage.take_changed() {
-            return;
+            return false;
         }
+        self.hurt = self.damage.any();
         let drive = &mut self.drive;
         let d = &mut drive.damaged;
         d.seats.resize(drive.seats.len(), 0);
@@ -121,21 +128,69 @@ impl Logic {
         d.gyros.resize(drive.gyros.len(), 0);
         d.jet_parts.resize(drive.jet_parts.len(), 0);
         d.rockets.resize(drive.rockets.len(), 0);
-        for part in &self.parts {
+        for part in &mut self.parts {
             let value = self.damage.value(part.body, part.component);
             let at = |list: &mut Vec<u32>, index: u32| {
                 if let Some(v) = list.get_mut(index as usize) {
                     *v = value;
                 }
             };
+            if let Kind::Holder { damaged, .. } = &mut part.kind {
+                // It charges and fills nothing (`sub_1402FDDB0`, line 39).
+                *damaged = value != 0;
+            }
             match part.kind {
+                Kind::Joint { joint } => {
+                    if let Some(j) = drive.joints.get_mut(joint as usize) {
+                        j.state.damage = value as u8;
+                    }
+                }
+                Kind::Hook { hook, .. } => {
+                    // Damage that does not fall makes it let its rope go
+                    // (`sub_14031CFF0`), once: the ropes spend the wish.
+                    if self.damage.flags(part.body, part.component)[0] != 0 {
+                        self.damage.set_flag(part.body, part.component, 0, false);
+                        if let Some(h) = self.hooks.get_mut(hook as usize) {
+                            h.detach = true;
+                        }
+                    }
+                }
+                Kind::Steam { steam } => {
+                    if let Some(p) = self.steam.parts.get_mut(steam as usize) {
+                        // The flag: its setter was called, which marks a
+                        // hot one again though its damage stays at 50.
+                        let called = self.damage.flags(part.body, part.component)[0] != 0;
+                        if called || p.damage != value {
+                            p.set_damage(value);
+                            self.damage.set_flag(part.body, part.component, 0, false);
+                        }
+                    }
+                }
+                Kind::Nuclear { nuclear } => {
+                    if let Some(p) = self.nuclear.parts.get_mut(nuclear as usize) {
+                        // The flag: it was damaged from 0 since the last
+                        // tick, so one that has damage was repaired first.
+                        if p.damage != 0 && self.damage.flags(part.body, part.component)[0] != 0 {
+                            p.set_damage(0);
+                        }
+                        if p.damage != value {
+                            p.set_damage(value);
+                        }
+                    }
+                }
                 Kind::Seat { seat } => at(&mut drive.damaged.seats, seat),
                 Kind::Motor { motor } => at(&mut drive.damaged.motors, motor),
                 Kind::Wheel { wheel } => at(&mut drive.damaged.wheels, wheel),
                 Kind::Rudder { rudder } => at(&mut drive.damaged.rudders, rudder),
                 Kind::Gear { gear } => at(&mut drive.damaged.gears, gear),
                 Kind::Gyro { gyro } => at(&mut drive.damaged.gyros, gyro),
-                Kind::Jet { jet } => at(&mut drive.damaged.jet_parts, jet),
+                Kind::Jet { jet } => {
+                    at(&mut drive.damaged.jet_parts, jet);
+                    if let Some(j) = drive.jet_parts.get_mut(jet as usize) {
+                        // Its `fire`, which damage 0 clears.
+                        j.fire = self.damage.flags(part.body, part.component)[0] != 0;
+                    }
+                }
                 Kind::Rocket { rocket } => at(&mut drive.damaged.rockets, rocket),
                 Kind::Cell { cell } => {
                     if let Some(c) = drive.cells.get_mut(cell as usize) {
@@ -172,13 +227,17 @@ impl Logic {
         for part in &mut drive.fluids.parts {
             part.damaged = self.damage.value(part.body, part.component) != 0;
         }
+        true
     }
 
-    /// Takes back class-5 and class-52 engine damage raised by their
-    /// overheating ticks through the setter, and their persistent `fire`
-    /// flags (+1482 and +1701).
+    /// Takes back the damage that parts' own ticks raised, through the
+    /// setter: class-5 and class-52 engines that overheat, with their
+    /// persistent `fire` flags (+1482 and +1701), a jet that blew up or
+    /// took in water, with its parts' (+1209), and hot fuel rods.
     pub(super) fn take_back_damage(&mut self) {
-        if self.drive.engines.is_empty() && self.drive.modular.modules.is_empty() {
+        let jets = std::mem::take(&mut self.drive.jets_struck);
+        let rods = std::mem::take(&mut self.nuclear.struck);
+        if !jets && !rods && self.drive.engines.is_empty() && self.drive.modular.modules.is_empty() {
             return;
         }
         for part in &self.parts {
@@ -197,9 +256,63 @@ impl Logic {
                     }
                     self.damage.set_flag(part.body, part.component, 1, state.fire);
                 }
+                Kind::Jet { jet } if jets => {
+                    let level = self.drive.damaged.jet_parts.get(jet as usize).copied().unwrap_or(0);
+                    if level != self.damage.value(part.body, part.component) {
+                        self.damage.set(part.body, part.component, level);
+                    }
+                    self.damage.set_flag(part.body, part.component, 0, self.drive.jet_parts[jet as usize].fire);
+                }
+                Kind::Nuclear { nuclear } if rods => {
+                    let level = self.nuclear.parts[nuclear as usize].damage;
+                    if level != self.damage.value(part.body, part.component) {
+                        self.damage.set(part.body, part.component, level);
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    /// What catches fire in this tick, after the parts' ticks (their step
+    /// C, `vt+848` of v1.15.33, which puts a component on the vehicles'
+    /// list, `sub_14028DA40`): an engine (`sub_1402B5BF0`), a cylinder
+    /// (`sub_1403B1A10`), a battery (`sub_140368370`) and a reactor's part
+    /// (`sub_1403855C0`) once when it is first damaged, a firebox or
+    /// furnace hotter than 150 degrees whenever its damage is set
+    /// (`sub_140378720`), and an engine or coolant manifold whose coolant
+    /// is over 210 degrees and more than a fifth other than water. `struck`:
+    /// damage changed since the last tick.
+    pub(super) fn gather_ignitions(&mut self, struck: bool) {
+        let drive = &self.drive;
+        if !struck && !self.damage.is_changed() && drive.boiled.is_empty() && drive.modular.queued.is_empty() {
+            return;
+        }
+        for part in &self.parts {
+            let marked = match part.kind {
+                Kind::Engine { .. } | Kind::Cell { .. } => self.damage.spend_flag(part.body, part.component),
+                Kind::Module { module } => {
+                    drive.modular.modules.get(module as usize).is_some_and(|m| BURNING_MODULES.contains(&m.kind))
+                        && self.damage.spend_flag(part.body, part.component)
+                }
+                Kind::Steam { steam } => self.steam.parts.get_mut(steam as usize).is_some_and(|p| std::mem::take(&mut p.hot_damage)),
+                Kind::Nuclear { nuclear } => {
+                    let marked = self.damage.spend_flag(part.body, part.component);
+                    self.nuclear.parts.get_mut(nuclear as usize).is_some_and(|p| std::mem::take(&mut p.damaged)) || marked
+                }
+                _ => false,
+            };
+            let boiled = match part.kind {
+                Kind::Engine { engine } => drive.boiled.contains(&engine),
+                Kind::Module { module } => drive.modular.queued.contains(&module),
+                _ => false,
+            };
+            if marked || boiled {
+                self.fires.light(part.body, part.component);
+            }
+        }
+        self.drive.boiled.clear();
+        self.drive.modular.queued.clear();
     }
 
     /// Writes every component's damage into the vehicle's state block:
@@ -215,9 +328,12 @@ impl Logic {
 }
 
 #[cfg(test)]
+mod classes;
+
+#[cfg(test)]
 mod tests {
     use crate::blueprint::Blueprint;
-    use crate::definition::{Catalog, ComponentDefinition, LogicNode, Voxel};
+    use crate::definition::{Catalog, ComponentDefinition, Voxel};
     use crate::logic::Logic;
 
     /// Two blocks: a hit next to the second damages it alone, and the

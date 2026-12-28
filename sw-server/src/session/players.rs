@@ -227,12 +227,36 @@ impl Sessions {
         // `sub_1404DBFE0`: onEquipmentDrop(character_id,
         // equipment_object_id, equipment_id), a respawn's drops too.
         self.addon_event("onEquipmentDrop", vec![Arg::Int(i64::from(character)), Arg::Int(i64::from(object_id)), Arg::Int(i64::from(item.item))]);
+        if object_id != 0 {
+            self.object_made(object_id);
+        }
         if slot != 0 {
             if let Some(c) = self.character_by_id(character) {
                 ch::set_slot(c, slot, Item::EMPTY);
             }
             self.tell_everyone_item(&ch::set_inventory_item(character, slot, &Item::EMPTY, true));
         }
+    }
+
+    /// Request 19 `attach_character_to_character` (v1.15.33
+    /// `sub_1406EF370` case 0x13): who carries and what is carried. Without
+    /// the one carried in the world nothing comes of it; else the addons
+    /// hear `onCreaturePickup(carrier, creature, creature_type)` or
+    /// `onCharacterPickup(carrier, character)`, and the request is passed
+    /// on (event 14, `relay`).
+    pub(super) fn picks_up(&mut self, body: &[u8]) -> bool {
+        let (Some(carrier), Some(carried)) = (word(body, 0), word(body, 4)) else { return false };
+        let of_world = || self.world.as_ref()?.recorded_objects().into_iter().map(|(o, _)| o).find(|o| o.id as u32 == carried);
+        let Some(kind) = self.object_ref(carried).map(|o| o.body.clone()).or_else(|| of_world().map(|o| o.body)) else { return false };
+        let ids = [carrier, carried].map(|id| Arg::Int(i64::from(id)));
+        match kind {
+            Body::Creature { creature_type, .. } => {
+                let args = ids.into_iter().chain([Arg::Int(i64::from(creature_type))]).collect();
+                self.addon_event("onCreaturePickup", args);
+            }
+            _ => self.addon_event("onCharacterPickup", ids.into()),
+        }
+        true
     }
 
     /// Every tick loose objects age; one that has a lifespan and is older
@@ -282,17 +306,21 @@ impl Sessions {
     /// `respawn_player` (the handler at 0x14069C872): what the character
     /// carried in slots 1 to 9 is dropped where it is, the outfit taken
     /// off, and - when the setting `respawning` allows it - the character
-    /// stands at the spawn point whole again and everybody is told where.
-    /// The original picks the nearest spawn point the players own; here
-    /// there is one. For a second afterwards the client's own reports of
-    /// where it is are not taken, as in the original, so that an old one
-    /// cannot undo this.
+    /// stands at the nearest place the players own (`session::respawn`)
+    /// whole again and everybody is told where. For a second afterwards the
+    /// client's own reports of where it is are not taken, as in the
+    /// original, so that an old one cannot undo this.
     pub(super) fn respawn(&mut self, index: usize) {
         let label = self.peers[index].label();
         let Some(character) = self.peers[index].character.as_ref() else { return };
-        let (object_id, transform) = (character.id as u32, character.transform);
+        let (object_id, mut transform) = (character.id as u32, character.transform);
+        // The object goes with its entity in the original, also in a
+        // vehicle; here the peer's place is the one that does.
+        let lay = self.peers[index].view_or_character().unwrap_or(character.position());
+        transform[12..15].copy_from_slice(&lay);
         let carried: Vec<(u32, Item)> = (1..ch::OUTFIT_SLOT).filter_map(|s| Some((s, ch::slot(character, s)?))).filter(|(_, i)| i.item != 0).collect();
-        // UNVERIFIED: the velocity the original gives the dropped items.
+        // They lie where he was, without a velocity (measured on the
+        // original v1.15.33, a player at rest).
         for (slot, item) in carried {
             self.drop_item(object_id, slot, item, transform, [0.0; 3]);
         }
@@ -304,14 +332,12 @@ impl Sessions {
             self.info(format!("{label} asked to respawn, which the setting respawning does not allow"));
             return;
         }
-        let Some(position) = self.world.as_ref().map(World::spawn_position) else { return };
+        let Some(position) = self.respawn_place(lay) else { return };
         let p = &mut self.peers[index];
         let Some(character) = p.character.as_mut() else { return };
         ch::respawned(character, position);
-        // sub_140603980: the object and peer +0x18 there, +0x38 = 60; what
-        // the client last reported (+0x00, +0x30) stays.
-        p.world_at = Some(position);
-        p.hold_off_ticks = RESPAWN_HOLD_OFF_TICKS;
+        // sub_140658AB0: the object and the peer there.
+        p.put_at(position);
         let peer_id = p.peer_id;
         self.info(format!("{label} respawned"));
         // Event 99 on the host's own copy (`sub_1405F7E20`): it lets go of
@@ -376,22 +402,22 @@ impl Sessions {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::*;
     use crate::character as ch;
     use crate::handshake::tests::{good_handshake, AnyTicket};
     use sw_proto::object::{translation, Item};
     use sw_proto::{ClientRequest, Requests};
 
-    fn request(peer_id: PeerId, items: Vec<Request>) -> Message {
+    pub(crate) fn request(peer_id: PeerId, items: Vec<Request>) -> Message {
         Message::Request(ClientRequest { peer_id, requests: Requests { items, rest: None } })
     }
 
-    fn other(peer_id: PeerId, type_id: u32, body: Vec<u8>) -> Message {
+    pub(crate) fn other(peer_id: PeerId, type_id: u32, body: Vec<u8>) -> Message {
         request(peer_id, vec![Request::Other { type_id, body }])
     }
 
-    fn tick(s: &mut Sessions, cfg: &ServerConfig, peer: PeerId, account: u64, msgs: &[Message]) -> Vec<Outgoing> {
+    pub(crate) fn tick(s: &mut Sessions, cfg: &ServerConfig, peer: PeerId, account: u64, msgs: &[Message]) -> Vec<Outgoing> {
         let now = (s.network_tick() as u64 + 1) * 16;
         s.begin_tick(now, 16);
         let mut out = if msgs.is_empty() {
@@ -403,7 +429,7 @@ mod tests {
         out
     }
 
-    fn named(name: &str) -> Message {
+    pub(crate) fn named(name: &str) -> Message {
         let mut hs = good_handshake();
         hs.name = name.as_bytes().to_vec();
         Message::Handshake(hs)
@@ -411,7 +437,7 @@ mod tests {
 
     /// Alice (peer 1, object 3133) and Bob (peer 2, object 3134) in the
     /// miniature world.
-    fn two_in_the_world() -> (Sessions, ServerConfig) {
+    pub(crate) fn two_in_the_world() -> (Sessions, ServerConfig) {
         let cfg = ServerConfig::default();
         let mut s = Sessions::new();
         s.set_world(crate::world::tests::sample());
@@ -426,7 +452,7 @@ mod tests {
     }
 
     /// The events of one type a peer was sent in a tick.
-    fn of_type(out: &[Outgoing], peer: PeerId, type_id: u32) -> Vec<Vec<u8>> {
+    pub(crate) fn of_type(out: &[Outgoing], peer: PeerId, type_id: u32) -> Vec<Vec<u8>> {
         let o = out.iter().find(|o| o.peer_id == peer).unwrap();
         let Some(Message::Update(u)) = o.messages.iter().find(|m| matches!(m, Message::Update(_))) else { panic!("got {:?}", o.messages) };
         let Pool::Items(items) = &u.events else { panic!() };
@@ -570,6 +596,42 @@ mod tests {
         let seen = s.addons().unwrap().list()[0].global("seen").unwrap();
         let sw_script::mlua::Value::String(seen) = seen else { panic!("{seen:?}") };
         assert_eq!(seen.to_str().unwrap(), format!("drop 3134 {object_id} 15;pick 3133 {object_id} 15;"));
+    }
+
+    #[test]
+    fn addons_are_told_who_picks_up_whom_and_a_missing_one_is_not_passed_on() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_addons(&cfg, vec![("Watch".into(), "missions/watch".into(), b"seen = ''
+            function onCharacterPickup(a, b) seen = seen .. a .. ' carries ' .. b .. ';' end
+            function onCreaturePickup(a, b, t) seen = seen .. a .. ' carries creature ' .. b .. ' ' .. t .. ';' end".to_vec())]);
+        let creature = Body::Creature { vitals: Default::default(), creature_type: 28, scale: 1.0 };
+        s.add_loose(Object::new(9000, creature, translation([1.0, 25.0, 2.0])));
+        let pick = |carried: u32| other(1, 19, [3133u32.to_le_bytes(), carried.to_le_bytes()].concat());
+        // Bob, then a sheep: the addons are told and event 14 goes out.
+        for carried in [3134u32, 9000] {
+            let out = tick(&mut s, &cfg, 1, 42, &[pick(carried)]);
+            assert_eq!(of_type(&out, 2, 14), [[&1u16.to_le_bytes()[..], &3133u32.to_le_bytes(), &carried.to_le_bytes()].concat()]);
+        }
+        // Nobody with that id: nothing at all.
+        let out = tick(&mut s, &cfg, 1, 42, &[pick(777)]);
+        assert!(of_type(&out, 2, 14).is_empty());
+        let seen = s.addons().unwrap().list()[0].global("seen").unwrap();
+        let sw_script::mlua::Value::String(seen) = seen else { panic!("{seen:?}") };
+        assert_eq!(seen.to_str().unwrap(), "3133 carries 3134;3133 carries creature 9000 28;");
+    }
+
+    #[test]
+    fn addons_are_told_that_a_dropped_item_is_in_the_world() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_addons(&cfg, vec![("Watch".into(), "missions/watch".into(), b"seen = ''
+            function onEquipmentDrop(c, o, e) seen = seen .. 'drop ' .. o .. ';' end
+            function onObjectLoad(o) seen = seen .. 'load ' .. o .. ';' end".to_vec())]);
+        let flashlight = ch::slot(s.peer(2).unwrap().character().unwrap(), 2).unwrap();
+        tick(&mut s, &cfg, 2, 43, &[other(2, 78, discard(2, flashlight, 3134, [1.0, 25.0, 2.0]))]);
+        let id = s.loose[0].id;
+        let seen = s.addons().unwrap().list()[0].global("seen").unwrap();
+        let sw_script::mlua::Value::String(seen) = seen else { panic!("{seen:?}") };
+        assert_eq!(seen.to_str().unwrap(), format!("drop {id};load {id};"));
     }
 
     #[test]

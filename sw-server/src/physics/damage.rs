@@ -3,6 +3,7 @@
 //! where in its grid.
 
 use super::{Physics, Vehicle};
+use sw_core::space::BodyId;
 
 /// A vehicle a ray met: its id, the bodies of its document that the piece
 /// hit holds (in their order), and where the ray met it in the vehicle's
@@ -30,7 +31,12 @@ fn unturn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
 
 /// How many ticks each vehicle has been in the world: the original makes
 /// no collision damage to a vehicle before 300 have passed
-/// (`sub_1404F7A90`: `L+384 > 300`, read as the vehicle's ticks [I]).
+/// (`sub_14054C180` of v1.15.33: `L+384 > 300`). Counted from when its
+/// bodies are made (`sub_140421620` writes 0, `sub_140422860` counts): a
+/// vehicle teleported is made anew. Measured on the original with a
+/// vehicle of 22.5 t: landing at about 26 m/s some
+/// 240 ticks after a `setVehiclePos` had it move again told nobody
+/// anything, at about 31 m/s some 340 ticks after one it did.
 pub(crate) type Ages = sw_core::hash::HashMap<u32, u32>;
 
 /// The ticks after which a vehicle's collisions damage it.
@@ -83,6 +89,14 @@ pub(crate) fn collision_amounts(impulse: f64, inverse_mass: [f64; 2]) -> Option<
     }
     let over = bound * (impulse as f32) - DAMAGING_CHANGE;
     (over > 0.0).then_some(over * lighter)
+}
+
+/// What a pair damages the side that is blades by (`sub_14054D030` of
+/// v1.15.33: `a2[4] * 0.0099999998 - 5.0`, times the lighter mass in
+/// `sub_14054BFD0`); not above 0 for one that does not. Measured on the
+/// original too: `struck::a_blade_takes_what_the_originals_does`.
+pub(crate) fn blade_amount(impulse: f32, lighter: f32) -> f32 {
+    (impulse * 0.01 - 5.0) * lighter
 }
 
 /// What the original makes of a pair that met with more than 500 N s
@@ -140,6 +154,19 @@ pub(crate) fn pair_contacts(met: Met, burns: [Option<bool>; 2]) -> Vec<(usize, f
     out
 }
 
+/// The blades of a vehicle's rotor or water propeller by its place in the
+/// drive's list, with its body of the document.
+fn blades_of(vehicle: &Vehicle, is_rotor: bool, index: usize) -> Option<(u32, sw_core::flight::rotor::RotorBlades)> {
+    let drive = vehicle.logic.as_ref()?.drive();
+    if is_rotor {
+        let rotor = drive.rotors.get(index)?;
+        Some((rotor.body, rotor.blades?))
+    } else {
+        let propeller = drive.propellers.get(index)?;
+        Some((propeller.body, propeller.blades?))
+    }
+}
+
 /// A hard contact from a class-2 blade body. The local point on the
 /// blade body is event 52's `normal` field; its component hub is the event
 /// position, relative to that document body's centre of mass.
@@ -168,6 +195,20 @@ pub(crate) struct Collision {
 }
 
 impl Physics {
+    /// How many ticks a vehicle has been in the world.
+    pub(crate) fn age(&self, vehicle: u32) -> u32 {
+        self.ages.get(&vehicle).copied().unwrap_or(0)
+    }
+
+    /// Sets that: 0 for one whose bodies are made anew.
+    pub(crate) fn set_age(&mut self, vehicle: u32, ticks: u32) {
+        if ticks == 0 {
+            self.ages.remove(&vehicle);
+        } else {
+            self.ages.insert(vehicle, ticks);
+        }
+    }
+
     /// The collisions of the last step that damage vehicles, as the
     /// original's contact callback finds them after each sub-step
     /// (`sub_1404F70F0`, host only): every pair of things whose strongest
@@ -186,8 +227,14 @@ impl Physics {
     /// `Body::links`. Pieces of one vehicle that no joint joins directly
     /// damage each other.
     ///
+    /// A part's own object that carries its body's record - a wheel's ball
+    /// or disc, a ski, a door's leaf, a pressure plate's sphere - counts as
+    /// that body, at the point met put into the body's grid
+    /// (`sub_14054C180` of v1.15.33 looks at the record only); against the
+    /// piece it hangs on it is passed over, their joint being on the list.
+    ///
     /// Class-2 blade bodies are emitted separately by [`Physics::blade_strikes`]
-    /// as kind-1 contacts; other moving parts are not class-5 sources.
+    /// as kind-1 contacts.
     ///
     /// A pair whose change of speed is above 0.1 but not above 5 is a
     /// light contact (`sub_1404F7E00`): each side that is a body of a
@@ -240,16 +287,41 @@ impl Physics {
                     }
                 }
             }
-            if pieces.iter().all(Option::is_none) {
-                continue;
-            }
             let Some(met) = contact_met(c.impulse, c.inverse_mass) else { continue };
+            // The parts' objects. A light touch of the ground tells
+            // nobody anything, and a heavy vehicle's wheels give one every
+            // tick: not looked up.
+            let mut owners = [None; 2];
+            if pieces.iter().any(Option::is_none) && (matches!(met, Met::Hard(_)) || c.bodies.iter().all(Option::is_some)) {
+                for side in 0..2 {
+                    if let (None, Some(id)) = (pieces[side], c.bodies[side]) {
+                        owners[side] = self.owner_of_part(id).map(|(at, body)| (at, body, id));
+                    }
+                }
+                let hangs_on = |part: Option<(usize, u32, _)>, piece: Option<(usize, usize)>| {
+                    part.zip(piece).is_some_and(|((a, body, _), (b, piece))| a == b && self.bodies[a].piece_of.get(body as usize) == Some(&piece))
+                };
+                if hangs_on(owners[0], pieces[1]) || hangs_on(owners[1], pieces[0]) {
+                    continue;
+                }
+            }
             for (side, found) in pieces.iter().enumerate() {
-                let Some((at, piece)) = *found else { continue };
+                let Some(at) = found.map(|(at, _)| at).or(owners[side].map(|(at, ..)| at)) else { continue };
                 let body = &self.bodies[at];
                 if self.ages.get(&body.vehicle).copied().unwrap_or(0) <= QUIET_TICKS {
                     continue;
                 }
+                if let Some((_, document, id)) = owners[side] {
+                    let Some(&piece) = body.piece_of.get(document as usize) else { continue };
+                    let point = self.space.frame(id).map(|f| {
+                        let turned = super::weapons::turn(f.rotation, c.local[side]);
+                        [0, 1, 2].map(|i| f.centre[i] + turned[i])
+                    });
+                    let Some(grid) = point.and_then(|point| self.grid_of(at, piece, point)) else { continue };
+                    out.push(Collision { at: VehicleHit { vehicle_id: body.vehicle, bodies: vec![document], grid }, met, pair, side });
+                    continue;
+                }
+                let Some((_, piece)) = *found else { continue };
                 let p = &body.pieces[piece];
                 let grid = [0, 1, 2].map(|i| c.local[side][i] + p.centre[i]);
                 let bodies = body.piece_of.iter().enumerate().filter(|&(_, &k)| k == piece).map(|(b, _)| b as u32).collect();
@@ -267,14 +339,17 @@ impl Physics {
         out
     }
 
-
     /// The kind-1 event-52 contacts from class-2's blade bodies
-    /// (`sub_1404F70F0` -> `sub_1404F78E0`). `collisions` must have advanced
-    /// `ages` for this tick first. The original uses the blade-side local
-    /// contact point, `J * 0.01 - 5` times the lighter mass, and the rotor
+    /// (`sub_14054B7E0` -> `sub_14054BFD0` of v1.15.33). `collisions` must
+    /// have advanced `ages` for this tick first. The original uses the
+    /// blade-side local contact point, [`blade_amount`], and the rotor
     /// component's hub as the event position.
     pub(crate) fn blade_strikes(&self, vehicles: &[Vehicle], vehicle_damage: bool) -> Vec<BladeStrike> {
         if !vehicle_damage {
+            return Vec::new();
+        }
+        let blades: Vec<_> = self.bodies.iter().flat_map(|owner| owner.parts.blade_bodies().map(move |(is_rotor, index, id)| (id, owner, is_rotor, index))).collect();
+        if blades.is_empty() {
             return Vec::new();
         }
         let contacts = self.space.hard_contacts();
@@ -283,43 +358,40 @@ impl Physics {
             if self.felled_a_tree(pair) {
                 continue;
             }
-            // The source callback runs after the common >500 N s / >5 m/s
-            // gate. Its blade amount uses a separate, direct 0.01*J scale.
-            if collision_amounts(contact.impulse, contact.inverse_mass).is_none() {
-                continue;
-            }
+            // A pair with a blade is kept by its impulse alone, above 500
+            // N s (`sub_14054B7E0` of v1.15.33: the test of the change of
+            // speed is the other branch's, and 6 m/s are written into its
+            // record, so `sub_14054D030` takes it as hard). Its amount goes
+            // by `0.01 * J - 5`, which is above 0 for each of them.
             let inv = contact.inverse_mass.map(|v| v as f32);
             let mass = inv.map(|v| if v > 0.0 { 1.0 / v } else { 0.0 });
             let mut lighter = mass[0].min(mass[1]);
             if lighter == 0.0 {
                 lighter = mass[0].max(mass[1]);
             }
-            let over = contact.impulse as f32 * 0.01 - 5.0;
-            if !(over > 0.0) {
-                continue;
-            }
-            let amount = over * lighter;
+            let amount = blade_amount(contact.impulse as f32, lighter);
             if !(amount > 0.0 && amount.is_finite()) {
                 continue;
             }
             for side in 0..2 {
                 let Some(id) = contact.bodies[side] else { continue };
-                let Some(owner) = self.bodies.iter().find(|body| body.parts.blade_bodies().any(|(_, _, part)| part == id)) else { continue };
+                let Some(&(_, owner, is_rotor, index)) = blades.iter().find(|(blade, ..)| *blade == id) else { continue };
                 if self.ages.get(&owner.vehicle).copied().unwrap_or(0) <= QUIET_TICKS {
                     continue;
                 }
                 let Some(vehicle) = vehicles.iter().find(|vehicle| vehicle.id == owner.vehicle) else { continue };
-                let Some(drive) = vehicle.logic.as_ref().map(|logic| logic.drive()) else { continue };
-                let Some((is_rotor, index, _)) = owner.parts.blade_bodies().find(|(_, _, part)| *part == id) else { continue };
-                let (body, blades) = if is_rotor {
-                    let Some(rotor) = drive.rotors.get(index) else { continue };
-                    let Some(blades) = rotor.blades else { continue };
-                    (rotor.body, blades)
-                } else {
-                    let Some(propeller) = drive.propellers.get(index) else { continue };
-                    let Some(blades) = propeller.blades else { continue };
-                    (propeller.body, blades)
-                };
+                // `sub_14054BFD0`: none for an invulnerable one.
+                if vehicle.record.invulnerable {
+                    continue;
+                }
+                let Some((body, blades)) = blades_of(vehicle, is_rotor, index) else { continue };
+                let Some(centre) = vehicle.definition.centres.get(body as usize) else { continue };
+                // The piece they hang on is passed over, as in
+                // [`Physics::collisions`].
+                let hull = owner.piece_of.get(body as usize).and_then(|&p| owner.pieces.get(p)).map(|p| p.id);
+                if hull.is_some() && contact.bodies[1 - side] == hull {
+                    continue;
+                }
                 // HardContact points are in this port's piece-oriented body
                 // frame; event 52 carries the type-5 component's local frame.
                 let local = contact.local[side].map(|v| v as f32);
@@ -327,7 +399,8 @@ impl Physics {
                 out.push(BladeStrike {
                     vehicle_id: owner.vehicle,
                     body,
-                    position: blades.hub,
+                    // The component's cell from the centre of mass.
+                    position: [0, 1, 2].map(|i| blades.hub[i] - centre[i]),
                     normal: [dot(blades.x), dot(blades.axis), dot(blades.z)],
                     amount,
                     radius: (amount / 2000.0).min(4.0),
@@ -335,6 +408,26 @@ impl Physics {
             }
         }
         out
+    }
+
+    /// The rotor or propeller whose blades a physics object is: the
+    /// vehicle and the body of the document.
+    pub(crate) fn owner_of_blades(&self, vehicles: &[Vehicle], id: BodyId) -> Option<(u32, u32)> {
+        let (owner, is_rotor, index) = self.bodies.iter().find_map(|b| b.parts.blade_bodies().find(|&(_, _, part)| part == id).map(|(r, i, _)| (b.vehicle, r, i)))?;
+        let vehicle = vehicles.iter().find(|v| v.id == owner)?;
+        Some((owner, blades_of(vehicle, is_rotor, index)?.0))
+    }
+
+    /// A world point in the frame of the blades' body `key` names
+    /// ([`BodyId::key`]), as event 52 of kind 1 wants it.
+    pub(crate) fn blade_local(&self, vehicles: &[Vehicle], vehicle: u32, key: u64, point: [f64; 3]) -> Option<[f32; 3]> {
+        let owner = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let (is_rotor, index, id) = owner.parts.blade_bodies().find(|(_, _, id)| id.key() == key)?;
+        let (_, blades) = blades_of(vehicles.iter().find(|v| v.id == vehicle)?, is_rotor, index)?;
+        let f = self.space.frame(id)?;
+        let local = unturn(f.rotation, [0, 1, 2].map(|i| point[i] - f.centre[i])).map(|v| v as f32);
+        let dot = |axis: [f32; 3]| local[0] * axis[0] + local[1] * axis[1] + local[2] * axis[2];
+        Some([dot(blades.x), dot(blades.axis), dot(blades.z)])
     }
 
     /// The first thing a ray from `from` to `to` meets, when that is a

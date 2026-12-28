@@ -533,6 +533,39 @@ fn a_boat_floats_in_a_flooded_hold() {
     assert!((y + 0.43481).abs() < 0.02, "{y}");
 }
 
+/// Radiation that goes out of a room through an open hatch contaminates the
+/// place of the opening (0x1403F0640, 0x140277AD0), where whoever is outside
+/// reads it; through a hole none does.
+#[test]
+fn radiation_that_goes_out_through_a_hatch_stays_there() {
+    for (name, hatch) in [("side", true), ("whole", false)] {
+        let text = of_name(name).replacen("<vehicle ", "<vehicle is_static=\"true\" ", 1);
+        let Some(mut sea) = Sea::launch(&text, Physics::new(None, Vec::new()), [0.0, 50.0, 0.0]) else { return };
+        // Enough for the little that mixes with the air outside to last.
+        room_of(&mut sea, 0).rad = 100_000.0;
+        sea.run(5);
+        assert!(sea.physics.board_mut().hazards.contamination.is_empty(), "{name}, shut and whole");
+        if hatch {
+            sea.press(0);
+        } else {
+            sea.harm(true);
+        }
+        sea.run(300);
+        let gas = litres(sea.logic())[0][1];
+        let spots = sea.physics.board_mut().hazards.contamination.clone();
+        println!("{name}: {gas} l of gas, {spots:?}");
+        if !hatch {
+            assert!(spots.is_empty(), "{spots:?}");
+            continue;
+        }
+        let [spot] = spots[..] else { panic!("{spots:?}") };
+        let middle = [-2.0, 50.75, 0.25];
+        assert!((0..3).all(|k| (spot.at[k] - middle[k]).abs() < 0.3), "{:?}", spot.at);
+        assert!(spot.amount > 0.1, "{}", spot.amount);
+        assert_eq!(sea.physics.board_mut().hazards.radiation(spot.at, None), spot.amount);
+    }
+}
+
 /// What the original was told: `server.addDamage(id, 100, 2, 1, 0, 0.25)`.
 fn hole_in_the_boat(vehicle: &mut Vehicle) {
     vehicle.logic.as_mut().unwrap().damage_mut().contact(0, [0.5, 0.25, 0.0], 80000.0, 0.25, &mut Vec::new());

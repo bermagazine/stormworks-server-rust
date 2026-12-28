@@ -224,9 +224,10 @@ pub fn holder_fluid_charge(holder: &mut Item, buffer: &mut crate::fluid::Volume)
 /// `sub_1402A94D0`), for the kinds that charge from electricity.
 /// `powered` is asked only when the item wants charge; it is the
 /// original's `infinite_batteries || consume(electric, 0.01) > 0.01`.
-/// `rate` is the integer the manager tick hands every component (its
-/// 8th argument, game+0x1738 at 0x1404F5EAB; 1 in a server running at
-/// its normal pace [I]).
+/// `rate` is the rate of the world's clock, the integer the manager tick
+/// hands every component (v1.15.33 `sub_1402FDDB0`, 11th argument;
+/// `sub_140547AD0` gives `world+766160`): 1, or 400 while everybody
+/// sleeps.
 ///
 /// * kind 9 that is full and has fewer uses than a new one gains a use
 ///   and is emptied;
