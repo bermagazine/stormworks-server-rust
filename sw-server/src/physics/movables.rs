@@ -18,26 +18,31 @@
 //! Not given bodies here: the objects of a recorded world until one is
 //! picked up (`session::carrying`).
 
-use std::collections::HashMap;
-
 use sw_core::flare::{self, Burn};
+use sw_core::hash::IdMap;
 use sw_core::movable::{self, Shape, Wet};
 use sw_core::space::BodyId;
 use sw_proto::object::{Body as ObjectBody, Object};
 
+use super::by_id::{ById, Numbered};
 use super::{bombs, Physics};
+use crate::sensing::{SonarBody, BOXES, CYLINDERS};
+use crate::vehicle::Vehicle;
 
 /// A loose object's movable.
 #[derive(Debug, Clone)]
 pub(super) struct Loose {
     /// The object's id and type.
-    id: u32,
+    pub(super) id: u32,
     object_type: u32,
     /// The movable type.
     kind: u32,
     pub(super) body: BodyId,
     shape: Shape,
-    wet: Wet,
+    pub(super) wet: Wet,
+    /// `+624`: what it loses of its speed, for the float and the hook of a
+    /// line (`super::angling`); 0 for the others.
+    pub(super) drag: f32,
     /// What a bomb hangs on.
     pub(super) held: Option<bombs::Held>,
     /// A flare's burning; `None` for what is none, and before its first
@@ -45,21 +50,33 @@ pub(super) struct Loose {
     burn: Option<Burn>,
 }
 
+impl Numbered for Loose {
+    fn number(&self) -> u32 {
+        self.id
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Movables {
-    pub(super) list: Vec<Loose>,
-    /// Where each object is in `list`.
-    pub(super) places: HashMap<u32, usize>,
+    pub(super) list: ById<Loose>,
+    /// The flares that smoke, as their last tick left them.
+    smokes: Vec<sw_core::hazards::Smoke>,
 }
 
 impl Movables {
-    fn of(&self, id: u32) -> Option<&Loose> {
-        self.list.get(*self.places.get(&id)?)
-    }
-
     /// The body, the movable type and the mass of an object that has one.
     pub(super) fn body_of(&self, id: u32) -> Option<(BodyId, u32, f32)> {
-        self.of(id).map(|l| (l.body, l.kind, l.shape.mass))
+        self.list.of(id).map(|l| (l.body, l.kind, l.shape.mass))
+    }
+}
+
+impl Movables {
+    /// Their bodies as a sonar's ping meets them: a box, but type 163 a
+    /// cylinder.
+    pub(super) fn sonar_bodies(&self, lists: &mut [Vec<SonarBody>; 6]) {
+        for l in self.list.iter() {
+            lists[if l.kind == 163 { CYLINDERS } else { BOXES }].push(SonarBody::Other(l.body));
+        }
     }
 }
 
@@ -75,6 +92,8 @@ pub(crate) fn movable_of(object: &Object) -> Option<u32> {
         // The chaff: a movable of type 53 at scale 1 with the object's
         // velocity (`sub_140446830` case 68 -> `sub_140441C80`).
         ObjectBody::Other(68) => Some(movable::CHAFF),
+        ObjectBody::Other(74) => Some(super::angling::FLOAT),
+        ObjectBody::Other(75) => Some(super::angling::HOOK),
         // The flares, and the glowstick (cases 57, 62, 63 and 71).
         ObjectBody::Other(57) => Some(movable::FLARE),
         ObjectBody::Other(62) => Some(movable::FLARE_CARTRIDGE),
@@ -129,7 +148,7 @@ fn placeable(at: [f64; 3]) -> bool {
 fn scale_of(object: &Object) -> f32 {
     match &object.body {
         ObjectBody::Item(item) if item.item != PIECE => 1.0,
-        ObjectBody::Other(57 | 62 | 63 | 68 | 71) => 1.0,
+        ObjectBody::Other(57 | 62 | 63 | 68 | 71 | 74 | 75) => 1.0,
         _ => object.movable_scale,
     }
 }
@@ -161,7 +180,7 @@ impl Physics {
         let mut there = 0;
         for object in objects {
             let id = object.id as u32;
-            if self.movables.places.contains_key(&id) {
+            if self.movables.list.place(id).is_some() {
                 there += 1;
                 continue;
             }
@@ -183,8 +202,7 @@ impl Physics {
                 continue;
             }
             let (body, shape) = self.space.add_movable(kind, scale_of(object), at, turn, object.movable_velocity);
-            self.movables.places.insert(id, self.movables.list.len());
-            self.movables.list.push(Loose { id, object_type: object.kind(), kind, body, shape, wet: Wet::default(), held: None, burn: None });
+            self.movables.list.push(Loose { id, object_type: object.kind(), kind, body, shape, wet: Wet::default(), drag: 0.0, held: None, burn: None });
             if let ObjectBody::Bomb { bomb, .. } = &object.body {
                 self.space.set_movable_flags(body, bombs::flags_of(bomb));
             }
@@ -194,17 +212,15 @@ impl Physics {
             return;
         }
         // Some are gone.
-        let kept: std::collections::HashSet<u32> = objects.iter().map(|o| o.id as u32).collect();
+        let here: IdMap<()> = objects.iter().map(|o| (o.id as u32, ())).collect();
         let space = &mut self.space;
-        let Movables { list, places } = &mut self.movables;
-        list.retain(|l| {
-            let keep = kept.contains(&l.id);
+        self.movables.list.retain(|l| {
+            let keep = here.contains_key(&l.id);
             if !keep {
                 space.remove(l.body);
             }
             keep
         });
-        *places = list.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
     }
 
     /// The ground under the loose objects that move, as they come near a
@@ -225,17 +241,27 @@ impl Physics {
             return;
         }
         let rod = || self.rods().iter().find(|r| r.id == id).map(|r| r.body);
-        let Some(body) = self.movables.of(id).map(|l| l.body).or_else(rod) else { return };
+        let Some(body) = self.movables.list.of(id).map(|l| l.body).or_else(rod) else { return };
         let Some((_, turn)) = self.space.pose64(body) else { return };
         self.space.set_pose(body, at, turn);
     }
 
-    /// The water on every movable, before the step (`sub_140405430`; the
-    /// linear damping `+624` is 0 for them all).
-    pub(crate) fn movables_tick(&mut self) {
-        for l in &mut self.movables.list {
-            self.space.movable_tick(l.body, l.kind, l.shape, 0.0, &mut l.wet);
+    /// The water on every movable, before the step (`sub_140405430`,
+    /// v1.15.33 `sub_1404591E0`): in a closed compartment of a vehicle that
+    /// one's, else the sea's.
+    pub(crate) fn movables_tick(&mut self, vehicles: &[Vehicle]) {
+        if self.movables.list.is_empty() {
+            return;
         }
+        let rooms = self.rooms(vehicles);
+        for l in self.movables.list.iter_mut() {
+            let within = |at| rooms.around(vehicles, at, at).map(|room| (room.height, room.flow));
+            self.space.movable_tick(l.body, l.kind, l.shape, l.drag, &mut l.wet, within);
+        }
+    }
+
+    pub(super) fn movable_body(&self, id: u32) -> Option<BodyId> {
+        self.movables.list.of(id).map(|l| l.body)
     }
 
     /// The flares' tick (`sub_1402732A0`, after the water's): the wind and
@@ -245,9 +271,9 @@ impl Physics {
     /// when a flare's record is made.
     pub(crate) fn flares_tick(&mut self, objects: &mut [Object], rand: &mut dyn FnMut() -> u32) -> Vec<u32> {
         let mut over = Vec::new();
+        self.movables.smokes.clear();
         for object in objects.iter_mut().filter(|o| matches!(o.kind(), 57 | 62 | 63)) {
-            let Movables { list, places } = &mut self.movables;
-            let Some(l) = places.get(&(object.id as u32)).and_then(|&at| list.get_mut(at)) else { continue };
+            let Some(l) = self.movables.list.of_mut(object.id as u32) else { continue };
             let burn = l.burn.get_or_insert_with(|| {
                 // A hand flare's are constants whatever its object says
                 // (v1.15.33 `sub_14049A440` case 57): smoke, no parachute.
@@ -255,6 +281,10 @@ impl Physics {
                 Burn::new(object.flare_state, smoke, parachute, l.object_type == 62, &mut *rand)
             });
             let Some(at) = self.space.mass_centre(l.body) else { continue };
+            let strength = burn.smoke();
+            if strength > 0.0 {
+                self.movables.smokes.push(sw_core::hazards::Smoke { at, strength });
+            }
             let drift = burn.tick(at[1], self.board.weather.wind_at(at));
             if drift.rouse {
                 self.space.push(l.body, drift.push.map(f64::from), at, sw_core::space::Wake::Always);
@@ -272,20 +302,32 @@ impl Physics {
         over
     }
 
+    /// The flares that smoke, as their last tick left them.
+    pub(crate) fn smokes(&self) -> &[sw_core::hazards::Smoke] {
+        &self.movables.smokes
+    }
+
     /// Where a loose object's body is now, as the game's 4x4, and its
     /// velocity and spin (`f32`, as its wrapper keeps them).
     pub(crate) fn movable_state(&self, id: u32) -> Option<([f64; 16], [f32; 3], [f32; 3])> {
-        let l = self.movables.of(id)?;
+        let l = self.movables.list.of(id)?;
         let (at, turn) = self.space.pose64(l.body)?;
         let f = self.space.frame(l.body)?;
         Some((matrix_of(at, turn), f.velocity.map(|v| v as f32), f.spin.map(|v| v as f32)))
+    }
+
+    /// A loose object's body at a place at once (`sub_140107E50`).
+    pub(crate) fn put_movable(&mut self, id: u32, at: &[f64; 16]) {
+        if let Some(body) = self.movables.list.of(id).map(|l| l.body) {
+            self.space.place_ragdoll_bone(body, at);
+        }
     }
 
     /// Event 80's blob for a loose object (`sub_1404E9220`, `H[3]`): one
     /// rigid-body state, `sub_14014DDB0`: the place (3 x `f64`), the turn
     /// (4 x `f32`, x y z w), the velocity and the spin (3 x `f32` each).
     pub(crate) fn movable_blob(&self, id: u32) -> Option<Vec<u8>> {
-        let l = self.movables.of(id)?;
+        let l = self.movables.list.of(id)?;
         let (at, turn) = self.space.pose64(l.body)?;
         let f = self.space.frame(l.body)?;
         let mut blob = Vec::with_capacity(64);
@@ -313,14 +355,23 @@ impl Physics {
 
     /// A loose object's centre and mass, for a blast.
     pub(crate) fn movable_at(&self, id: u32) -> Option<([f64; 3], f32)> {
-        let l = self.movables.of(id)?;
+        let l = self.movables.list.of(id)?;
         Some((self.space.frame(l.body)?.centre, l.shape.mass))
+    }
+
+    /// A force on a loose object's body for the next step at a point of
+    /// its box, `on` in parts of its half extents.
+    pub(crate) fn throw_movable(&mut self, id: u32, force: [f32; 3], on: [f32; 3]) {
+        let Some(l) = self.movables.list.iter().find(|l| l.id == id) else { return };
+        let Some(f) = self.space.frame(l.body) else { return };
+        let at = [0, 1, 2].map(|k| f.centre[k] + f64::from(on[k] * l.shape.size[k] * 0.5));
+        self.space.push(l.body, force.map(f64::from), at, sw_core::space::Wake::Always);
     }
 
     /// A force on a loose object's body for the next step, at a world
     /// point (`sub_1400F7C60`, rousing it).
     pub(crate) fn push_movable(&mut self, id: u32, force: [f32; 3], at: [f64; 3]) {
-        let Some(l) = self.movables.of(id) else { return };
+        let Some(l) = self.movables.list.of(id) else { return };
         self.space.push(l.body, force.map(f64::from), at, sw_core::space::Wake::Always);
     }
 }
@@ -347,7 +398,7 @@ mod tests {
             let mut loose = vec![flare(1, 57, true), flare(2, 62, true), Object::new(3, ObjectBody::Other(71), unturned([20.0, 3000.0, 0.0]))];
             let mut tick = |loose: &mut Vec<Object>| {
                 physics.keep_movables(loose);
-                physics.movables_tick();
+                physics.movables_tick(&[]);
                 let over = physics.flares_tick(loose, &mut || 0);
                 physics.step(&mut [], 1);
                 let falls: Vec<f32> = [1, 2, 3].iter().map(|id| physics.movable_state(*id).map_or(f32::NAN, |s| s.1[1])).collect();
@@ -397,7 +448,7 @@ mod tests {
                 let mut fell = Vec::new();
                 for tick in 1..=first + 180 {
                     physics.keep_movables(&loose);
-                    physics.movables_tick();
+                    physics.movables_tick(&[]);
                     physics.flares_tick(&mut loose, &mut || 0);
                     physics.step(&mut [], tick);
                     if tick % 20 == first {
@@ -438,7 +489,7 @@ mod tests {
             let mut lowest = f64::MAX;
             for _ in 0..900 {
                 physics.keep_movables(&loose);
-                physics.movables_tick();
+                physics.movables_tick(&[]);
                 physics.step(&mut [], 1);
                 let (t, _, _) = physics.movable_state(9).unwrap();
                 lowest = lowest.min(t[13]);
@@ -459,6 +510,49 @@ mod tests {
         });
     }
 
+    /// Under Bullet: a grenade in a closed box five metres under the sea
+    /// falls through the box's own water (`sub_1403F3700`), none in a dry
+    /// one; the sea holds it back outside.
+    #[test]
+    fn a_grenade_in_a_closed_hull_has_the_hulls_water() {
+        use sw_core::definition::{Catalog, ComponentDefinition, Surface, Voxel};
+        use sw_core::space::{with_backend, Backend};
+        let mut catalog = Catalog::default();
+        catalog.insert("01_block", ComponentDefinition { mass: 1.0, voxels: vec![Voxel { position: [0; 3], flags: 1, shape: 0 }], buoyancy: Surface::squares([0; 3]), ..Default::default() });
+        let shell: String = (0..13 * 13 * 13)
+            .map(|i| [i % 13 - 6, i / 13 % 13 - 6, i / 169 - 6])
+            .filter(|c: &[i32; 3]| c.iter().any(|v| v.abs() == 6))
+            .map(|[x, y, z]| format!("<c d=\"01_block\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\" y=\"{y}\" z=\"{z}\"/></o></c>"))
+            .collect();
+        let text = format!("<vehicle is_static=\"true\"><bodies><body unique_id=\"1\"><components>{shell}</components></body></bodies></vehicle>");
+        // How far under water it is, and how fast it falls after 0.2 s.
+        let mut fall = |aside: f64, full: f32| {
+            with_backend(Backend::Bullet, || {
+                let mut definition = crate::vehicle::Definition::parse(&text, Some(&mut catalog)).unwrap();
+                let logic = definition.logic.take();
+                let mut vehicles = [super::Vehicle { definition, logic, ..crate::vehicle::tests::small(1) }];
+                vehicles[0].transform.pos = [0.0, -5.0, 0.0];
+                let room = &mut vehicles[0].logic.as_mut().unwrap().drive_mut().fluids.compartments[0].v;
+                room.vol[sw_core::fluid::SEA_WATER] = room.cap * full;
+                room.recount();
+                let mut physics = Physics::new(None, Vec::new());
+                assert!(physics.add(&mut vehicles[0]));
+                let loose = [Object::new(9, ObjectBody::Other(67), unturned([aside, -4.6, 0.0]))];
+                for tick in 1..=12 {
+                    physics.keep_movables(&loose);
+                    physics.movables_tick(&vehicles);
+                    physics.step(&mut vehicles, tick);
+                }
+                (physics.movables.list.of(9).unwrap().wet.submerged, physics.movable_state(9).unwrap().1[1])
+            })
+        };
+        let (dry, wet, sea) = (fall(0.0, 0.0), fall(0.0, 0.99), fall(10.0, 0.0));
+        println!("movables: in a dry hull {dry:?}, in a full one {wet:?}, in the sea {sea:?}");
+        assert!(dry.0 == 0.0 && dry.1 < -1.95, "{dry:?}");
+        assert!(wet.0 == 1.0 && sea.0 == 1.0, "{wet:?} {sea:?}");
+        assert!(sea.1 > dry.1 + 0.3 && (wet.1 - sea.1).abs() < 0.01, "{dry:?} {wet:?} {sea:?}");
+    }
+
     /// What a client says of what it throws may be no number or past every
     /// world: that gets no body, and nothing else is troubled by it.
     #[test]
@@ -471,7 +565,7 @@ mod tests {
             loose.push(Object { movable_velocity: [0.0, f32::NAN, 0.0], ..Object::new(6, ObjectBody::Other(67), at(9.0)) });
             for _ in 0..3 {
                 physics.keep_movables(&loose);
-                physics.movables_tick();
+                physics.movables_tick(&[]);
                 physics.step(&mut [], 1);
             }
             assert_eq!(physics.movable_ids(), [1]);

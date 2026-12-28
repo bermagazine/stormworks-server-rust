@@ -39,6 +39,10 @@ impl Space {
     pub(super) fn bullet_remove(&mut self, handle: RigidBodyHandle) {}
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bullet_add_rope(&mut self, id: u32, ends: [BodyId; 2], anchors: [[f64; 3]; 2], line: [[f64; 3]; 2], res: u32, mass: f64, length: f64) {}
+    pub(super) fn bullet_add_line(&mut self, id: u32, held: &[(u32, BodyId, [f64; 3])], line: [[f64; 3]; 2], res: u32, mass: f64, length: f64) -> bool {
+        false
+    }
+    pub(super) fn bullet_rope_velocity(&mut self, id: u32, node: u32, velocity: [f64; 3]) {}
     pub(super) fn bullet_rope_length(&mut self, id: u32, length: f64) {}
     pub(super) fn bullet_rope_force(&mut self, id: u32, node: u32, force: [f64; 3]) {}
     pub(super) fn bullet_rope_damping(&mut self, id: u32, damping: f64) {}
@@ -55,6 +59,14 @@ impl Space {
     pub(super) fn bullet_anchor(&mut self, handle: RigidBodyHandle) {}
     pub(super) fn bullet_rod(&mut self, op: super::rods::RodOp) {}
     pub(super) fn bullet_character(&mut self, op: super::characters::CharacterOp) {}
+    pub(super) fn bullet_creature_ghost(&mut self, trunk: BodyId, position: [f64; 3], turn: [f64; 4], lies: bool) {}
+    pub(super) fn bullet_npc_ghosts(&mut self, bodies: super::characters::CharacterBodies, upper: ([f64; 3], [f64; 4]), foot: [f64; 3]) {}
+    pub(super) fn bullet_seat_holds(&self, body: BodyId) -> bool {
+        false
+    }
+    pub(super) fn bullet_npc_body(&self, body: BodyId) -> Option<super::npcs::NpcBody> {
+        None
+    }
     pub(super) fn bullet_movable(&mut self, op: super::movables::MovableOp) {}
     pub(super) fn bullet_trees(&mut self, op: super::trees::TreeOp) {}
     pub(super) fn bullet_trees_felled(&self) -> Vec<(u32, u32)> {
@@ -97,6 +109,9 @@ impl Space {
         Vec::new()
     }
     pub(super) fn bullet_bounds(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
+    pub(super) fn bullet_reaches(&self, _body: BodyId, _below: f64, _above: f64) -> Option<(bool, bool)> {
         None
     }
     pub(super) fn bullet_motor_state(&self, _id: ImpulseJointHandle) -> Option<[f64; 7]> {

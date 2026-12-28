@@ -37,6 +37,13 @@ impl Logic {
         &mut self.damage
     }
 
+    /// Whether the component there turns blades: a contact there is one of
+    /// kind 1 (its vtable's +88).
+    pub fn has_blades_at(&self, body: u32, voxel: [i32; 3]) -> bool {
+        let Some(component) = self.damage.component_at(body, voxel) else { return false };
+        self.parts.iter().any(|p| p.body == body && p.component == component && matches!(p.kind, Kind::Rotor { .. } | Kind::Propeller { .. }))
+    }
+
     /// Applies an already-received kind-1 event 52 to its rotor. The event
     /// position identifies the component; its vector field is the contact
     /// point in the rotor blade body's local frame.

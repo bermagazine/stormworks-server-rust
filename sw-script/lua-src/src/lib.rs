@@ -1,6 +1,7 @@
 // stormworks-rs: lua-5.3.6/lmathlib.c draws math.random through the server's
-// turns (sw-script/src/turn.rs); this line changes with it so that the
-// library is built again.
+// turns (sw-script/src/turn.rs), lstrlib.c and ltablib.c have their long
+// loops watched (sw-script/src/component.rs); these lines change with them so
+// that the library is built again.
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

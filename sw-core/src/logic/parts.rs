@@ -333,24 +333,16 @@ pub fn gate_tick(g: &mut Gate, bools: &mut [bool], power: &mut Grid, electric: u
                 }
             }
         }
-        // A microphone takes its "Activate" and draws; "Transmit" is
-        // whether its audio source has samples, which nothing gives on
-        // this server (0x1402DA80C..0x1402DA9DE).
-        51 => {
-            g.input_bool_1_val = bools[at];
-            // Damaged, neither draws (`sub_14032B9B0`, lines 1844, 1901).
-            if !damaged {
-                power.consume(electric, 0.0001);
+        // A microphone takes its "Activate" and draws, a speaker draws,
+        // while undamaged (`sub_14032B9B0` of v1.15.33, cases 0x33, 0x34);
+        // what they hear, and the output that says so, is [`super::audio`]'s.
+        51 | 52 => {
+            if g.gate_type == 51 {
+                g.input_bool_1_val = bools[at];
             }
-            bools[at + 2] = false;
-        }
-        // A speaker draws; "Is Transmit" is whether its sink hears a
-        // source, which nothing gives here (0x1402DA9F2..0x1402DAB85).
-        52 => {
             if !damaged {
-                power.consume(electric, 0.0001);
+                g.powered = power.consume(electric, 0.0001) > 0.01;
             }
-            bools[at + 2] = false;
         }
         // A pressure plate: "Pressed" while its plate is pushed in more
         // than 0.1 m along its slider (case 0x3A, 0x1402DB138:

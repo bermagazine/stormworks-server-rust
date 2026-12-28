@@ -9,7 +9,7 @@
 //!
 //! Nothing here was checked against a real client.
 
-use sw_proto::object::{Body, Item, Object};
+use sw_proto::object::{Body, Inventory, Item, Object};
 use sw_proto::PoolItem;
 
 /// The items whose use event 40 shows on the character.
@@ -45,6 +45,11 @@ pub fn slot(character: &Object, slot: u32) -> Option<Item> {
         Body::Character { character, .. } if (1..=SLOTS).contains(&slot) => Some(character.inventory.items[slot as usize - 1]),
         _ => None,
     }
+}
+
+/// The item in slot `slot` (1 to 10) of an inventory.
+pub fn slot_of(bag: &Inventory, slot: u32) -> Option<Item> {
+    bag.items.get((slot as usize).checked_sub(1)?).copied()
 }
 
 /// Event 38 `set_inventory_item` applied (`sub_140449380`): the slot gets
@@ -102,12 +107,16 @@ pub fn use_equipment(object: &mut Object, slot: u32, item: Item) -> bool {
     true
 }
 
-/// The items of the outfit kind (type 3 in the game's table, entry +0x30),
-/// as far as `sub_140449380` gives them a look. UNVERIFIED: the table's
-/// types were not read for every item; these are the ids the setter
-/// knows.
+/// The items of the outfit kind (type 3 in the game's table, entry +0x30):
+/// those `sub_140449380` gives a look.
 fn is_outfit(item: u32) -> bool {
     outfit_mesh(item, true).is_some()
+}
+
+/// The large items (type 1 in the game's table `0x140B18EE0`, 200 bytes a
+/// row, `sub_1401E3E30`).
+pub fn is_large(item: u32) -> bool {
+    matches!(item, 6 | 8 | 11..=15 | 17..=19 | 21 | 23..=25 | 28 | 30..=32 | 34..=36 | 38 | 40 | 41 | 72 | 73 | 82..=148)
 }
 
 /// The `special_outfit_mesh` an outfit gives a man and a woman

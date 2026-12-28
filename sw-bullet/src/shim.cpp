@@ -203,6 +203,11 @@ struct SwRope {
 
 struct SwWorld;
 
+struct SwIslands;
+SwIslands* swb_islands_new();
+void swb_islands_free(SwIslands* s);
+bool swb_islands_solve(SwIslands* s, btDiscreteDynamicsWorld* world, const btContactSolverInfo& info);
+
 // btSoftRigidDynamicsWorld's own steps over btDiscreteDynamicsWorld's: the
 // soft bodies are moved ahead with the rigid ones (predictMotion in
 // predictUnconstraintMotion), and solved after the rigid step (after the
@@ -210,18 +215,26 @@ struct SwWorld;
 class SwDynamicsWorld : public btDiscreteDynamicsWorld {
 public:
     SwWorld* owner;
+    // For the tests: the islands solved by Bullet's own loop.
+    bool stock_solver;
     SwDynamicsWorld(btDispatcher* d, btBroadphaseInterface* b, btConstraintSolver* s, btCollisionConfiguration* c)
-        : btDiscreteDynamicsWorld(d, b, s, c), owner(0) {}
+        : btDiscreteDynamicsWorld(d, b, s, c), owner(0), stock_solver(false), islands(swb_islands_new()) {}
+    virtual ~SwDynamicsWorld() { swb_islands_free(islands); }
     const btAlignedObjectArray<btRigidBody*>& moving() const { return m_nonStaticRigidBodies; }
 
 protected:
     virtual void predictUnconstraintMotion(btScalar timeStep);
     virtual void internalSingleStepSimulation(btScalar timeStep);
+    // The same results, side by side (islands.cpp).
+    virtual void solveConstraints(btContactSolverInfo& info) {
+        if (stock_solver || !swb_islands_solve(islands, this, info)) btDiscreteDynamicsWorld::solveConstraints(info);
+    }
     // Not the original's: see fast_meet below (off unless asked for).
     virtual void integrateTransforms(btScalar timeStep);
 
 private:
     void fast_meet(btScalar timeStep);
+    SwIslands* islands;
 };
 
 struct SwSum {
@@ -1007,6 +1020,8 @@ void swb_register_mesh_pairs(btCollisionDispatcher* dispatcher, btCollisionConfi
 // parallel.cpp: the dispatcher.
 btCollisionDispatcher* swb_new_dispatcher(btCollisionConfiguration* configuration);
 void swb_dispatcher_set_threads(btCollisionDispatcher* dispatcher, int threads);
+int swb_dispatcher_shared_pairs(btDispatcher* dispatcher);
+void swb_dispatcher_new_step(btCollisionDispatcher* dispatcher);
 
 // compound.cpp: whether our compounds keep their children's poses.
 extern bool swb_pose_memo;
@@ -1112,8 +1127,16 @@ void swb_world_stock_compound_pairs(SwWorld* w) {
 // configuration's own algorithms, to compare mesh.cpp's against.
 void swb_world_stock_mesh_pairs(SwWorld* w) { swb_register_mesh_pairs(w->dispatcher, w->configuration, true); }
 
-// How many threads collide the world's pairs in a step (parallel.cpp; 1,
-// as made: one after the other, as Bullet). The same results either way.
+// For the tests: the islands solved from now on by Bullet's own loop, to
+// compare islands.cpp's against.
+void swb_world_stock_solver(SwWorld* w) { w->world->stock_solver = true; }
+
+// How many times the pieces of one pair were shared out (parallel.cpp).
+int swb_world_shared_pairs(SwWorld* w) { return swb_dispatcher_shared_pairs(w->world->getDispatcher()); }
+
+// How many threads collide the world's pairs and solve its islands in a
+// step (parallel.cpp, islands.cpp; 1, as made: one after the other, as
+// Bullet). The same results either way.
 void swb_world_set_collision_threads(SwWorld* w, int threads) { swb_dispatcher_set_threads(w->dispatcher, threads); }
 
 // The same for every world made from now on (on), or mesh.cpp's again.
@@ -1142,6 +1165,7 @@ int swb_world_step(SwWorld* w) {
     w->sums.clear();
     w->substeps = 0;
     w->trees->prepare(w->world->moving(), w->ghosts);
+    swb_dispatcher_new_step(w->dispatcher);
     return w->world->stepSimulation((double)dt, 1000, (double)fixed);
 }
 
@@ -1233,7 +1257,9 @@ static SwBody* add_body(SwWorld* w, btCollisionShape* shape, double mass, const 
     btRigidBody::btRigidBodyConstructionInfo info(mass, 0, shape, local);
     info.m_friction = friction;
     info.m_restitution = 0;
-    info.m_startWorldTransform = pose;
+    // The start transform stays the identity and the pose is written over it
+    // (sub_1400EC950; sub_1400F1C00 for a later one): the inertia in the
+    // world is the unturned body's until the first sub-step has moved it.
     btRigidBody* body = new btRigidBody(info);
     body->setWorldTransform(pose);
     body->setInterpolationWorldTransform(pose);
@@ -1378,6 +1404,13 @@ SwBody* swb_body_capsule(SwWorld* w, double radius, double height, double mass, 
     return b;
 }
 
+// The same along Z (its `a10` 3): a creature's trunk.
+SwBody* swb_body_capsule_z(SwWorld* w, double radius, double height, double mass, const double* pose, int group, int mask, double friction,
+                           uint64_t user) {
+    btCapsuleShapeZ* shape = new btCapsuleShapeZ(radius, height);
+    return add_body(w, shape, mass, 0, pose_of(pose), group, mask, friction, user, 0);
+}
+
 // A sphere (event_create_sphere, sub_1400F5A50 -> sub_1400F0430): a
 // btSphereShape, Bullet's inertia of it.
 SwBody* swb_body_sphere(SwWorld* w, double radius, double mass, const double* pose, int group, int mask, double friction, uint64_t user,
@@ -1410,6 +1443,9 @@ void swb_body_set_collision_flags(SwBody* b, int flags) { b->body->setCollisionF
 // event_set_angular_factor (sub_1400F8650 -> sub_1400F2920): the same
 // factor on the three axes.
 void swb_body_set_angular_factor(SwBody* b, double factor) { b->body->setAngularFactor(factor); }
+
+// event_set_angular_factor_axes (sub_1401090F0 of v1.15.33).
+void swb_body_set_angular_factor_axes(SwBody* b, const double* f) { b->body->setAngularFactor(btVector3(f[0], f[1], f[2])); }
 
 // event_set_mass (sub_1400F8860, applied by sub_1400F2A30): the shape's
 // own inertia for the mass (calculateLocalInertia), then setMassProps.
@@ -1492,6 +1528,9 @@ void swb_body_set_damping(SwBody* b, double linear, double angular) { b->body->s
 // speeds under which a body may come to rest.
 void swb_body_set_sleeping_thresholds(SwBody* b, double linear, double angular) { b->body->setSleepingThresholds(linear, angular); }
 
+// event_set_deactivation_time (0x1401030A0).
+void swb_body_set_idle(SwBody* b, double seconds) { b->body->setDeactivationTime(seconds); }
+
 void swb_body_set_velocity(SwBody* b, const double* v, const double* w) {
     b->body->setLinearVelocity(btVector3(v[0], v[1], v[2]));
     b->body->setAngularVelocity(btVector3(w[0], w[1], w[2]));
@@ -1570,6 +1609,31 @@ int swb_body_aabb(const SwBody* b, int skip, double* out) {
     out[0] = lo.x(); out[1] = lo.y(); out[2] = lo.z();
     out[3] = hi.x(); out[4] = hi.y(); out[5] = hi.z();
     return found;
+}
+
+// Whether the box of swb_body_aabb goes below `below` (bit 0) and above
+// `above` (bit 1); -1 for a body without a part that counts. Children are
+// gone through only until both are known, and not at all for a side the
+// wide box does not reach (1 cm spare for its rounding).
+int swb_body_reaches(const SwBody* b, int skip, double below, double above) {
+    const btTransform& t = b->body->getWorldTransform();
+    const btCollisionShape* shape = b->shape;
+    btVector3 l, h;
+    shape->getAabb(t, l, h);
+    if (!shape->isCompound()) return (l.y() < below ? 1 : 0) | (h.y() > above ? 2 : 0);
+    int open = (l.y() < below + 0.01 ? 1 : 0) | (h.y() > above - 0.01 ? 2 : 0), out = 0, found = 0;
+    const btCompoundShape* c = static_cast<const btCompoundShape*>(shape);
+    for (int i = 0; i < c->getNumChildShapes(); i++) {
+        const btCollisionShape* child = c->getChildShape(i);
+        if (child->getUserIndex() == skip) continue;
+        found = 1;
+        if (!open) break;
+        child->getAabb(t * c->getChildTransform(i), l, h);
+        if (l.y() < below) out |= 1;
+        if (h.y() > above) out |= 2;
+        open &= ~out;
+    }
+    return found ? out : -1;
 }
 
 // The box about the box of a body's shape, turned with it (six numbers).
@@ -1728,6 +1792,21 @@ SwJoint* swb_fixed(SwWorld* w, SwBody* a, SwBody* b, const double* fa, const dou
 SwJoint* swb_point(SwWorld* w, SwBody* a, SwBody* b, const double* pa, const double* pb, int nocollide) {
     btPoint2PointConstraint* p = new btPoint2PointConstraint(*a->body, *b->body, btVector3(pa[0], pa[1], pa[2]), btVector3(pb[0], pb[1], pb[2]));
     return add_joint(w, p, 3, nocollide);
+}
+
+// A fixed constraint's frames given anew (sub_140109CB0 of 1.15.33 on
+// entity+1512, a swimming character's crouched capsule):
+// btGeneric6DofSpring2Constraint::setFrames.
+void swb_fixed_frames(SwJoint* j, const double* fa, const double* fb) {
+    if (j->kind != 2) return;
+    static_cast<btFixedConstraint*>(j->constraint)->setFrames(frame_of(fa), frame_of(fb));
+}
+
+// A ball socket's place on its first body (sub_140109DD0 of 1.15.33 on
+// entity+1504): btPoint2PointConstraint::setPivotA.
+void swb_point_pivot(SwJoint* j, const double* pa) {
+    if (j->kind != 3) return;
+    static_cast<btPoint2PointConstraint*>(j->constraint)->setPivotA(btVector3(pa[0], pa[1], pa[2]));
 }
 
 // event_create_constraint_cone_twist (sub_1400F6E00, applied by
@@ -2298,6 +2377,13 @@ void swb_rope_force(SwRope* r, int node, const double* f) {
     if (!r || node < 0 || node >= (int)r->nodes.size()) return;
     SwRopeNode& n = r->nodes[node];
     if (n.im > 0) n.f += btVector3(f[0], f[1], f[2]);
+}
+
+// The game's event_set_object_rope_node_velocity (sub_1401095E0 of
+// v1.15.33): how fast a node goes.
+void swb_rope_velocity(SwRope* r, int node, const double* v) {
+    if (!r || node < 0 || node >= (int)r->nodes.size()) return;
+    r->nodes[node].v = btVector3(v[0], v[1], v[2]);
 }
 
 // The nodes' positions, 3 doubles each, written up to `capacity` nodes;

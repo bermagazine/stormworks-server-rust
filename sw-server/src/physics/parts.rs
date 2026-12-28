@@ -44,6 +44,7 @@ use sw_core::drive::wheel::{self, WheelParams};
 use sw_core::space::{BodyId, Ghost, JointId, JointSpec, Part, RopeId, Shape, Space, Wake, WHEEL_BALL_GROUPS};
 
 use super::Piece;
+use crate::sensing::SonarBody;
 
 /// How much of its spin a leaf loses a second.
 const LEAF_SPIN_LOSS: f64 = 0.1;
@@ -190,6 +191,19 @@ impl Placed {
         parts.chain(self.skis.iter().flatten().map(|(body, _, _)| *body)).chain(self.plates.iter().flatten().map(|(body, _)| *body))
     }
 
+    /// The parts' bodies as a sonar's ping meets them
+    /// ([`crate::sensing::Board::sonar_bodies`]): a door's leaf is a box, a
+    /// ski and a rotor's blades compounds, the wheels and the plates
+    /// spheres.
+    pub(super) fn sonar_bodies(&self, vehicle: u32, lists: &mut [Vec<SonarBody>; 6]) {
+        use crate::sensing::{BOXES, COMPOUNDS, SPHERES};
+        let of = |made: &Option<(BodyId, JointId)>| made.as_ref().map(|(body, _)| SonarBody::Of(vehicle, *body));
+        lists[BOXES].extend(self.doors.iter().filter_map(of));
+        lists[COMPOUNDS].extend(self.skis.iter().flatten().map(|(body, _, _)| SonarBody::Of(vehicle, *body)));
+        lists[COMPOUNDS].extend(self.rotors.iter().chain(&self.propellers).flatten().map(|(body, _)| SonarBody::Other(*body)));
+        lists[SPHERES].extend(self.discs.iter().chain(&self.balls).chain(&self.plates).filter_map(of));
+    }
+
     /// The rigid bodies of the parts.
     pub(super) fn bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
         let parts = self.discs.iter().chain(&self.doors).chain(&self.rotors).chain(&self.propellers).chain(&self.balls).flatten().map(|(body, _)| *body);
@@ -266,52 +280,52 @@ fn spin_share(b: &RotorBlades, bullet: bool) -> f32 {
     }
 }
 
-/// Makes the exact subset of a class-2 blade compound that is active.
-/// The body origin is the active blades' centre of mass; `turn` is its
-/// current hinge rotation relative to the parent piece.
+/// Makes the exact subset of a class-2 blade compound that is active, as
+/// `sub_1402505D0` does: the body is made with its middle at the hub, its
+/// blades about that middle shifted by [`RotorBlades::active_centroid`],
+/// and only the hinge's second frame knows of the shift. So the hinge
+/// starts apart by it - most of `force_emitter_blade_height` - and pulls
+/// blades and vehicle together in the first steps: a light craft drops by
+/// some centimetres as it is spawned. The body's own frame is the part's,
+/// not the vehicle's, as in the original (the pose is vehicle x part x
+/// `RotY(angle)`): its first sub-step takes the inertia as if it was not
+/// turned (`add_body` in the Bullet shim), so the frame shows. `turn` is
+/// the current hinge rotation relative to the parent piece. Returns the
+/// part and the axes to place it at in its piece.
 fn active_blades_part(
     b: &RotorBlades,
-    on: &Piece,
+    on_centre: [f64; 3],
     (mass, gravity): (f64, f64),
     active: u32,
     turn: [[f64; 3]; 3],
     bullet: bool,
-) -> Option<Part> {
-    let mut centre = [0.0; 3];
-    let mut active_count = 0u32;
-    for (index, (at, _)) in b.blades().enumerate() {
-        if index < 32 && active & (1u32 << index) != 0 {
-            centre = add(centre, f64s(at));
-            active_count += 1;
-        }
-    }
-    if active_count == 0 {
-        return None;
-    }
-    centre = centre.map(|v| v / f64::from(active_count));
-    let middle = f64s(b.middle());
-    let spun_centre = rotate(turn, centre);
-    let inverse = less(less(f64s(b.hub), middle), spun_centre);
-    let origin = inverse_rotate(turn, inverse);
+) -> Option<(Part, [[f64; 3]; 3])> {
+    let local = b.active_centroid(active)?;
     let axis = f64s(b.axis);
     let x = f64s(b.x);
+    let z = f64s(b.z);
+    let centre = [0, 1, 2].map(|i| x[i] * f64::from(local[0]) + axis[i] * f64::from(local[1]) + z[i] * f64::from(local[2]));
+    let up = axis.map(|v| v * f64::from(b.height));
+    // The body's frame, and a direction of the vehicle's in it.
+    let own = [x, axis, cross(x, axis)];
+    let inward = |v: [f64; 3]| own.map(|column| column[0] * v[0] + column[1] * v[1] + column[2] * v[2]);
     let boxes = b
         .blades()
         .enumerate()
         .filter(|(index, _)| *index < 32 && active & (1u32 << *index) != 0)
         .map(|(_, (at, out))| {
-            let out = f64s(out);
-            (less(f64s(at), centre), [f64::from(b.length) * 0.5, f64::from(BLADE_HALF_THICKNESS), f64::from(BLADE_HALF_CHORD)], blade_axes(out, axis))
+            let half = [f64::from(b.length) * 0.5, f64::from(BLADE_HALF_THICKNESS), f64::from(BLADE_HALF_CHORD)];
+            (inward(less(add(f64s(at), up), centre)), half, blade_axes(f64s(out), axis).map(inward))
         })
         .collect();
-    let principal = [x, axis, cross(x, axis)];
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let inertia = if b.count <= 32 && active == blade_mask(b.count) {
         // Keep the former full-set inertia path, including the Rapier spin
         // compensation. Bullet ignores Part.inertia for compounds and asks
         // its shape to calculate inertia after all active children are added.
         let mut moments = f64s(b.inertia(mass as f32));
         moments[1] *= f64::from(spin_share(b, bullet));
-        Some(([0.0; 3], moments, principal))
+        Some(([0.0; 3], moments, identity))
     } else {
         // Partial-set inertia is open for Rapier: the original Bullet source
         // proves a compound AABB calculation (`sub_1400EC950`), but the
@@ -322,8 +336,8 @@ fn active_blades_part(
     };
     let frame = [x, cross(axis, x), axis];
     let hub = f64s(b.hub);
-    Some(Part {
-        centre: less(add(middle, spun_centre), on.centre),
+    let part = Part {
+        centre: less(hub, on_centre),
         shape: Shape::Boxes(boxes),
         mass,
         inertia,
@@ -332,14 +346,16 @@ fn active_blades_part(
         spin_loss: 0.0,
         joint: JointSpec {
             slider: false,
-            origins: [less(hub, on.centre), origin],
+            origins: [less(hub, on_centre), inward(centre).map(|v| -v)],
             // Keep the second frame in the unspun rotor basis. The body is
             // placed at `turn`, so the hinge starts at its previous angle.
-            axes: [frame, frame],
+            axes: [frame, frame.map(inward)],
             limits: None,
         },
         groups: Some(BLADE_GROUPS),
-    })
+    };
+    let placed = own.map(|v| [0, 1, 2].map(|i| turn[0][i] * v[0] + turn[1][i] * v[1] + turn[2][i] * v[2]));
+    Some((part, placed))
 }
 
 /// The axes of a blade's box (`RotY(a)` of `sub_1402505D0`): along the
@@ -367,16 +383,6 @@ fn rotor_turn(axis: [f64; 3], angle: f64) -> [[f64; 3]; 3] {
         [x * y * t - z * sin, cos + y * y * t, y * z * t + x * sin],
         [x * z * t + y * sin, y * z * t - x * sin, cos + z * z * t],
     ]
-}
-
-/// Turns a vector by a matrix given as its columns, as `add_part_with_rotation` expects.
-fn rotate(axes: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [0, 1, 2].map(|i| axes[0][i] * v[0] + axes[1][i] * v[1] + axes[2][i] * v[2])
-}
-
-/// Turns a vector back by the transpose of a rotation matrix.
-fn inverse_rotate(axes: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    axes.map(|axis| axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2])
 }
 
 fn blade_mask(count: u32) -> u32 {
@@ -421,8 +427,8 @@ pub(super) fn rebuild_blades(
             let active = rotor.blade_state.active_rotors & blade_mask(b.count);
             let turn = rotor_turn(f64s(b.axis), angle);
             let on = piece(rotor.body)?;
-            let part = active_blades_part(b, on, weight(&weights.blades, index), active, turn, bullet)?;
-            space.add_part_with_rotation(on.id, &part, turn)
+            let (part, axes) = active_blades_part(b, on.centre, weight(&weights.blades, index), active, turn, bullet)?;
+            space.add_part_with_rotation(on.id, &part, axes)
         });
         *slot = made;
         rotor.blade_state.rebuild = false;
@@ -443,8 +449,8 @@ pub(super) fn rebuild_blades(
             let active = propeller.blade_state.active_rotors & blade_mask(b.count);
             let turn = rotor_turn(f64s(b.axis), angle);
             let on = piece(propeller.body)?;
-            let part = active_blades_part(b, on, weight(&weights.propeller_blades, index), active, turn, bullet)?;
-            space.add_part_with_rotation(on.id, &part, turn)
+            let (part, axes) = active_blades_part(b, on.centre, weight(&weights.propeller_blades, index), active, turn, bullet)?;
+            space.add_part_with_rotation(on.id, &part, axes)
         });
         *slot = made;
         propeller.blade_state.rebuild = false;
@@ -491,8 +497,8 @@ pub(super) fn place(space: &mut Space, pieces: &[Piece], piece_of: &[usize], mov
         let made = r.blades.as_ref().and_then(|b| {
             let on = piece(r.body)?;
             let active = r.blade_state.active_rotors & blade_mask(b.count);
-            let part = active_blades_part(b, on, weight, active, identity, bullet)?;
-            space.add_part_with_rotation(on.id, &part, identity)
+            let (part, axes) = active_blades_part(b, on.centre, weight, active, identity, bullet)?;
+            space.add_part_with_rotation(on.id, &part, axes)
         });
         placed.rotors.push(made);
     }
@@ -501,8 +507,8 @@ pub(super) fn place(space: &mut Space, pieces: &[Piece], piece_of: &[usize], mov
         let made = p.blades.as_ref().and_then(|b| {
             let on = piece(p.body)?;
             let active = p.blade_state.active_rotors & blade_mask(b.count);
-            let part = active_blades_part(b, on, weight, active, identity, bullet)?;
-            space.add_part_with_rotation(on.id, &part, identity)
+            let (part, axes) = active_blades_part(b, on.centre, weight, active, identity, bullet)?;
+            space.add_part_with_rotation(on.id, &part, axes)
         });
         placed.propellers.push(made);
     }
@@ -1411,6 +1417,37 @@ mod tests {
                     assert!((det - 1.0).abs() < 1e-6, "{rotation:?} {mirror}: {det}");
                 }
             }
+        }
+    }
+
+    /// The blades' body is made at the hub and its boxes stand
+    /// `height / (n + 1)` over its middle, the hinge's frame on it that
+    /// middle's place the other way (`sub_1402505D0`; the original's test
+    /// quad falls 0.8 of the blades' height times their share of the mass in
+    /// its first ticks, v1.15.33).
+    #[test]
+    fn a_rotors_blades_start_at_the_hub() {
+        let drive = sw_core::drive::attributes::Attributes {
+            force_emitter_blade_physics_length: 1.25,
+            force_emitter_blade_height: 0.5,
+            ..Default::default()
+        };
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let made = |turned: [i32; 9]| {
+            let mount = sw_core::drive::Mount::new([0, 4, 0], turned, 0, [0.0; 3]);
+            let b = super::RotorBlades::of(0, &drive, 0.5, 4, &mount).unwrap();
+            super::active_blades_part(&b, [0.0, 0.25, 0.0], (10.0, 1.0), 0b1111, identity, true).unwrap()
+        };
+        // Upright, and a tail rotor's: the same body in the part's own frame.
+        for (turned, axis) in [([1, 0, 0, 0, 1, 0, 0, 0, 1], [0.0, 1.0, 0.0]), ([0, 1, 0, -1, 0, 0, 0, 0, 1], [-1.0, 0.0, 0.0])] {
+            let (part, axes) = made(turned);
+            assert_eq!(axes[1].map(f64::abs), <[f64; 3]>::map(axis, f64::abs), "{axes:?}");
+            assert_eq!(part.centre, [0.0, 0.75, 0.0]);
+            assert_eq!(part.joint.origins[0], [0.0, 0.75, 0.0]);
+            assert!((part.joint.origins[1][1] + 0.4).abs() < 1e-6, "{:?}", part.joint.origins);
+            assert_eq!(part.joint.axes[1][2], [0.0, 1.0, 0.0]);
+            let super::Shape::Boxes(boxes) = part.shape else { panic!() };
+            assert!(boxes.len() == 4 && boxes.iter().all(|(at, _, _)| (at[1] - 0.1).abs() < 1e-6), "{boxes:?}");
         }
     }
 

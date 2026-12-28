@@ -30,7 +30,7 @@
 //! what clients are sent of it, what is saved of it.
 
 use std::collections::VecDeque;
-use crate::hash::HashMap;
+use crate::cells::CellGrid;
 use std::sync::Arc;
 
 use crate::blueprint::Blueprint;
@@ -66,8 +66,8 @@ pub struct Cut {
 /// of the document with a component there, and the first such component
 /// of that body. Components of kinds the catalog does not have are not
 /// there.
-pub fn cells(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>]) -> HashMap<[i32; 3], (usize, usize)> {
-    let mut cells = HashMap::default();
+pub fn cells(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>]) -> CellGrid<(u32, u32)> {
+    let mut cells = CellGrid::new((u32::MAX, u32::MAX));
     for (b, (body, kinds)) in plan.bodies.iter().zip(kinds).enumerate() {
         for (c, (component, kind)) in body.components.iter().zip(kinds).enumerate() {
             let Some(kind) = kind else { continue };
@@ -75,12 +75,12 @@ pub fn cells(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>]) 
                 let [width, length] = component.chip.unwrap_or([1, 1]).map(|n| n.clamp(1, 64) as i32);
                 for x in 0..width {
                     for z in 0..length {
-                        cells.entry(component.place([x, 0, z])).or_insert((b, c));
+                        cells.or_insert(component.place([x, 0, z]), (b as u32, c as u32));
                     }
                 }
             } else {
                 for voxel in &kind.voxels {
-                    cells.entry(component.place(voxel.position)).or_insert((b, c));
+                    cells.or_insert(component.place(voxel.position), (b as u32, c as u32));
                 }
             }
         }
@@ -91,9 +91,10 @@ pub fn cells(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>]) 
 /// The bodies that flexible belts and coal chutes join: (the body of the
 /// belt, the body at the other end of its last rope link), in the order of
 /// the belts in the document. `cells` as [`cells`] makes them.
-pub fn rope_joins(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>], cells: &HashMap<[i32; 3], (usize, usize)>) -> Vec<(usize, usize)> {
+pub fn rope_joins(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>], cells: &CellGrid<(u32, u32)>) -> Vec<(usize, usize)> {
+    let at = |cell| cells.get(cell).map(|(b, c)| (b as usize, c as usize));
     let ropes: Vec<(Option<(usize, usize)>, Option<(usize, usize)>)> =
-        plan.links.iter().filter(|l| l.kind == LINK_ROPE).map(|l| (cells.get(&l.from).copied(), cells.get(&l.to).copied())).collect();
+        plan.links.iter().filter(|l| l.kind == LINK_ROPE).map(|l| (at(l.from), at(l.to))).collect();
     let mut joins = Vec::new();
     if ropes.is_empty() {
         return joins;
@@ -134,7 +135,7 @@ impl Cut {
             }
         }
         let needs_cells = count > 1 || !plan.links.is_empty();
-        let cells = if needs_cells { cells(plan, &kinds) } else { HashMap::default() };
+        let cells = if needs_cells { cells(plan, &kinds) } else { CellGrid::new((u32::MAX, u32::MAX)) };
         for (from, to) in rope_joins(plan, &kinds, &cells) {
             edges[from].push(to);
         }
@@ -157,7 +158,7 @@ impl Cut {
             }
             groups += 1;
         }
-        let link_group = if groups > 1 { plan.links.iter().map(|l| cells.get(&l.from).map(|(b, _)| group_of[*b])).collect() } else { vec![Some(0); plan.links.len()] };
+        let link_group = if groups > 1 { plan.links.iter().map(|l| cells.get(l.from).map(|(b, _)| group_of[b as usize])).collect() } else { vec![Some(0); plan.links.len()] };
         Cut { group_of, count: groups, link_group }
     }
 

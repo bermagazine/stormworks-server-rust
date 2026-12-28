@@ -45,6 +45,7 @@ use mlua::{ffi, ChunkMode, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
 /// The Lua binding, for those who read an addon's values.
 pub use mlua;
 pub mod addon;
+pub mod component;
 pub mod playlist;
 pub mod requests;
 pub mod savedata;
@@ -59,8 +60,10 @@ thread_local! {
     static CLOCK_ORIGIN: Instant = Instant::now();
 }
 
+/// The clock scripts' time is taken by: it stands while this thread waits
+/// for its turn ([`turn::waited`]).
 fn monotonic_millis() -> u32 {
-    CLOCK_ORIGIN.with(|origin| origin.elapsed().as_millis() as u32)
+    CLOCK_ORIGIN.with(|origin| origin.elapsed().saturating_sub(turn::waited()).as_millis() as u32)
 }
 
 /// The wall-clock limit of one load or `onTick` call, in ms: the original's

@@ -113,7 +113,7 @@ impl Reader<'_> {
 }
 
 /// A 3 x 3 (by columns) and a translation as a matrix.
-fn columns(rot: [f32; 9], at: [f32; 3]) -> Mat {
+pub(crate) fn columns(rot: [f32; 9], at: [f32; 3]) -> Mat {
     [rot[0], rot[1], rot[2], 0.0, rot[3], rot[4], rot[5], 0.0, rot[6], rot[7], rot[8], 0.0, at[0], at[1], at[2], 1.0]
 }
 
@@ -954,6 +954,14 @@ pub fn hitboxes(skeleton: &Skeleton, animator: &Animator, root: &Mat64) -> Vec<(
             Some((i, m, h.radius.max(0.125), h.height))
         })
         .collect()
+}
+
+/// Where the bone `name` is in the world, posed as [`hitboxes`] are.
+pub fn bone_at(skeleton: &Skeleton, animator: &Animator, root: &Mat64, name: &str) -> Option<Mat64> {
+    let bone = skeleton.bones.iter().position(|b| b.name == name)?;
+    let (prev, next, blend, t_prev, t_next) = animator.pose();
+    let globals = skeleton.globals(&skeleton.locals(prev, next, blend, t_prev, t_next));
+    Some(mul64(root, &globals[bone].map(f64::from)))
 }
 
 /// One body of a dead character's ragdoll (`sub_1403EE960`,

@@ -37,7 +37,7 @@ fn recover(vehicle: &mut Vehicle, catalog: Option<&mut Catalog>) -> Result<(Tile
         let updated = sw_core::binary::clear_returned_resources(&unpacked, &mut |name| {
             catalog.get(name).ok().map(|definition| sw_core::classes::Sort::of(&definition))
         })?;
-        workbench.packed = sw_proto::pack::pack(&updated);
+        workbench.packed = std::sync::Arc::new(sw_proto::pack::pack(&updated));
     }
 
     let tile = vehicle.workbench.as_ref().map(|workbench| workbench.place).unwrap_or(vehicle.transform.pos);
@@ -62,17 +62,14 @@ impl Sessions {
             return Ok((0, None));
         };
         let (delta, refund, tile) = recover(&mut vehicle, self.catalog.as_mut())?;
-        let packed = vehicle.workbench.as_ref().map(|workbench| workbench.packed.clone());
-        let changed = delta != TileInventory::default();
-        let item = {
-            let Some(world) = self.world.as_mut() else { return Ok((refund, packed)) };
+        let packed = vehicle.workbench.as_ref().map(|workbench| workbench.packed.to_vec());
+        if let Some(world) = self.world.as_mut() {
             if let Some(current) = world.record_mut(vehicle_id) {
                 *current = vehicle;
             }
-            changed.then(|| world.return_tile_inventory(tile, delta))
-        };
-        if let Some(item) = item {
-            self.tell_everyone_item(&item);
+            if delta != TileInventory::default() {
+                world.return_tile_inventory(tile, delta);
+            }
         }
         Ok((refund, packed))
     }

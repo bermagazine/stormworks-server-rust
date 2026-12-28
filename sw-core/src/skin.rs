@@ -837,6 +837,20 @@ impl<S: Sea> Walk<'_, S> {
 mod tests {
     use super::*;
 
+    /// The original takes a declared face to be twice as far from the
+    /// middle of its cell as it is (`crate::state::face_middle`): a thin
+    /// rod touching the water rolls twice as fast for it.
+    #[test]
+    fn a_declared_face_pushes_twice_as_far_out() {
+        let skin = Skin::from_faces(&[([2, 0, 0], 0b11_1111)], 1);
+        let leaf = skin.nodes.last().unwrap();
+        for (way, side) in &leaf.sides {
+            let n = dir(*way as usize);
+            assert_eq!(side.at, [0.5 + 0.25 * n[0] as f32, 0.25 * n[1] as f32, 0.25 * n[2] as f32]);
+        }
+        assert_eq!((leaf.sides.len(), leaf.centre), (6, [0.5, 0.0, 0.0]));
+    }
+
     /// A plate of `nx` x `nz` voxels, one thick, lying level.
     fn plate(nx: i32, nz: i32) -> Vec<[f32; 3]> {
         let mut cells = Vec::new();

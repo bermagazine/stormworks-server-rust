@@ -90,6 +90,24 @@ fn launched(text: &str, rom: &std::path::Path, y: f64, id: u32) -> (Physics, Vec
     (physics, vehicles)
 }
 
+/// Oil on the sea keeps a vehicle at rest awake where it can come to its
+/// ports, and nowhere else.
+#[test]
+fn oil_wakes_only_a_vehicle_it_can_reach() {
+    let Ok(rom) = std::env::var("SW_GAME_ROM") else { return };
+    let rom = std::path::PathBuf::from(rom);
+    for (text, y, own, far) in [(ballast_hull(), 0.0, true, false), (ballast_hull(), 500.0, false, false), (raft(0.0), 0.0, false, false)] {
+        let (mut physics, vehicles) = launched(&text, &rom, y, 7);
+        physics.set_sea(1, [0.0, 0.07, 5.0e-5]);
+        let reaches = |physics: &Physics| physics.oil_reaches(&vehicles[0], vehicles[0].logic.as_ref().unwrap());
+        assert!(!reaches(&physics), "no oil at all");
+        physics.board_mut().spill.set([30_000.0, 0.0, 30_000.0], 100.0);
+        assert_eq!(reaches(&physics), far, "oil 42 km away, at {y} m");
+        physics.board_mut().spill.set([0.0; 3], 100.0);
+        assert_eq!(reaches(&physics), own, "oil under it, at {y} m");
+    }
+}
+
 /// The class-24 load path (`sub_1403C8E40`) gives every volume of a
 /// body's parts one ambient sample. The two physics flooders in the game's
 /// container trace have the same value in all six temperature words.

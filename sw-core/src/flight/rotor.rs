@@ -372,7 +372,7 @@ pub fn tick(p: &RotorParams, state: &mut RotorState, inputs: [f32; 3], body: &Bo
     if height < 0.0 || inside {
         return forces;
     }
-    let thick = crate::flight::air::air(body.centre[1]);
+    let thick = crate::flight::air::air(body.mass_height());
     let [roll, pitching] = state.cyclic;
     let tilt = add(scale(p.roll, roll), scale(p.pitch, pitching));
     let at = body.turn(sub(p.position, scale(tilt, CYCLIC_SHIFT)));
@@ -404,21 +404,27 @@ pub fn tick(p: &RotorParams, state: &mut RotorState, inputs: [f32; 3], body: &Bo
 pub struct RotorBlades {
     /// The hub - the component's origin - in the body's grid, metres.
     pub hub: V3,
-    /// The axis it turns about (the component's y), and two directions
-    /// across it (its x and z), mirrored with it, in the body's frame.
-    pub axis: V3,
+    /// The component's own x, y and z as it is turned, in the body's
+    /// frame: the frame of the blades' body, which no mirror changes. The
+    /// hinge goes about y.
     pub x: V3,
+    pub axis: V3,
     pub z: V3,
     /// Each blade's length `L = (blade_length 0.4 + 0.8) Lb`, how far up
-    /// the axis they are (`force_emitter_blade_height`), how many.
+    /// the axis they are (`force_emitter_blade_height`, down it for a part
+    /// mirrored in y), how many.
     pub length: f32,
     pub height: f32,
     pub count: u32,
-    /// `s1 * m` of the motor's target (`read_aero.md` 4.2, line 14): `s1`
-    /// is -1 when `comp+1880` is set - the mirror flag of the axis a push
-    /// along x or z points along (`sub_140251D30`), so +1 for every push
-    /// along y - and `m` -1 when the mount's flips multiply to -1. The
-    /// target's `sy` is in [`RotorBlades::axis`] already.
+    /// What is added to every blade's angle: half a turn for a part
+    /// mirrored in x (new in v1.15.33, `sub_1402A4A30`: `def+64 & 1`); a
+    /// mirror in z does nothing.
+    pub start: f32,
+    /// `s1 * m * sy` of the motor's target (`read_aero.md` 4.2, line 14):
+    /// `s1` is -1 when `comp+1880` is set - the mirror flag of the axis a
+    /// push along x or z points along (`sub_140251D30`), so +1 for every
+    /// push along y - `m` -1 when the mount's flips multiply to -1, and
+    /// `sy` -1 for a part mirrored in y.
     pub sign: f32,
     /// `force_emitter_rotation_speed` (`def+2100`).
     pub rotation_speed: f32,
@@ -466,27 +472,28 @@ impl RotorBlades {
         let m = if signs[0] * signs[1] * signs[2] < 0.0 { -1.0 } else { 1.0 };
         Some(RotorBlades {
             hub: mount.position,
-            axis: scale(mount.turn([0.0, 1.0, 0.0]), signs[1]),
-            x: scale(mount.turn([1.0, 0.0, 0.0]), signs[0]),
-            z: scale(mount.turn([0.0, 0.0, 1.0]), signs[2]),
+            x: mount.turn([1.0, 0.0, 0.0]),
+            axis: mount.turn([0.0, 1.0, 0.0]),
+            z: mount.turn([0.0, 0.0, 1.0]),
             length,
-            height: drive.force_emitter_blade_height,
+            height: drive.force_emitter_blade_height * signs[1],
             count,
-            sign: s1 * m,
+            start: if signs[0] < 0.0 { PI } else { 0.0 },
+            sign: s1 * m * signs[1],
             rotation_speed: drive.force_emitter_rotation_speed,
         })
     }
 
-    /// The middle of the blades' body, in the body's grid.
-    pub fn middle(&self) -> V3 {
-        add(self.hub, scale(self.axis, self.height))
+    /// A blade's angle about the axis.
+    fn angle(&self, blade: u32) -> f32 {
+        TAU / self.count as f32 * blade as f32 + self.start
     }
 
     /// Each blade's angle about the axis and its middle in the blades' own
     /// frame (its x and z), from the middle: `RotY(a) (-(L/2 + 0.25), 0, 0)`.
     fn laid(&self) -> impl Iterator<Item = (f32, [f32; 2])> + '_ {
         (0..self.count).map(move |i| {
-            let a = TAU / self.count as f32 * i as f32;
+            let a = self.angle(i);
             let r = -(self.length * 0.5 + BLADE_ROOT);
             (a, [r * a.cos(), -r * a.sin()])
         })
@@ -496,21 +503,17 @@ impl RotorBlades {
     /// out from the hub (one every `2 pi / n`, as `sub_1402505D0` lays them).
     pub fn blades(&self) -> impl Iterator<Item = (V3, V3)> + '_ {
         (0..self.count).map(move |i| {
-            let a = TAU / self.count as f32 * i as f32;
+            let a = self.angle(i);
             let out = add(scale(self.x, a.cos()), scale(self.z, -a.sin()));
             (scale(out, -(self.length * 0.5 + BLADE_ROOT)), out)
         })
     }
 
-    /// The blades' centre of mass from their middle, in the body's frame:
-    /// the mean of all blade middles (`comp+824`), the compound origin.
-    pub fn centroid(&self) -> V3 {
-        let n = self.count.max(1) as f32;
-        self.blades().fold([0.0; 3], |sum, (at, _)| add(sum, scale(at, 1.0 / n)))
-    }
-
-    /// The original's compound centroid for the currently active bits,
-    /// in the rotor-local frame used by event 52's contact point.
+    /// What the original takes for the middle of the blades that are left
+    /// (`comp+824`), from the hub, in the rotor's own frame (its x, axis
+    /// and z): the sum of their places over one more than their number -
+    /// `sub_1402505D0` starts its count at 1 - so four blades 0.5 m up have
+    /// their middle at 0.4 m.
     pub fn active_centroid(&self, active: u32) -> Option<V3> {
         let count = self.count.min(32);
         let radius = -(self.length * 0.5 + BLADE_ROOT);
@@ -520,19 +523,22 @@ impl RotorBlades {
             if active & (1u32 << i) == 0 {
                 continue;
             }
-            let angle = TAU * i as f32 / self.count as f32;
+            let angle = self.angle(i);
             sum[0] += radius * angle.cos();
             sum[1] += self.height;
             sum[2] += -radius * angle.sin();
             n += 1;
         }
-        (n != 0).then(|| scale(sum, 1.0 / n as f32))
+        (n != 0).then(|| scale(sum, 1.0 / (n + 1) as f32))
     }
 
-    /// The active blade struck at a kind-1 contact. `contact` is the local
-    /// point carried in the event's vector normally used for the contact
-    /// normal; the original adds the active compound centroid, then chooses
-    /// the nearest angular sector (`sub_1403AF550`, `0x1403AF7F1`).
+    /// The active blade struck at a kind-1 contact. `contact` is the point
+    /// in the blades' own frame carried in the event's vector normally used
+    /// for the contact normal; the original adds the active compound
+    /// centroid, then chooses the nearest angular sector (`sub_1403AF550`,
+    /// `0x1403AF7F1`; v1.15.33 `sub_1404033B0`). It leaves out the half turn
+    /// of a part mirrored in x ([`RotorBlades::start`]): of four such blades
+    /// the one across from the one hit is lost.
     pub fn blade_at(&self, active: u32, contact: V3) -> Option<u32> {
         let centre = self.active_centroid(active)?;
         let point = add(contact, centre);
@@ -751,6 +757,9 @@ mod tests {
         assert!((half / full - 0.25).abs() < 0.01 && (run(&mut fresh(), [0.0, 0.0, 1.0], &body([0.0; 3], 0.0), 5.0, false).unwrap() - full).abs() < 1e-3, "{half} {full}");
         assert_eq!(run(&mut fresh(), [0.0, 0.0, -1.0], &body([0.0; 3], 0.0), 5.0, false), Some(0.0));
         assert!(run(&mut fresh(), [0.0, 0.0, -2.0], &body([0.0; 3], 0.0), 5.0, false) == Some(0.0));
+        // The air is that at the centre of mass (`a5[16]`).
+        let hung = BodyFrame { mass_centre: [0.0, -4000.0, 0.0], ..body([0.0; 3], 5000.0) };
+        assert_eq!(run(&mut fresh(), [0.0; 3], &hung, 5.0, false), run(&mut fresh(), [0.0; 3], &body([0.0; 3], 1000.0), 5.0, false));
         let mut flat = RotorState { prop_vel: 20.0, ..RotorState::new(0.0) };
         assert!(run(&mut flat, [0.0, 0.0, -0.5], &body([0.0; 3], 0.0), 5.0, false).unwrap() < -0.2 * full);
         // Thinner air, less push, and the same load on the shaft.
@@ -979,16 +988,21 @@ mod tests {
         assert!((b.length - 1.25).abs() < 1e-6);
         let i = b.inertia(10.0);
         assert!((i[1] - 15.0).abs() < 1e-3 && (i[0] - 7.513).abs() < 1e-3 && (i[2] - 7.513).abs() < 1e-3, "{i:?}");
-        assert!(length(b.centroid()) < 1e-5);
+        // The middle: four fifths of their height for four blades, half of
+        // it for the last one left.
+        let high = RotorBlades { height: 0.5, ..b };
+        let (four, one) = (high.active_centroid(0b1111).unwrap(), high.active_centroid(0b0001).unwrap());
+        assert!((four[1] - 0.4).abs() < 1e-6 && four[0].abs() < 1e-6 && four[2].abs() < 1e-6, "{four:?}");
+        assert!((one[1] - 0.25).abs() < 1e-6 && (one[0] + 0.5 * (1.25 * 0.5 + 0.25)).abs() < 1e-6, "{one:?}");
         // Two blades: long and thin, 3 x 0.125 x 0.5.
         let two = RotorBlades::of(flags, &drive, 0.5, 2, &mount(0)).unwrap().inertia(10.0);
         assert!((two[1] - 10.0 / 12.0 * (9.0 + 0.25)).abs() < 1e-3 && (two[0] - 10.0 / 12.0 * (0.015625 + 0.25)).abs() < 1e-3, "{two:?}");
-        // The motor: -(s1 render rotation_speed m), the odd mirror turning
-        // it round; the y mirror is in the axis.
+        // The motor: -(s1 render rotation_speed m sy) about the part's own
+        // y: a mirror in x or z turns it round, one in y twice.
         assert_eq!(b.speed(19.0), -57.0);
         let once = RotorBlades::of(flags, &drive, 0.5, 4, &mount(1)).unwrap();
-        let y = RotorBlades::of(flags, &drive, 0.5, 4, &mount(2)).unwrap();
-        assert_eq!((once.speed(19.0), y.speed(19.0), y.axis), (57.0, 57.0, [0.0, -1.0, 0.0]));
+        let y = RotorBlades::of(flags, &Attributes { force_emitter_blade_height: 0.5, ..drive.clone() }, 0.5, 4, &mount(2)).unwrap();
+        assert_eq!((once.speed(19.0), y.speed(19.0), y.axis, y.height), (57.0, -57.0, [0.0, 1.0, 0.0], -0.5));
         // Every class-2 part without 0x80000 has a body - a water
         // propeller with adjustable blades (`propeller_pitch*`, flags 7)
         // too - and a pusher along z mirrored in z has s1 = -1.
@@ -997,5 +1011,38 @@ mod tests {
         let along_z = Attributes { force_dir: [0.0, 0.0, 1.0], ..drive.clone() };
         assert_eq!(RotorBlades::of(7, &along_z, 0.5, 4, &mount(4)).unwrap().sign, 1.0);
         assert_eq!(RotorBlades::of(7, &along_z, 0.5, 4, &mount(5)).unwrap().sign, -1.0);
+    }
+
+    /// Where the blades of a mirrored part stand and which one is lost
+    /// where one is hit, as `sub_1402A4A30` and `sub_1404033B0` of v1.15.33
+    /// have them: laid in the part's unmirrored frame, half a turn on when
+    /// mirrored in x, and told without that half turn.
+    #[test]
+    fn a_mirrored_rotors_blades_stand_and_fall_as_the_originals() {
+        let (flags, drive, _) = kind("large_rotor");
+        for mirror in 0..8u8 {
+            for n in [2u32, 3, 4, 5] {
+                let b = RotorBlades::of(flags, &drive, 0.5, n, &Mount::new([0; 3], UPRIGHT, mirror, [0.0; 3])).unwrap();
+                let all = (1u32 << n) - 1;
+                let half = if mirror & 1 != 0 { PI } else { 0.0 };
+                let r = -(b.length * 0.5 + BLADE_ROOT);
+                for (i, (at, _)) in b.blades().enumerate() {
+                    let a = TAU / n as f32 * i as f32 + half;
+                    let theirs = [r * a.cos(), 0.0, -r * a.sin()];
+                    assert!((0..3).all(|k| (at[k] - theirs[k]).abs() < 1e-4), "t={mirror} n={n} blade {i}: {at:?} {theirs:?}");
+                    // With an even number the one across; with an odd one
+                    // the point is between two.
+                    if mirror & 1 == 0 {
+                        assert_eq!(b.blade_at(all, at), Some(i as u32), "t={mirror} n={n}");
+                    } else if n % 2 == 0 {
+                        assert_eq!(b.blade_at(all, at), Some((i as u32 + n / 2) % n), "t={mirror} n={n}");
+                    }
+                }
+            }
+        }
+        // With blade 0 gone the middle of the rest is over on the side of
+        // blade 2, which a mirror in x puts at -x and one in z leaves.
+        let middle = |mirror| RotorBlades::of(flags, &drive, 0.5, 4, &Mount::new([0; 3], UPRIGHT, mirror, [0.0; 3])).unwrap().active_centroid(0b1110).unwrap()[0];
+        assert!(middle(0) > 0.1 && middle(4) == middle(0) && (middle(1) + middle(0)).abs() < 1e-5, "{} {}", middle(0), middle(1));
     }
 }

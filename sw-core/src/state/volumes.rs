@@ -55,6 +55,7 @@
 //! kept with the sources) on the game's own thirteen vehicles and on
 //! made-up ones, cell for cell.
 
+use crate::cells::CellGrid;
 use std::collections::VecDeque;
 use crate::hash::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -737,11 +738,22 @@ fn openings(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], gr
         }
         Ok(faces)
     };
+    let mut all = 0;
     door_objects(components, kinds, grid)?
         .into_iter()
-        .map(|d| Ok(Opening { faces: faces(d.normal, d.side, d.up, d.base, i64::from(d.side_dist), i64::from(d.up_dist))?, tested: d.custom }))
+        .map(|d| {
+            let faces = faces(d.normal, d.side, d.up, d.base, i64::from(d.side_dist), i64::from(d.up_dist))?;
+            all += faces.len();
+            if all > OPENINGS_MOST {
+                return Err(format!("the doors' openings have more than {OPENINGS_MOST} faces"));
+            }
+            Ok(Opening { faces, tested: d.custom })
+        })
         .collect()
 }
+
+/// How many faces the doors of a body may close: a bound of this server's.
+const OPENINGS_MOST: usize = 8_000_000;
 
 // What is known of a cell with faces.
 #[derive(Clone, Copy, Default)]
@@ -919,9 +931,9 @@ struct Doorway {
 
 /// The generator at work on one body.
 struct Hull<'a> {
-    voxels: &'a HashMap<Cell, u32>,
+    voxels: &'a CellGrid<u32>,
     pipes: Map<u8>,
-    index: Map<u32>,
+    index: CellGrid<u32>,
     nodes: Vec<Node>,
     /// The box around the cells with faces.
     low: Cell,
@@ -934,7 +946,7 @@ struct Hull<'a> {
     /// volume the walk was of (`None`: the outside).
     seen: Vec<(Cell, u8, Option<u32>)>,
     /// The volume of each inside cell, -1 while it has none.
-    inside: Map<i32>,
+    inside: CellGrid<i32>,
     /// How many cells the outside has inside it.
     enclosed: u32,
     /// Each of them with how many halves of it are inside (1 or 2): the
@@ -960,7 +972,7 @@ struct Hull<'a> {
 
 impl Hull<'_> {
     fn node(&self, cell: Cell) -> Option<usize> {
-        self.index.get(&key(cell)).map(|index| *index as usize)
+        self.index.get(cell).map(|index| index as usize)
     }
 
     /// Enters a face (`sub_140391700`).
@@ -975,7 +987,7 @@ impl Hull<'_> {
                     self.low[axis] = self.low[axis].min(cell[axis]);
                     self.high[axis] = self.high[axis].max(cell[axis]);
                 }
-                self.index.insert(key(cell), self.nodes.len() as u32);
+                self.index.insert(cell, self.nodes.len() as u32);
                 self.nodes.push(Node::default());
                 self.nodes.len() - 1
             }
@@ -1160,11 +1172,10 @@ impl Hull<'_> {
     fn seeds(&mut self) -> Vec<(u8, Cell, Cell)> {
         let mut seeds = Vec::new();
         let mut skin: Vec<(Cell, u64)> = Vec::new();
-        for (key, index) in &self.index {
-            let node = &self.nodes[*index as usize];
+        for (cell, index) in self.index.iter() {
+            let node = &self.nodes[index as usize];
             if node.skin != 0 {
-                let coordinate = |shift: u32| (key >> shift & 1023) as i32 - 512;
-                skin.push(([coordinate(0), coordinate(10), coordinate(20)], node.skin));
+                skin.push((cell, node.skin));
             }
         }
         skin.sort_unstable_by_key(|(cell, _)| *cell);
@@ -1186,7 +1197,7 @@ impl Hull<'_> {
                         inside = false;
                     } else {
                         halves = 1;
-                        if !(down || up || ceiling) && !self.voxels.contains_key(&folded(cell)) {
+                        if !(down || up || ceiling) && !self.voxels.contains(folded(cell)) {
                             for side in 0..6u8 {
                                 let wall = step(cell, scaled(NORMAL[side as usize], -1));
                                 if self.node(wall).is_some_and(|index| self.nodes[index].present >> side & 1 != 0) {
@@ -1204,7 +1215,7 @@ impl Hull<'_> {
                 }
                 inside = ceiling || filled;
                 if halves > 0 {
-                    self.inside.insert(key(folded(cell)), -1);
+                    self.inside.insert(folded(cell), -1);
                     self.enclosed += 1;
                     // The original adds a volume cell of `halves` x 0.5 x
                     // 0.015625 m3 here, at the cell itself (0x140398128:
@@ -1275,7 +1286,7 @@ impl Hull<'_> {
                 halves += u32::from(filled);
                 inside = filled && above & CEILINGS == 0;
                 if halves > 0 {
-                    if let Some(of) = self.inside.get_mut(&key([x, y, z])) {
+                    if let Some(of) = self.inside.get_mut([x, y, z]) {
                         *of = volume;
                     }
                     self.shape.take([x, y, z], halves);
@@ -1333,7 +1344,7 @@ impl Hull<'_> {
                     halves += u32::from(filled);
                     inside = filled && above & CEILINGS == 0;
                     if halves > 0 {
-                        if let Some(of) = self.inside.get_mut(&key(folded([x, y, z]))) {
+                        if let Some(of) = self.inside.get_mut(folded([x, y, z])) {
                             *of = volume;
                         }
                         self.shape.take([x, y, z], halves);
@@ -1360,11 +1371,11 @@ impl Hull<'_> {
                     continue;
                 }
             }
-            if self.inside.get(&key(folded(*front))).is_some_and(|of| *of != -1) {
+            if self.inside.get(folded(*front)).is_some_and(|of| of != -1) {
                 continue;
             }
             let volume = self.found.len() as i32;
-            self.inside.insert(key(folded(*front)), volume);
+            self.inside.insert(folded(*front), volume);
             let Some(index) = node else {
                 return Err(format!("the fluid port at {cell:?} has no face of its own to look for a volume from: the original reads what is not there"));
             };
@@ -1634,10 +1645,9 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
     let mut skin: Vec<(Cell, u64)> = if faced {
         hull.index
             .iter()
-            .filter_map(|(key, index)| {
-                let node = &hull.nodes[*index as usize];
-                let coordinate = |shift: u32| (key >> shift & 1023) as i32 - 512;
-                (node.skin != 0).then(|| ([coordinate(0), coordinate(10), coordinate(20)], node.skin))
+            .filter_map(|(cell, index)| {
+                let node = &hull.nodes[index as usize];
+                (node.skin != 0).then_some((cell, node.skin))
             })
             .collect()
     } else {
@@ -1664,7 +1674,7 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
                     continue;
                 }
                 let sample = kind.drive.compartment_sample_pos.map(|v| v as i32);
-                if let Some(&volume) = hull.inside.get(&key(folded(component.place(sample)))) {
+                if let Some(volume) = hull.inside.get(folded(component.place(sample))) {
                     if volume >= 0 {
                         marked[volume as usize] = true;
                     }
@@ -1675,14 +1685,13 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
                     collision.extend_from_slice(cells);
                 }
             }
-            let decode = |k: u32| [(k & 1023) as i32 - 512, (k >> 10 & 1023) as i32 - 512, (k >> 20 & 1023) as i32 - 512];
-            let mut inside: Vec<(Cell, u32)> = hull.inside.iter().filter(|(_, of)| **of >= 0).map(|(k, of)| (decode(*k), *of as u32)).collect();
+            let mut inside: Vec<(Cell, u32)> = hull.inside.iter().filter(|(_, of)| *of >= 0).map(|(cell, of)| (cell, of as u32)).collect();
             inside.sort_unstable();
             let fire = hull.fire_geometry(inputs.sides);
             let doorways = hull.doorways.iter().filter_map(|way| Some((way.door?, way.a, way.b))).collect();
             let mut cells = Vec::new();
             if !hull.found.is_empty() {
-                cells.extend(hull.inside.iter().map(|(k, of)| (*k, *of)));
+                cells.extend(hull.inside.iter().map(|(cell, of)| (key(cell), of)));
                 cells.sort_unstable();
             }
             let around = skin.iter().fold(None, |of: Option<(Cell, Cell)>, (cell, _)| {
@@ -1902,14 +1911,14 @@ impl<'a> Hull<'a> {
         Hull {
             voxels: &grid.cells,
             pipes,
-            index: Map::default(),
+            index: CellGrid::new(u32::MAX),
             nodes: Vec::new(),
             low: [0; 3],
             high: [0; 3],
             start: None,
             diagonals: Vec::new(),
             seen: Vec::new(),
-            inside: Map::default(),
+            inside: CellGrid::new(i32::MIN),
             enclosed: 0,
             halves: Vec::new(),
             found: Vec::new(),
@@ -1959,12 +1968,10 @@ impl Hull<'_> {
     /// door faces (`B+1952`), each volume's own faces (`vol+128`) and what
     /// each component lights.
     fn fire_geometry(&mut self, sides: Vec<(u32, Cell, u8)>) -> crate::fire::Geometry {
-        let decode = |k: u32| [(k & 1023) as i32 - 512, (k >> 10 & 1023) as i32 - 512, (k >> 20 & 1023) as i32 - 512];
         let mut faces = Vec::with_capacity(self.nodes.len());
         let mut doors = Vec::new();
-        for (k, index) in &self.index {
-            let node = &self.nodes[*index as usize];
-            let cell = decode(*k);
+        for (cell, index) in self.index.iter() {
+            let node = &self.nodes[index as usize];
             if node.present != 0 {
                 faces.push((cell, node.present));
             }

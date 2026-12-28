@@ -21,14 +21,16 @@ use sw_script::addon::{Access, AiRecord, AiSet, TileInventory};
 use sw_script::addon::{AddonInfo, Addons, Arg, VehicleComponents, ComponentData, ComponentKey, ComponentList, ComponentSpawn, ComponentValues, VehicleSet, FishHotspot, FishKind, Host, Matrix, VehicleFlag, Note, Player, Setting, SeatControls, SpawnedComponent, Tile, Told, VehicleButtonValue, VehicleData, ObjectData, Volcano};
 use sw_script::playlist::Component;
 
-use super::{send_event, Peer, PeerState, Sessions};
+use super::{send_event, Peer, PeerId, PeerState, Sessions};
 use crate::config::ServerConfig;
 use sw_proto::{Event, Object, PoolItem, Transform};
 
-/// Callbacks run in one tick at most, beyond `onTick`; what is left waits
-/// for the next tick (an addon that spawns a vehicle in each
-/// `onVehicleSpawn` must not hold the tick up for ever).
-const CALLBACKS_PER_TICK: usize = 256;
+/// Callbacks run in one round at most; what is left waits for the next. The
+/// original's round has no end but the queue's, what is queued in it with it
+/// (`sub_140613750` line 1418, 1.15.33): 28 stock addons make 700 vehicles
+/// before the first tick. An addon that spawns a vehicle in each
+/// `onVehicleSpawn` hangs it, and must not hang this server.
+const CALLBACKS_PER_ROUND: usize = 1 << 16;
 
 type Callback = (&'static str, Vec<Arg>);
 
@@ -58,11 +60,34 @@ impl Waiting {
     }
 }
 
+/// The callbacks the original calls from inside a function of `server`, in
+/// every addon, before the function returns: `sub_1405F8140` (command),
+/// `sub_1405F8280` (killCharacter), `sub_14060A470` (clearOilSpill),
+/// `sub_1405FE580`, `sub_1405FE420`, `sub_140600110` (vehicles despawned),
+/// `sub_140600C40`, `sub_140600D70` (components spawned, their vehicles)
+/// and the disasters' spawns (1.15.33, all but the volcano's and the forest
+/// fire's seen on it). `onOilSpill` is not among them.
+const AT_ONCE: [&str; 13] = [
+    "onCustomCommand",
+    "onPlayerDie",
+    "onClearOilSpill",
+    "onVehicleDespawn",
+    "onSpawnAddonComponent",
+    "onVehicleSpawn",
+    "onGroupSpawn",
+    "onTornado",
+    "onMeteor",
+    "onTsunami",
+    "onWhirlpool",
+    "onVolcano",
+    "onForestFireSpawned",
+];
+
 /// Scene slot +656: sub_1405B0EC0 -> sub_140483230 (1.15.27).
 /// The two original grids are 256x256 at (0,0,0) and 96x96 at
 /// (200,80000,0); lookup chooses the grid from the query X.
 fn nearest_tile_transform(
-    tiles: impl IntoIterator<Item = (i32, i32, String)>,
+    tiles: &[(i32, i32, String)],
     at: [f64; 3],
     name: &str,
     range: f32,
@@ -78,7 +103,7 @@ fn nearest_tile_transform(
     let radius = ((f64::from(range) / 1000.0).abs() as i64).min(i64::from(i32::MAX));
     let (cx, cz) = (i64::from(cx), i64::from(cz));
     let mut best: Option<(f32, i32, i32)> = None;
-    for (x, z, tile_name) in tiles {
+    for &(x, z, ref tile_name) in tiles {
         let (ix, iz) = (i64::from(x), i64::from(z));
         if tile_name != name
             || x < min_x || x > max_x || z < min_z || z > max_z
@@ -107,38 +132,63 @@ fn nearest_tile_transform(
 /// of where it is going (an f32 squared distance), 100 m further along the
 /// line from that vehicle's place to the old place's other side - the
 /// direction from `old` to it, taken away. The sums are in each
-/// function's order.
-fn placed_matrix(at: Matrix, old: [f64; 3], id: u32, others: impl Iterator<Item = (u32, [f64; 3])>, space: bool, moving: bool, safe: bool) -> Matrix {
+/// function's order. `ahead` is how far the record is from its first
+/// body's rigid body, which one set and not yet loaded there is
+/// (v1.15.33 `sub_1405FCC70`, `sub_1405FD7C0`: `V+112` less the body's
+/// `+24` matrix's place): setting adds it, so that a second set of a
+/// loaded vehicle in a tick misses by it (seen on the original).
+fn placed_matrix(at: Matrix, old: [f64; 3], ahead: [f64; 3], others: impl Iterator<Item = [f64; 3]>, space: bool, moving: bool, safe: bool) -> Matrix {
+    let mut m = clamped_place(at, space);
+    if !moving {
+        (0..3).for_each(|k| m[12 + k] += ahead[k]);
+    }
+    if safe {
+        push_away(&mut m, old, others, moving);
+    }
+    m
+}
+
+/// How far a loaded vehicle's record is from its first body: not at all
+/// but between a set and the streamer's pass that lets it go
+/// ([`placed_matrix`]).
+fn record_ahead(world: &crate::world::World, vehicle_id: u32) -> [f64; 3] {
+    let vehicle = world.spawned().iter().find(|v| v.id == vehicle_id && !v.definition.bodies.is_empty());
+    let Some((vehicle, home)) = vehicle.and_then(|v| Some((v, v.streamed.home?))) else { return [0.0; 3] };
+    let body = vehicle.pose(0).0;
+    [0, 1, 2].map(|k| home.pos[k] - body[k])
+}
+
+/// The place of a matrix as the original keeps it without the space DLC.
+fn clamped_place(at: Matrix, space: bool) -> Matrix {
     let mut m = at;
     if !space {
         m[12] = m[12].max(-128_000.0).min(128_000.0);
         m[13] = m[13].max(-1000.0).min(10_000.0);
         m[14] = m[14].max(-128_000.0).min(128_000.0);
     }
-    if safe {
-        for (other, p) in others {
-            if other == id {
-                continue;
-            }
-            let (x, y, z) = (m[12], m[13], m[14]);
-            let near = if moving {
-                ((p[1] - y) * (p[1] - y) + (p[0] - x) * (p[0] - x)) + (p[2] - z) * (p[2] - z)
-            } else {
-                ((p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y)) + (p[2] - z) * (p[2] - z)
-            };
-            if (near as f32) >= 10_000.0 {
-                continue;
-            }
-            let d = [p[0] - old[0], p[1] - old[1], p[2] - old[2]];
-            let squared = if moving { (d[1] * d[1] + d[0] * d[0]) + d[2] * d[2] } else { (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2] };
-            let length = squared.sqrt();
-            let unit = if length <= 0.0 { [1.0, 0.0, 0.0] } else { [d[0] / length, d[1] / length, d[2] / length] };
-            m[12] = x - unit[0] * 100.0;
-            m[13] = y - unit[1] * 100.0;
-            m[14] = z - unit[2] * 100.0;
-        }
-    }
     m
+}
+
+/// The `Safe` part of [`placed_matrix`].
+fn push_away(m: &mut Matrix, old: [f64; 3], others: impl Iterator<Item = [f64; 3]>, moving: bool) {
+    for p in others {
+        let (x, y, z) = (m[12], m[13], m[14]);
+        let near = if moving {
+            ((p[1] - y) * (p[1] - y) + (p[0] - x) * (p[0] - x)) + (p[2] - z) * (p[2] - z)
+        } else {
+            ((p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y)) + (p[2] - z) * (p[2] - z)
+        };
+        if (near as f32) >= 10_000.0 {
+            continue;
+        }
+        let d = [p[0] - old[0], p[1] - old[1], p[2] - old[2]];
+        let squared = if moving { (d[1] * d[1] + d[0] * d[0]) + d[2] * d[2] } else { (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2] };
+        let length = squared.sqrt();
+        let unit = if length <= 0.0 { [1.0, 0.0, 0.0] } else { [d[0] / length, d[1] / length, d[2] / length] };
+        m[12] = x - unit[0] * 100.0;
+        m[13] = y - unit[1] * 100.0;
+        m[14] = z - unit[2] * 100.0;
+    }
 }
 
 /// The name of a peer-ring record whose join has not been accepted
@@ -160,6 +210,30 @@ fn ring_flags(p: &Peer) -> (bool, bool) {
     }
 }
 
+/// The server's own peer, the first of the ring.
+fn own_peer() -> Player {
+    Player { name: OWN_PEER.to_owned(), admin: true, auth: true, position: Some([0.0; 3]), ..Player::default() }
+}
+
+/// What addons see of a peer of the ring.
+fn player_of((peer_id, steam_id, peer): (PeerId, u64, Option<&Peer>)) -> Player {
+    let Some(p) = peer else {
+        return Player { peer_id, name: UNNAMED_CLIENT.to_owned(), steam_id, ..Player::default() };
+    };
+    let (admin, auth) = ring_flags(p);
+    Player {
+        peer_id,
+        name: String::from_utf8_lossy(&p.name).into_owned(),
+        steam_id,
+        admin,
+        auth,
+        object_id: p.character.as_ref().map(|c| c.id as u32),
+        // getPlayerPos (sub_1404A9110): peer +0x18, the place in the
+        // world the client last reported or the server put it.
+        position: p.world_at.or_else(|| p.character.as_ref().map(Object::position)),
+    }
+}
+
 /// The arguments of `onPlayerJoin`, `onPlayerLeave` and `onPlayerDie`:
 /// steam_id, name, peer_id, is_admin, is_auth (`sub_1404C3B40`).
 pub(super) fn player_args(p: &Peer) -> Vec<Arg> {
@@ -177,9 +251,32 @@ pub(super) fn player_args(p: &Peer) -> Vec<Arg> {
 pub struct AddonHost {
     addons: Addons,
     state: State,
+    /// A script runs: `addons` are with it ([`Sessions::with_addons`]).
+    lent: bool,
 }
 
 impl AddonHost {
+    /// The arid DLC is there from now on.
+    #[cfg(test)]
+    pub(super) fn with_arid_dlc(&mut self) {
+        self.state.dlc[1] = true;
+    }
+
+    /// The orders scripts gave an object (`obj+944..+984`).
+    pub(super) fn orders(&self, object: u32) -> AiRecord {
+        self.state.ai.get(&object).copied().unwrap_or_default()
+    }
+
+    /// The team `setAIVehicleTeam` gave a vehicle (`V+352`), 0 before.
+    pub(super) fn vehicle_team(&self, vehicle: u32) -> u32 {
+        self.state.vehicle_teams.get(&vehicle).copied().unwrap_or(0)
+    }
+
+    /// Its AI is in another state now (`obj+984`).
+    pub(super) fn set_ai_state(&mut self, object: u32, state: u32) {
+        self.state.ai.entry(object).or_default().state = state;
+    }
+
     /// The settings' `day_length` (`S+0`) changed: `getGameSettings` reads
     /// it for `day_length` and, as the original does (0x1404B7A89), for
     /// `night_length` too.
@@ -200,6 +297,9 @@ impl std::fmt::Debug for AddonHost {
 
 struct State {
     pending: Waiting,
+    /// What the original calls from inside a function of `server`, while a
+    /// script runs ([`AddonHost::lent`]).
+    called: Vec<Callback>,
     map_ids: i64,
     settings: Vec<(&'static str, Setting)>,
     dlc: [bool; 3],
@@ -217,6 +317,9 @@ struct State {
     own_join_in: u8,
     /// What the vehicle setters queued (the ring at `game+496`), in order.
     sets: Vec<QueuedSet>,
+    /// What [`Self::sets`] told the peers in the last tick, for the
+    /// server's own copy: its peer takes the events in the next one.
+    own_sets: Vec<(QueuedSet, bool)>,
     /// The `network_name` (`obj+1224`) of the objects addons spawned
     /// that have one (the display name of an object component).
     object_names: sw_core::hash::HashMap<u32, String>,
@@ -228,12 +331,18 @@ struct State {
     /// The last reply to each polled request ([`POLLED`]), by port and
     /// request: one that is the same again is not logged.
     polled: sw_core::hash::HashMap<(u32, Vec<u8>), Vec<u8>>,
-    /// The places `setCreatureMoveTarget` gave creatures (their AI's
-    /// `+984..+1000`), by object id; nothing walks there (the creatures'
-    /// AI is not ported).
-    creature_targets: sw_core::hash::HashMap<u32, [f64; 3]>,
     /// The teams `setAIVehicleTeam` gave vehicle records (`V+352`), by id.
     vehicle_teams: sw_core::hash::HashMap<u32, u32>,
+}
+
+/// What a playlist's environment locations have made so far
+/// (`sub_140545600`: two lists, not emptied between the places).
+#[derive(Default)]
+struct Fixed {
+    /// The zones: component id, place in [`State::zones`].
+    zones: Vec<(u32, usize)>,
+    /// The other components: id, type, the first vehicle's or the object's id.
+    others: Vec<(u32, i32, u32)>,
 }
 
 /// Requests an addon sends every few seconds (a server's manager asks
@@ -611,12 +720,13 @@ fn settings(cfg: &ServerConfig) -> Vec<(&'static str, Setting)> {
 }
 
 /// The records of the vehicles an addon's vehicle component spawns
-/// (`sub_1404D7C80` case 3, `sub_1405A3F60`): every one is the mission's
+/// (`sub_1404D7C80` case 3, `sub_1405A3F60`): every one is a `mission`'s
 /// (`+216`) and no player's (`+209`), with the component's editable (`+214`), invulnerable (`+215`)
 /// and show-on-map (`+208`) flags; only the first gets the component's
 /// tags (`+288`) and, when the component has one, the vehicle transponder
-/// (`V+328`, sending).
-fn component_records(component: &Component, count: usize) -> Vec<crate::vehicle::Record> {
+/// (`V+328`, sending). `server.spawnAddonVehicle` does the same but for
+/// `+216`, which it leaves 0 (`sub_1405F84D0` of v1.15.33).
+fn component_records(component: &Component, count: usize, mission: bool) -> Vec<crate::vehicle::Record> {
     let [_, editable, invulnerable, on_map, transponder, ..] = component.vehicle_flags;
     (0..count)
         .map(|k| crate::vehicle::Record {
@@ -624,7 +734,7 @@ fn component_records(component: &Component, count: usize) -> Vec<crate::vehicle:
             player_created: false,
             editable,
             invulnerable,
-            mission: true,
+            mission,
             render: true,
             tags_full: if k == 0 { component.name.clone() } else { String::new() },
             bounds: component.bounds,
@@ -787,24 +897,47 @@ fn creature_health_and_team(kind: u32, scale: f32) -> (f32, u32) {
     (health, team)
 }
 
+/// The block of an object of type `kind` as the constructor
+/// (`sub_140443120`) leaves it: a character of type 1
+/// (`constructed_character`), an animal of type 0 and a creature of type 28
+/// at scale 1, health 100; an empty item (`+192`), a bomb fixed to nothing
+/// (`+232`, `+236`, `+240` -1), a drill of 1 segment (`+276`). A
+/// cartridge's type (`+224`) is left as the heap had it: 0 here.
+fn constructed_body(kind: u32) -> sw_proto::object::Body {
+    use sw_proto::object::{kind as k, Body, Bomb, Item, Vitals};
+    match kind {
+        k::LOOT => Body::Loot { loot_type: 0 },
+        k::CHARACTER => Body::Character { vitals: Vitals::default(), character: constructed_character() },
+        k::ANIMAL => Body::Animal { vitals: Vitals::default(), animal_type: 0, scale: 1.0, is_perch: false },
+        k::CREATURE => Body::Creature { vitals: Vitals::default(), creature_type: 28, scale: 1.0 },
+        k::ITEM => Body::Item(Item::EMPTY),
+        k::BOMB => Body::Bomb {
+            item: Item::EMPTY,
+            bomb: Bomb { vehicle_id: -1, body_id: -1, unique_id: -1, body_offset: [0.0; 3], component: false, component_voxel: [0; 3] },
+        },
+        k::DRILL => Body::Drill { segments: 1 },
+        k::CARTRIDGE => Body::Cartridge { cartridge_type: 0, spent: false },
+        other => Body::Other(other),
+    }
+}
+
 /// The object an addon's component of type 1 (object), 4 (flare), 5
 /// (fire) or 6 (loot) is (`sub_1404D7C80`: `sub_140452B50` with the
 /// object type `dynamic_object_type`, 57, 58 or 24); every one is the
-/// mission's (`+1416`) and has the component's bounds (`+1424`). `None`
-/// for an object type whose own block this server does not make.
+/// mission's (`+1416`) and has the component's bounds (`+1424`).
 fn component_object(id: i32, component: &Component, at: Matrix) -> Option<Object> {
-    use sw_proto::object::{kind, Body};
-    let body = match component.kind {
-        1 => match component.dynamic_object_type as u32 {
-            kind::LOOT => Body::Loot { loot_type: 0 },
-            kind::CHARACTER | kind::ANIMAL | kind::CARTRIDGE | kind::ITEM | kind::BOMB | kind::CREATURE | kind::DRILL => return None,
-            other => Body::Other(other),
-        },
+    use sw_proto::object::Body;
+    let mut body = match component.kind {
+        1 => constructed_body(component.dynamic_object_type as u32),
         4 => Body::Other(57),
         5 => Body::Other(58),
         6 => Body::Loot { loot_type: component.loot_type as u32 },
         _ => return None,
     };
+    // `+1224`, a character's name for the clients too.
+    if let Body::Character { character, .. } = &mut body {
+        character.network_name = component.display_name.as_bytes().to_vec();
+    }
     let mut object = Object::new(id, body, at);
     object.is_mission = true;
     object.bounds = component.bounds.map(|v| v as f32);
@@ -838,32 +971,19 @@ impl Sessions {
     }
 
     /// The vehicles of an addon's vehicle component, from its file, at
-    /// `at`, with the component's records (`component_records`): their
-    /// ids and group, or `None` when the file does not load.
-    fn spawn_component_vehicles(&mut self, addon: usize, component: &Component, file: &Path, at: Matrix) -> Option<(Vec<u32>, u32)> {
-        let text = match std::fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(e) => {
-                self.info(format!("addon {addon}: vehicle component {}: {}: {e}", component.id, file.display()));
-                return None;
-            }
-        };
-        let mut definitions = match crate::vehicle::Definition::cut(&text, self.catalog.as_mut()) {
+    /// `at`, with the component's records (`component_records`, `mission`
+    /// their `V+216`): their ids and group, or `None` when the file does
+    /// not load.
+    fn spawn_component_vehicles(&mut self, addon: usize, component: &Component, file: &Path, at: Matrix, mission: bool) -> Option<(Vec<u32>, u32)> {
+        // `V+210 = vehicle_is_static` of the first vehicle.
+        let definitions = match self.component_files.read(file, component.vehicle_flags[0], self.catalog.as_mut()) {
             Ok(definitions) => definitions,
             Err(e) => {
-                self.info(format!("addon {addon}: vehicle component {}: {}: {e}", component.id, file.display()));
+                self.info(format!("addon {addon}: vehicle component {}: {e}", component.id));
                 return None;
             }
         };
-        // `V+210 = vehicle_is_static` of the first vehicle; its container
-        // is static, and `G.structure or V.is_static` (`sub_1404DFCE0`).
-        // UNVERIFIED here: the definition was weighed and assembled with
-        // the file's own `is_static`.
-        if let Some(first) = definitions.first_mut() {
-            first.is_static = component.vehicle_flags[0];
-            first.structure |= first.is_static;
-        }
-        let records = component_records(component, definitions.len());
+        let records = component_records(component, definitions.len(), mission);
         let name = file.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let ids = self.spawn_vehicles_with(&name, definitions, transform_of(&at), &records)?;
         let group = self.world.as_ref()?.record(ids[0]).map_or(ids[0], |v| v.group_id);
@@ -875,6 +995,8 @@ impl Sessions {
     /// Playlists without a script are left out. Returns how many addons
     /// there are.
     pub fn load_playlists(&mut self, cfg: &ServerConfig, server_dir: &Path) -> usize {
+        // No tick waits yet: what their `onCreate` spawns is read with helpers.
+        let _reading = sw_core::par::reading();
         let list = self.read_playlists(cfg, server_dir);
         self.set_playlists(cfg, list)
     }
@@ -886,12 +1008,7 @@ impl Sessions {
     /// calls at once are the old scripts' still, those it queues itself the
     /// new ones' ([`Waiting`]).
     pub fn reload_playlists(&mut self, cfg: &ServerConfig, server_dir: &Path) -> usize {
-        for _ in 0..CALLBACKS_PER_TICK {
-            let Some(pending) = self.addons.as_mut().map(|h| &mut h.state.pending) else { return 0 };
-            let Some((callback, args)) = pending.at_once.pop_front() else { break };
-            let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
-            self.addon_notes(notes);
-        }
+        self.drain_told();
         let Some(saved) = self.addons.as_ref().map(|h| h.addons.savedata()) else { return 0 };
         self.stop_addons();
         let list = self.read_playlists(cfg, server_dir);
@@ -911,15 +1028,19 @@ impl Sessions {
     /// that has none yet (with `new`), calls the addons' `onCreate` and
     /// makes the path graph, in this order (`sub_140613030`, 1.15.33; seen
     /// on it: a text finds no zone, `onCreate` all of them and no graph).
-    /// Returns how many addons there are.
-    fn run_loaded(&mut self, is_world_create: bool, new: Option<&ServerConfig>) -> usize {
+    /// Returns how many addons there are. `new` has whether the zones and
+    /// the path nodes of those locations are there already.
+    fn run_loaded(&mut self, is_world_create: bool, new: Option<(&ServerConfig, bool)>) -> usize {
         let notes = self.with_addons(|addons, game| addons.run_texts(game));
         self.addon_notes(notes);
-        if let Some(cfg) = new {
-            self.environment(cfg);
+        if let Some((cfg, zones_there)) = new {
+            self.environment(cfg, zones_there);
         }
         let notes = self.with_addons(|addons, game| addons.create(game, is_world_create));
         self.addon_notes(notes);
+        if is_world_create {
+            self.drain_addon_events();
+        }
         self.make_paths();
         let host = self.addons.as_ref().map(|h| (&h.addons, h.state.zones.len()));
         let (count, off, zones) = host.map_or((0, 0, 0), |(a, z)| (a.len(), a.list().iter().filter(|a| a.off().is_some()).count(), z));
@@ -968,18 +1089,30 @@ impl Sessions {
         let mut addons = Addons::new();
         // A saved world's zones and path nodes are the save's, and its
         // environment locations are not spawned again (`sub_140613030`); a
-        // save of before they were kept has none, and they are made anew.
+        // save of before they were kept has none, and they are made anew;
+        // one of before their vehicles and objects were made gets those.
         let kept = self.addon_world.take();
-        let new = kept.is_none().then_some(cfg);
-        if let Some(kept) = &kept {
-            self.info(format!("addons: {} zone(s) and {} path node(s) as saved; environment locations are only made in a new world", kept.zones.len(), kept.nodes.len()));
+        let new = match &kept {
+            None => Some((cfg, false)),
+            Some(kept) => kept.bare.then_some((cfg, true)),
+        };
+        if new.is_some() {
+            let (vehicles, objects) = self.world.as_mut().map_or((0, 0), |w| w.drop_addon_made());
+            if vehicles + objects > 0 {
+                self.info(format!("addons: {vehicles} vehicle(s) and {objects} object(s) the recorded world's addons had made are left out: the addons make theirs anew"));
+            }
         }
-        let crate::save::AddonWorld { map_ids, zones, nodes, .. } = kept.unwrap_or_default();
+        if let Some(kept) = &kept {
+            let rest = if kept.bare { "the rest of the environment locations is made now" } else { "environment locations are only made in a new world" };
+            self.info(format!("addons: {} zone(s) and {} path node(s) as saved; {rest}", kept.zones.len(), kept.nodes.len()));
+        }
+        let crate::save::AddonWorld { map_ids, zones, nodes, object_names, .. } = kept.unwrap_or_default();
         for (info, source) in list {
             addons.add_playlist(info, &source);
         }
         let state = State {
             pending: Waiting::default(),
+            called: Vec::new(),
             map_ids,
             settings: settings(cfg),
             dlc: [cfg.dlc_weapons, cfg.dlc_arid, cfg.dlc_space],
@@ -990,11 +1123,11 @@ impl Sessions {
             volcanoes_found: false,
             own_join_in: 3,
             sets: Vec::new(),
-            object_names: sw_core::hash::HashMap::default(),
+            own_sets: Vec::new(),
+            object_names: object_names.into_iter().collect(),
             ai: sw_core::hash::HashMap::default(),
             http: crate::http::Requests::default(),
             polled: sw_core::hash::HashMap::default(),
-            creature_targets: sw_core::hash::HashMap::default(),
             vehicle_teams: sw_core::hash::HashMap::default(),
         };
         self.access_lists = (cfg.admins.clone(), cfg.authorized.clone());
@@ -1006,42 +1139,127 @@ impl Sessions {
             Some(saved) => addons.set_saved(saved),
             None => addons.number_as_new(),
         }
-        self.addons = Some(Box::new(AddonHost { addons, state }));
+        self.addons = Some(Box::new(AddonHost { addons, state, lent: false }));
         self.run_loaded(is_world_create, new)
     }
 
     /// Spawns the environment locations of the addons' playlists
-    /// (`sub_1405446B0`, 1.15.33). Of each component every addon is told at
-    /// once, `onSpawnAddonComponent` with the id 0 of what is no object
-    /// (`sub_14052C080`).
-    fn environment(&mut self, cfg: &ServerConfig) {
+    /// (`sub_1405446B0`, `sub_140545600`, 1.15.33): the places of a
+    /// playlist's locations first, then place after place their components
+    /// in the playlist's order (`sub_14052C080`), of the types 1 to 6 and 8
+    /// to 12 (12 only with the arid DLC). Of each every addon is told at
+    /// once. When a place is done, its zones, fires and buttons that name a
+    /// parent are fixed to it ([`Fixed`]). With `zones_there` the zones and
+    /// the path nodes are an older save's, and only the rest is made.
+    fn environment(&mut self, cfg: &ServerConfig, zones_there: bool) {
         let Some(host) = &self.addons else { return };
-        let mut made = crate::playlist::Environment::default();
-        let mut seed = self.host_seed;
+        let addons: Vec<(AddonInfo, usize)> = host.addons.list().iter().filter(|a| a.info.locations.iter().any(|l| l.env_mod)).map(|a| (a.info.clone(), a.place())).collect();
         let tiles = self.world.as_ref().map_or_else(Vec::new, |w| w.tiles());
-        let mut left = Vec::new();
-        for addon in host.addons.list() {
-            let floor = |x: f64, z: f64| self.world.as_ref().and_then(|w| w.sea_floor_height_at(x, z));
-            made.spawn(&addon.info, addon.place(), &tiles, [cfg.dlc_arid, cfg.dlc_space], &floor, &mut || rand(&mut seed));
-            if made.left > 0 {
-                left.push((addon.info.name.clone(), made.left));
+        let mut nodes = Vec::new();
+        for (info, place) in addons {
+            let mut seed = self.host_seed;
+            let placed = crate::playlist::placements(&info, &tiles, [cfg.dlc_arid, cfg.dlc_space], &mut || rand(&mut seed));
+            self.host_seed = seed;
+            let mut made = Fixed::default();
+            for (location, at) in placed {
+                let location = &info.locations[location];
+                let frame = sw_script::addon::translation(at);
+                for component in &location.components {
+                    if !matches!(component.kind, 1..=6 | 8..=12) || (component.kind == 12 && !cfg.dlc_arid) {
+                        continue;
+                    }
+                    let to = sw_script::addon::multiply(&frame, &component.transform_f64());
+                    let at = component.placed(to, |x, z| self.world.as_ref().and_then(|w| w.sea_floor_height_at(x, z)));
+                    if component.kind == 10 && zones_there {
+                        let here = |z: &sw_script::playlist::Zone| z.component_id == component.id && (12..15).all(|k| (z.transform[k] - at[k]).abs() < 0.01);
+                        if let Some(zone) = self.addons.as_ref().and_then(|h| h.state.zones.iter().position(here)) {
+                            made.zones.push((component.id, zone));
+                        }
+                        continue;
+                    }
+                    let vehicle_file = sw_script::addon::vehicle_file(&info, component);
+                    let zone = self.addons.as_ref().map_or(0, |h| h.state.zones.len());
+                    let spawn = ComponentSpawn { addon: place, component, at, vehicle_file, parent_vehicle: 0 };
+                    if let Some(spawned) = (Game { s: self }).spawn_component(&spawn) {
+                        if component.kind == 10 {
+                            made.zones.push((component.id, zone));
+                        } else {
+                            made.others.push((component.id, component.kind, spawned.id));
+                        }
+                    }
+                    self.drain_told();
+                }
+                nodes.extend(crate::playlist::path_nodes(location, &frame, nodes.len() as u32));
+                for component in &location.components {
+                    self.fix_component(component, &made);
+                }
             }
         }
-        self.host_seed = seed;
-        for (name, left) in left {
-            self.info(format!("addon {name:?}: {left} component(s) of its environment locations are not spawned (only their zones and path nodes are)"));
+        if let Some(host) = self.addons.as_mut().filter(|_| !zones_there) {
+            host.state.nodes = Arc::new(nodes);
         }
-        if let Some(host) = &mut self.addons {
-            host.state.nodes = Arc::new(made.nodes);
+    }
+
+    /// Fixes a component of an environment location to the vehicle its
+    /// `vehicle_parent_id` names (the end of `sub_140545600`: types 0, 5, 7
+    /// and 10). Both are looked up by their ids among everything made of the
+    /// playlist so far, the first found taken: of a location with several
+    /// places only the first place's zone is fixed, to the first place's
+    /// vehicle.
+    fn fix_component(&mut self, component: &Component, made: &Fixed) {
+        if component.vehicle_parent_id == 0 || !matches!(component.kind, 0 | 5 | 7 | 10) {
+            return;
         }
-        let mut zones = made.zones.into_iter();
-        for (kind, name, place) in made.told {
-            if let (10, Some(host)) = (kind, &mut self.addons) {
-                Arc::make_mut(&mut host.state.zones).extend(zones.next());
+        let Some(&(_, _, vehicle)) = made.others.iter().find(|m| m.0 == component.vehicle_parent_id) else { return };
+        if component.kind == 10 {
+            let Some(&(_, zone)) = made.zones.iter().find(|m| m.0 == component.id) else { return };
+            if let Some(zone) = self.addons.as_mut().and_then(|h| Arc::make_mut(&mut h.state.zones).get_mut(zone)) {
+                zone.parent_vehicle_id = vehicle;
             }
-            let args = [Arg::Int(0), Arg::Text(name), Arg::Text(sw_script::playlist::component_type_name(kind).to_owned()), Arg::Int(place as i64)];
-            let notes = self.with_addons(|addons, game| addons.fire(game, "onSpawnAddonComponent", &args));
-            self.addon_notes(notes);
+        } else if let Some(&(_, 5, fire)) = made.others.iter().find(|m| m.0 == component.id) {
+            Game { s: self }.fix_to_vehicle(component.id, 5, fire, vehicle);
+        }
+    }
+
+    /// Where a zone is now (`sub_14052D830` of 1.15.33): one fixed to a
+    /// vehicle goes with it, by the middle of the vehicle's box when its
+    /// bodies are there; when the vehicle is gone it stays where it was
+    /// last looked at.
+    pub(crate) fn look_at_zone(&mut self, index: usize) -> Option<&sw_script::playlist::Zone> {
+        let parent = self.addons.as_ref()?.state.zones.get(index)?.parent_vehicle_id;
+        let loaded = parent != 0 && self.world.as_ref().is_some_and(|w| w.spawned().iter().any(|v| v.id == parent));
+        let zones = &mut self.addons.as_mut()?.state.zones;
+        let zone = zones.get(index)?;
+        if parent != 0 {
+            if let Some(vehicle) = self.world.as_ref().and_then(|w| w.record(parent)) {
+                let mut at = vehicle.frame();
+                if let Some(middle) = vehicle.middle().filter(|_| loaded) {
+                    let from = crate::vehicle::rotate(at.rot, middle);
+                    at.pos = [0, 1, 2].map(|k| at.pos[k] + from[k]);
+                }
+                let place = sw_script::addon::multiply(&matrix_of(&at), &zone.parent_transform.map(f64::from));
+                if place != zone.transform {
+                    Arc::make_mut(zones)[index].transform = place;
+                }
+            }
+        }
+        zones.get(index)
+    }
+
+    /// The addons' zones on the map: every 60 ticks each player is told of
+    /// those with `show_zone_on_map` that are new or stand elsewhere (event
+    /// 140, `sub_140538AF0` of 1.15.33). None is ever taken off: nothing
+    /// sets the flag its event 161 waits for (`zone+144`).
+    pub(crate) fn sync_map_zones(&mut self) {
+        let Some(host) = &self.addons else { return };
+        let shown: Vec<usize> = host.state.zones.iter().enumerate().filter(|(_, z)| z.show_on_map).map(|(k, _)| k).collect();
+        for index in shown {
+            let Some(zone) = self.look_at_zone(index) else { continue };
+            let position = [zone.transform[12], zone.transform[13], zone.transform[14]];
+            let tagged = |tag: &str| zone.tags.iter().any(|t| t == tag);
+            let kind = if tagged("type=cargo_terminal") { 2 } else { u32::from(tagged("hospital")) };
+            let event = sw_proto::Event::UpdateMapAddonZone { position, name: zone.name.clone().into_bytes(), zone: index as u32, kind };
+            self.tell_map_zone(index as u32, position, &event);
         }
     }
 
@@ -1068,7 +1286,9 @@ impl Sessions {
         let Some(host) = &self.addons else {
             return self.addon_world.clone().map(|kept| crate::save::AddonWorld { vehicles, ..kept });
         };
-        Some(crate::save::AddonWorld { map_ids: host.state.map_ids, zones: host.state.zones.clone(), nodes: host.state.nodes.clone(), vehicles })
+        let mut object_names: Vec<(u32, String)> = host.state.object_names.iter().map(|(id, name)| (*id, name.clone())).collect();
+        object_names.sort_unstable();
+        Some(crate::save::AddonWorld { map_ids: host.state.map_ids, zones: host.state.zones.clone(), nodes: host.state.nodes.clone(), vehicles, object_names, bare: false })
     }
 
     /// The addons' `g_savedata` of a saved world: the addons loaded next
@@ -1143,16 +1363,22 @@ impl Sessions {
         }
     }
 
-    /// Whether a running addon has `callback`.
+    /// Whether a running addon has `callback`. While a script runs, which
+    /// holds the addons, any may.
     pub(super) fn addons_handle(&self, callback: &str) -> bool {
-        self.addons.as_ref().is_some_and(|h| h.addons.handles(callback))
+        self.addons.as_ref().is_some_and(|h| h.lent || h.addons.handles(callback))
     }
 
     /// Notes a callback for the addons, one the original calls at once
-    /// ([`Waiting`]).
+    /// ([`Waiting`]): what a function of `server` brings about is called
+    /// before that function returns ([`Host::take_called`]).
     pub(super) fn addon_event(&mut self, callback: &'static str, args: Vec<Arg>) {
         if let Some(host) = &mut self.addons {
-            host.state.pending.at_once.push_back((callback, args));
+            if host.lent && AT_ONCE.contains(&callback) {
+                host.state.called.push((callback, args));
+            } else {
+                host.state.pending.at_once.push_back((callback, args));
+            }
         }
     }
 
@@ -1161,6 +1387,30 @@ impl Sessions {
         if let Some(host) = &mut self.addons {
             host.state.pending.queued.push_back((callback, args));
         }
+    }
+
+    /// Tells the addons now, after what waits that the original has told
+    /// by now too: what they look at is still there.
+    fn addon_told_now(&mut self, callback: &'static str, args: Vec<Arg>) {
+        self.drain_told();
+        let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
+        self.addon_notes(notes);
+    }
+
+    /// Calls the callbacks waiting that the original does not queue.
+    fn drain_told(&mut self) {
+        for _ in 0..CALLBACKS_PER_ROUND {
+            let Some(pending) = self.addons.as_mut().map(|h| &mut h.state.pending) else { return };
+            let Some((callback, args)) = pending.at_once.pop_front() else { return };
+            let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
+            self.addon_notes(notes);
+        }
+    }
+
+    /// `onVehicleDespawn(vehicle_id, peer_id)` (`sub_14052FF40`, 1.15.33):
+    /// called while the vehicle is still there.
+    pub(super) fn addon_vehicle_goes(&mut self, vehicle_id: u32, by: i64) {
+        self.addon_told_now("onVehicleDespawn", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(by)]);
     }
 
     /// `onPlayerJoin` or `onPlayerLeave` of a player:
@@ -1184,20 +1434,30 @@ impl Sessions {
 
     /// `onPlayerSit` / `onPlayerUnsit` of the player whose character it is,
     /// then `onCharacterSit` / `onCharacterUnsit` of the character, each
-    /// `(id, vehicle_id, seat_name)`: `sub_1405E2C30` and `sub_1405E29E0`
-    /// give the seat's name as "" (`String1`), and the player callback only
-    /// for a character of a player (`entity+648 == 0`). Characters here are
-    /// all players' (those left by players who went are not: no peer).
-    pub(super) fn addon_seat(&mut self, character: u32, vehicle_id: u32, sits: bool) {
+    /// `(id, vehicle_id, seat_name)`: the seat's custom name, "" without
+    /// one (the original server v1.15.33 said `onCharacterSit 2209 9
+    /// Captain`), and the player callback only for a character of a player
+    /// (`entity+648 == 0`).
+    pub(super) fn addon_seat(&mut self, character: u32, place: &crate::seat::SeatPlace, sits: bool) {
         if self.addons.is_none() {
             return;
         }
         let peer = self.peers.iter().find(|p| p.character.as_ref().is_some_and(|c| c.id as u32 == character)).map(|p| p.peer_id);
         let (player, other) = if sits { ("onPlayerSit", "onCharacterSit") } else { ("onPlayerUnsit", "onCharacterUnsit") };
+        let vehicle = self.world.as_ref().and_then(|w| w.record(place.vehicle));
+        let parts = vehicle.and_then(|v| v.definition.component_plans.get(place.body as usize));
+        let name = parts.and_then(|c| c.iter().find(|p| p.position == place.voxel)).and_then(|p| p.custom_name.as_deref()).unwrap_or("").to_owned();
+        let vehicle_id = i64::from(place.vehicle);
         if let Some(peer) = peer {
-            self.addon_event(player, vec![Arg::Int(i64::from(peer)), Arg::Int(i64::from(vehicle_id)), Arg::Text(String::new())]);
+            self.addon_event(player, vec![Arg::Int(i64::from(peer)), Arg::Int(vehicle_id), Arg::Text(name.clone())]);
         }
-        self.addon_event(other, vec![Arg::Int(i64::from(character)), Arg::Int(i64::from(vehicle_id)), Arg::Text(String::new())]);
+        // Of a creature that alone (`sub_14052F6D0`, `sub_14052F790`).
+        let other = match self.object_ref(character).map(|o| &o.body) {
+            Some(sw_proto::object::Body::Creature { .. }) if sits => "onCreatureSit",
+            Some(sw_proto::object::Body::Creature { .. }) => "onCreatureUnsit",
+            _ => other,
+        };
+        self.addon_event(other, vec![Arg::Int(i64::from(character)), Arg::Int(vehicle_id), Arg::Text(name)]);
     }
 
     /// A chat line that is no command: `onChatMessage(peer_id, name, text)`.
@@ -1322,6 +1582,7 @@ impl Sessions {
             return;
         }
         self.own_peer_joins();
+        self.take_own_sets();
         self.drain_addon_events();
         let players = self.peer_ring().count();
         let rate = i64::from(self.clock_went);
@@ -1351,8 +1612,41 @@ impl Sessions {
             self.addon_notes(notes);
         }
         self.vehicle_sets();
-        self.drain_addon_events();
+        // What was queued in this round waits for the next one.
+        self.drain_told();
         self.addon_logs();
+    }
+
+    /// Whether an object there is has its entity (`obj+144`).
+    fn object_loaded(&self, id: u32) -> bool {
+        self.streamer.away.get(id).is_none() && !self.streamer.loading.iter().flat_map(|p| &p.objects).any(|o| o.id as u32 == id)
+    }
+
+    /// Events 100 and 101 on the server's own copies, which its own peer
+    /// takes in at the start of the next tick
+    /// ([`Sessions::host_requests`]): `sub_14064D070`, the health 0, a
+    /// loaded character's bodies let fall; `sub_14064D1C0`, only for a
+    /// loaded one.
+    pub(super) fn killed_or_revived(&mut self, id: u32, killed: bool) {
+        if !killed {
+            // An NPC or a creature, else a player's character.
+            let loaded = self.object_loaded(id) && !self.npc_recovered(id, 10.0, true);
+            if let Some(object) = self.object_mut(id).filter(|_| loaded) {
+                crate::character::recover(object, 10.0, true);
+            }
+            return;
+        }
+        self.animal_killed(id);
+        if self.npc_killed(id) {
+            return;
+        }
+        if let Some(object) = self.object_mut(id) {
+            crate::character::kill(object);
+        }
+        self.let_go_of_all(id);
+        if let Some(physics) = self.physics.as_mut() {
+            physics.kill_character(self.world.as_ref().map_or(&[][..], |w| w.spawned()), id);
+        }
     }
 
     /// What the addons said for the log this tick (`debug.log`,
@@ -1419,12 +1713,9 @@ impl Sessions {
         }
     }
 
-    /// One record applied (vt+848, +864, +880, +896, +912, +928 of the
-    /// game: `sub_1405B41D0`, `sub_1405B4630`, `sub_1405B4A10`,
-    /// `sub_1405B5000`, `sub_1405B4D20`, `sub_1405B52C0`): the component
-    /// looked up by its voxel, an event to every peer, which the server's
-    /// own copy takes as a client takes it.
-    fn apply_set(&mut self, record: &QueuedSet, pressed: bool) {
+    /// The list of a vehicle its record's component is in, and the
+    /// component's body and index there.
+    fn set_target(&mut self, record: &QueuedSet) -> Option<(&mut crate::vehicle::Vehicle, u32, usize)> {
         let list = match record.set {
             VehicleSet::Press | VehicleSet::Keypad(..) => Listed::Button,
             VehicleSet::Tank(..) => Listed::Water,
@@ -1432,23 +1723,29 @@ impl Sessions {
             VehicleSet::Hopper(..) => Listed::Steam,
             VehicleSet::Weapon(_) => Listed::Weapon,
         };
-        let (Some(world), Some(catalog)) = (self.world.as_mut(), self.catalog.as_mut()) else { return };
-        let Some(vehicle) = world.spawned_mut().iter_mut().find(|v| v.id == record.vehicle) else { return };
-        let Some((body, index)) = find_listed(catalog, &vehicle.definition, list, &ComponentKey::Voxel(record.voxel)) else { return };
+        let vehicle = self.world.as_mut()?.spawned_mut().iter_mut().find(|v| v.id == record.vehicle)?;
+        let (body, index) = find_listed(self.catalog.as_mut()?, &vehicle.definition, list, &ComponentKey::Voxel(record.voxel))?;
+        Some((vehicle, body, index))
+    }
+
+    /// One record applied (vt+848, +864, +880, +896, +912, +928 of the
+    /// game: `sub_140608730`, `sub_140608B90`, `sub_1405B4A10`,
+    /// `sub_1405B5000`, `sub_1405B4D20`, `sub_1405B52C0`): the component
+    /// looked up by its voxel, an event to every peer, which the server's
+    /// own copy takes as a client takes it ([`Self::take_own_sets`]).
+    fn apply_set(&mut self, record: &QueuedSet, pressed: bool) {
+        let Some((vehicle, body, index)) = self.set_target(record) else { return };
         let voxel = record.voxel;
+        let mut b = set_event_head(record.vehicle, body, voxel);
         let mut items = Vec::new();
         match record.set {
             // Event 26 `use_vehicle_button`: pressed, the point 0, not
             // letting go of everything.
             VehicleSet::Press => {
-                let mut b = set_event_head(record.vehicle, body, voxel);
                 b.push(u8::from(pressed));
                 b.extend_from_slice(&[0; 12]);
                 b.push(0);
                 items.push(PoolItem { type_id: 26, body: b });
-                if let Some(logic) = vehicle.logic.as_mut() {
-                    logic.press_on(body, voxel, [0.0; 3], pressed, false);
-                }
             }
             // Event 27 `set_vehicle_button_float_input` (`sub_14015DC20`)
             // for a lever or keypad (`button_type` 4 to 6) whose values are
@@ -1464,39 +1761,75 @@ impl Sessions {
                 if !(4..=6).contains(&button.kind) || (button.output_float == value && button.output_float_2 == value2) {
                     return;
                 }
-                let mut told = vec![(value, 0u32)];
-                if button.kind == 6 {
-                    told.push((value2, 1));
-                }
-                for (v, which) in told {
-                    let mut b = set_event_head(record.vehicle, body, voxel);
+                for (v, which) in [(value, 0u32), (value2, 1)].into_iter().take(if button.kind == 6 { 2 } else { 1 }) {
+                    let mut b = b.clone();
                     b.extend_from_slice(&v.to_le_bytes());
                     b.extend_from_slice(&which.to_le_bytes());
                     items.push(PoolItem { type_id: 27, body: b });
-                    if let Some(logic) = vehicle.logic.as_mut() {
-                        logic.set_float_input_on(body, voxel, v, which);
-                    }
                 }
             }
             // Event 28 `set_vehicle_tank_level` (`sub_14015DD10`): the
             // litres times 0.1, the fluid (`sub_1405F51F0` applies it).
             VehicleSet::Tank(amount, kind) => {
-                let level = amount * 0.1;
-                let mut b = set_event_head(record.vehicle, body, voxel);
-                b.extend_from_slice(&level.to_le_bytes());
+                b.extend_from_slice(&(amount * 0.1).to_le_bytes());
                 b.extend_from_slice(&kind.to_le_bytes());
                 items.push(PoolItem { type_id: 28, body: b });
-                if let Some(logic) = vehicle.logic.as_mut() {
-                    logic.drive_mut().fluids.set_tank_level(body, index as u32, level, kind);
-                }
             }
-            // Event 30 `set_vehicle_battery_level`: `sub_1405F5700` writes
-            // the charge of a battery (`electric_type` 2) as it is.
+            // Event 30 `set_vehicle_battery_level`.
             VehicleSet::Battery(charge) => {
-                let mut b = set_event_head(record.vehicle, body, voxel);
                 b.extend_from_slice(&charge.to_le_bytes());
                 items.push(PoolItem { type_id: 30, body: b });
-                if let Some(logic) = vehicle.logic.as_mut() {
+            }
+            // Event 29 `set_vehicle_hopper_level`: the amount cut to a
+            // whole number (`cvttss2si`).
+            VehicleSet::Hopper(amount, kind) => {
+                let event = Event::SetVehicleHopperLevel { word_10: 0xFFFF, vehicle_id: record.vehicle, body_index: body, voxel, level: amount as i32 as f32, item_kind: kind };
+                items.extend(event.to_item());
+            }
+            // Event 31 `set_vehicle_gun`: the count cut to a whole number.
+            VehicleSet::Weapon(amount) => {
+                b.extend_from_slice(&(amount as i32).to_le_bytes());
+                items.push(PoolItem { type_id: 31, body: b });
+            }
+        }
+        if let Some(host) = self.addons.as_mut() {
+            host.state.own_sets.push((*record, pressed));
+        }
+        for item in items {
+            self.tell_everyone_item(&item);
+        }
+    }
+
+    /// The last tick's records on the server's own copies: a button
+    /// pressed in one `onTick` is not yet on in the next (its logic runs
+    /// after it), a tank is filled.
+    fn take_own_sets(&mut self) {
+        let sets = self.addons.as_mut().map_or_else(Vec::new, |h| std::mem::take(&mut h.state.own_sets));
+        for (record, pressed) in sets {
+            let Some((vehicle, body, index)) = self.set_target(&record) else { continue };
+            let voxel = record.voxel;
+            if let VehicleSet::Weapon(amount) = record.set {
+                vehicle.set_ammo(body, index as u32, amount as i32);
+                continue;
+            }
+            let Some(logic) = vehicle.logic.as_mut() else { continue };
+            match record.set {
+                VehicleSet::Press => {
+                    logic.press_on(body, voxel, [0.0; 3], pressed, false);
+                }
+                VehicleSet::Keypad(value, value2) => {
+                    logic.set_float_input_on(body, voxel, value, 0);
+                    let two = logic.parts().iter().any(|p| p.body == body && p.component as usize == index && matches!(p.kind, sw_core::logic::Kind::Button(b) if b.kind == 6));
+                    if two {
+                        logic.set_float_input_on(body, voxel, value2, 1);
+                    }
+                }
+                VehicleSet::Tank(amount, kind) => {
+                    logic.drive_mut().fluids.set_tank_level(body, index as u32, amount * 0.1, kind);
+                }
+                // `sub_1405F5700` writes the charge of a battery
+                // (`electric_type` 2) as it is.
+                VehicleSet::Battery(charge) => {
                     let cell = logic.parts().iter().find(|p| p.body == body && p.component as usize == index).and_then(|p| match p.kind {
                         sw_core::logic::Kind::Cell { cell } => Some(cell),
                         _ => None,
@@ -1508,35 +1841,14 @@ impl Sessions {
                         }
                     }
                 }
+                VehicleSet::Hopper(amount, kind) => logic.steam_mut().apply_level(body, voxel, amount as i32, kind),
+                VehicleSet::Weapon(_) => {}
             }
-            // Event 29 `set_vehicle_hopper_level`: the amount cut to a
-            // whole number (`cvttss2si`).
-            VehicleSet::Hopper(amount, kind) => {
-                let level = amount as i32;
-                let event = Event::SetVehicleHopperLevel { word_10: 0xFFFF, vehicle_id: record.vehicle, body_index: body, voxel, level: level as f32, item_kind: kind };
-                if let Ok(item) = event.to_item() {
-                    items.push(item);
-                }
-                if let Some(logic) = vehicle.logic.as_mut() {
-                    logic.steam_mut().apply_level(body, voxel, level, kind);
-                }
-            }
-            // Event 31 `set_vehicle_gun`: the count cut to a whole number.
-            VehicleSet::Weapon(amount) => {
-                let ammo = amount as i32;
-                let mut b = set_event_head(record.vehicle, body, voxel);
-                b.extend_from_slice(&ammo.to_le_bytes());
-                items.push(PoolItem { type_id: 31, body: b });
-                vehicle.set_ammo(body, index as u32, ammo);
-            }
-        }
-        for item in items {
-            self.tell_everyone_item(&item);
         }
     }
 
     fn drain_addon_events(&mut self) {
-        for _ in 0..CALLBACKS_PER_TICK {
+        for _ in 0..CALLBACKS_PER_ROUND {
             let Some((callback, args)) = self.addons.as_mut().and_then(|h| h.state.pending.next()) else { return };
             let notes = self.with_addons(|addons, game| addons.fire(game, callback, &args));
             self.addon_notes(notes);
@@ -1553,9 +1865,10 @@ impl Sessions {
     fn with_addons(&mut self, call: impl FnOnce(&mut Addons, &mut Game) -> Vec<Note>) -> Vec<Note> {
         let Some(host) = self.addons.as_mut() else { return Vec::new() };
         let mut addons = std::mem::take(&mut host.addons);
+        let lent = std::mem::replace(&mut host.lent, true);
         let notes = call(&mut addons, &mut Game { s: self });
         if let Some(host) = self.addons.as_mut() {
-            host.addons = addons;
+            (host.addons, host.lent) = (addons, lent);
         }
         notes
     }
@@ -1607,6 +1920,45 @@ impl Game<'_> {
         self.s.menu_from(None, 72, &request);
     }
 
+    /// An object of type `kind` just made: a creature without the arid DLC
+    /// goes again. Its serializer, writing it for the clients or a save,
+    /// sets `obj+4` (`object_serialization.md` 4.1), and the manager takes
+    /// it out. Here it goes with this tick, before it is loaded; the
+    /// original tells the clients its add first (seen on v1.15.33).
+    fn no_arid_creature(&mut self, object_id: u32, kind: u32) {
+        if kind == sw_proto::object::kind::CREATURE && !self.dlc()[1] {
+            self.despawn_object(object_id, true);
+        }
+    }
+
+    /// Moves a vehicle's record by `by`, its rotation kept
+    /// (`sub_1405A7BB0`); no `onVehicleTeleport`. A loaded one's bodies go
+    /// with it, their speeds kept, and clients are told event 181
+    /// `offset_vehicle`.
+    fn offset_record(&mut self, vehicle_id: u32, by: [f64; 3]) {
+        let Some(world) = self.s.world.as_ref() else { return };
+        if world.spawned().iter().any(|v| v.id == vehicle_id && !v.streamed.unload_now) {
+            self.s.offset_vehicle(vehicle_id, by);
+        } else if let Some(mut kept) = self.vehicle_transform(vehicle_id) {
+            (0..3).for_each(|k| kept[12 + k] += by[k]);
+            self.set_vehicle_transform(vehicle_id, kept);
+        }
+    }
+
+    /// Sets a vehicle's record to `to` as one of the vehicles of its spawn,
+    /// `group`, that are put somewhere (`sub_1405A8710`): the teleport
+    /// (type 3) is queued with where the vehicle was, for
+    /// `onVehicleTeleport(vehicle_id, peer_id, x, y, z)` (`sub_1404DBA40`);
+    /// a script's call has peer -1.
+    fn teleport_record(&mut self, vehicle_id: u32, group: &[u32], to: Matrix) {
+        let Some(old) = self.s.world.as_ref().and_then(|w| w.record(vehicle_id)).map(|v| v.frame().pos) else { return };
+        self.s.addon_queue("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(old[0]), Arg::Num(old[1]), Arg::Num(old[2])]);
+        // Its ropes to vehicles of other spawns go (`sub_1405FCC70` of
+        // v1.15.33, event 186), those within its spawn wait for it.
+        self.s.part_ropes(group, &[vehicle_id]);
+        self.set_vehicle_transform(vehicle_id, to);
+    }
+
     fn state(&mut self) -> &mut State {
         &mut self.s.addons.as_mut().expect("the addons are there while they run").state
     }
@@ -1634,28 +1986,14 @@ impl Host for Game<'_> {
     fn players(&self) -> Vec<Player> {
         // The server's own peer is the first (seen on the original): an
         // admin without a character, at the origin.
-        let own = Player { name: OWN_PEER.to_owned(), admin: true, auth: true, position: Some([0.0; 3]), ..Player::default() };
-        let others = self
-            .s
-            .peer_ring()
-            .map(|(peer_id, steam_id, peer)| match peer {
-                Some(p) => {
-                    let (admin, auth) = ring_flags(p);
-                    Player {
-                        peer_id,
-                        name: String::from_utf8_lossy(&p.name).into_owned(),
-                        steam_id,
-                        admin,
-                        auth,
-                        object_id: p.character.as_ref().map(|c| c.id as u32),
-                        // getPlayerPos (sub_1404A9110): peer +0x18, the place in the
-                        // world the client last reported or the server put it.
-                        position: p.world_at.or_else(|| p.character.as_ref().map(Object::position)),
-                    }
-                }
-                None => Player { peer_id, name: UNNAMED_CLIENT.to_owned(), steam_id, ..Player::default() },
-            });
-        std::iter::once(own).chain(others).collect()
+        std::iter::once(own_peer()).chain(self.s.peer_ring().map(player_of)).collect()
+    }
+
+    fn player(&self, peer_id: u16) -> Option<Player> {
+        match own_peer() {
+            own if own.peer_id == peer_id => Some(own),
+            _ => self.s.peer_ring().find(|p| p.0 == peer_id).map(player_of),
+        }
     }
 
     fn player_look_direction(&self, peer: u16) -> Option<[f32; 3]> {
@@ -1690,8 +2028,11 @@ impl Host for Game<'_> {
     }
 
     fn revive_character(&mut self, object_id: u32) {
-        // sub_1404A9890 queues sub_140160280 (event 101) to every player,
-        // even if the object ID is absent. It does not mutate the server copy.
+        // `sub_1404A9890` (v1.15.33 `sub_1404FDC60`): event 101 to every
+        // peer in the game, even if the object ID is absent; the host's own
+        // copy takes it with the next tick (v1.15.33 `sub_14064D1C0`), as
+        // that of `kill_character`.
+        self.s.host_queue.push((crate::session::REVIVED, object_id.to_le_bytes().to_vec()));
         let mut body = Vec::with_capacity(9);
         body.extend_from_slice(&object_id.to_le_bytes());
         body.extend_from_slice(&10.0f32.to_le_bytes());
@@ -1723,7 +2064,13 @@ impl Host for Game<'_> {
 
     fn vehicle_transform(&self, vehicle_id: u32) -> Option<Matrix> {
         // The record's transform, loaded or not (`sub_1405AA0D0`).
-        self.s.world.as_ref()?.record(vehicle_id).map(|v| matrix_of(&v.transform))
+        self.s.world.as_ref()?.record(vehicle_id).map(|v| matrix_of(&v.frame()))
+    }
+
+    fn vehicle_voxel(&self, vehicle_id: u32, voxel: [i32; 3]) -> Option<Matrix> {
+        let world = self.s.world.as_ref()?;
+        let on_body = world.spawned().iter().find(|v| v.id == vehicle_id).and_then(|v| v.voxel_frame(voxel));
+        on_body.map(|at| matrix_of(&at)).or_else(|| self.vehicle_transform(vehicle_id))
     }
 
     fn vehicle_streamed(&self, vehicle_id: u32) -> Option<(bool, bool)> {
@@ -1783,8 +2130,8 @@ impl Host for Game<'_> {
         if self.s.volcanoes().is_empty() || !self.s.addons.as_ref().is_some_and(|h| h.state.volcanoes_found) {
             return Vec::new();
         }
-        let tiles = self.s.world.as_ref().map_or_else(Vec::new, |w| w.tiles());
-        let name = |tile: (i32, i32)| tiles.iter().find(|t| (t.0, t.1) == tile).map(|t| t.2.clone()).unwrap_or_default();
+        let index = self.s.world.as_ref().map(|w| w.tile_index());
+        let name = |tile: (i32, i32)| index.and_then(|i| Some(i.list[*i.at.get(&tile)?].2.clone())).unwrap_or_default();
         self.s.volcanoes().iter().map(|v| Volcano { tile_name: name(v.tile), at: v.position, tile: v.tile }).collect()
     }
 
@@ -1803,28 +2150,19 @@ impl Host for Game<'_> {
     }
 
     fn set_vehicle_transform(&mut self, vehicle_id: u32, at: Matrix) -> bool {
-        // A vehicle let go is its record: moved there (`sub_1405A8710`
-        // writes `V+16`), its bodies put there as they were when it is
-        // loaded again (`sub_1404E45B0` 0x1404E4FB0, `Physics::restore`).
-        if let Some(vehicle) = self.s.world.as_mut().and_then(|w| w.unloaded_mut().iter_mut().find(|v| v.id == vehicle_id)) {
-            vehicle.transform = transform_of(&at);
-            vehicle.circles = None;
+        // `sub_1405FCC70`: the record (`V+16`) is moved. A loaded vehicle
+        // is flagged to be let go (`S+0 = 1`) and the streamer's next pass
+        // loads it there, moving as it did; one let go is loaded there with
+        // its bodies as they were (`sub_140538AF0`, `Physics::restore`).
+        let at = transform_of(&at);
+        let Some(world) = self.s.world.as_mut() else { return false };
+        if let Some(vehicle) = world.unloaded_mut().iter_mut().find(|v| v.id == vehicle_id) {
+            vehicle.put(at);
             return true;
         }
-        let Some(vehicle) = self.s.world.as_mut().and_then(|w| w.spawned_mut().iter_mut().find(|v| v.id == vehicle_id)) else { return false };
-        // As a vehicle sent back to its workbench: put there as built, at
-        // rest, and everybody told.
-        vehicle.transform = transform_of(&at);
-        vehicle.circles = None;
-        vehicle.poses.clear();
-        if let Some(physics) = &mut self.s.physics {
-            physics.remove(vehicle_id);
-            physics.add(vehicle);
-        }
-        // Everybody is told where it is in the emitter's next pass
-        // (`Sessions::tell_motion`), its records started again as for a
-        // vehicle sent back to its workbench.
-        vehicle.told = Default::default();
+        let Some(vehicle) = world.spawned_mut().iter_mut().find(|v| v.id == vehicle_id) else { return false };
+        vehicle.streamed.home = Some(at);
+        vehicle.streamed.unload_now = true;
         true
     }
 
@@ -1832,36 +2170,52 @@ impl Host for Game<'_> {
         let space = self.dlc()[2];
         let world = self.s.world.as_ref()?;
         // Loaded or not: the records (`M+32`).
-        let old = world.record(vehicle_id)?.transform.pos;
-        let m = placed_matrix(at, old, vehicle_id, world.records().map(|v| (v.id, v.transform.pos)), space, moving, safe);
+        let old = world.record(vehicle_id)?.frame().pos;
+        let others = world.records().filter(|v| v.id != vehicle_id).map(|v| v.frame().pos);
+        let m = placed_matrix(at, old, record_ahead(world, vehicle_id), others, space, moving, safe);
         if moving {
-            // `sub_1405A7BB0` moves the record by the difference and keeps
-            // its rotation; no `onVehicleTeleport`.
-            // UNVERIFIED here: the original offsets the loaded bodies
-            // (keeping their speed) and tells clients event 181
-            // `offset_vehicle`; this puts the vehicle there at rest.
-            let mut kept = self.vehicle_transform(vehicle_id)?;
-            kept[12..15].copy_from_slice(&m[12..15]);
-            // Its bodies are not made anew: it stays as old as it was.
-            let age = self.s.physics.as_ref().map_or(0, |p| p.age(vehicle_id));
-            self.set_vehicle_transform(vehicle_id, kept);
-            if let Some(physics) = &mut self.s.physics {
-                physics.set_age(vehicle_id, age);
-            }
+            self.offset_record(vehicle_id, [0, 1, 2].map(|k| m[12 + k] - old[k]));
         } else {
-            // `sub_1405A8710` queues the teleport (type 3) with where the
-            // vehicle was, for `onVehicleTeleport(vehicle_id, peer_id, x,
-            // y, z)` (`sub_1404DBA40`); a script's call has peer -1.
-            self.s.addon_queue("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(old[0]), Arg::Num(old[1]), Arg::Num(old[2])]);
-            // Its ropes to vehicles of other spawns go (`sub_1405FCC70` of
-            // v1.15.33, event 186), and those between its spawn's other
-            // vehicles; its own within the spawn stay: here the vehicle is
-            // moved without leaving the players' worlds.
             let group = self.s.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
-            self.s.part_ropes(&group, &[vehicle_id], false);
-            self.set_vehicle_transform(vehicle_id, m);
+            self.teleport_record(vehicle_id, &group, m);
         }
         Some(m)
+    }
+
+    fn place_group(&mut self, group_id: u32, at: Matrix, moving: bool, safe: bool) -> Option<Matrix> {
+        let ids = self.group_vehicles(group_id);
+        let space = self.dlc()[2];
+        let world = self.s.world.as_ref()?;
+        let first = world.record(*ids.first()?)?.frame();
+        // Only the vehicles of other groups are kept away from.
+        let others: Vec<[f64; 3]> = world.records().filter(|v| v.group_id != group_id).map(|v| v.frame().pos).collect();
+        if moving {
+            // `sub_1405FC650`: every vehicle by what the first one goes by;
+            // the answer is the matrix given, with the first one's place.
+            let m = placed_matrix(at, first.pos, [0.0; 3], others.into_iter(), space, true, safe);
+            let by = [0, 1, 2].map(|k| m[12 + k] - first.pos[k]);
+            ids.iter().for_each(|id| self.offset_record(*id, by));
+            return Some(m);
+        }
+        // `sub_1405FD7C0`: each vehicle keeps its place to the first one as
+        // it was before, turned with it; `Safe` looks at each by itself, and
+        // may part them. The answer is the last one's matrix.
+        let back = sw_script::addon::invert(&matrix_of(&first));
+        let mut last = None;
+        for &id in &ids {
+            let Some(world) = self.s.world.as_ref() else { break };
+            let Some(old) = world.record(id).map(|v| v.frame()) else { continue };
+            let mut to = clamped_place(at, space);
+            let ahead = record_ahead(world, id);
+            (0..3).for_each(|k| to[12 + k] += ahead[k]);
+            let mut m = sw_script::addon::multiply(&to, &sw_script::addon::multiply(&back, &matrix_of(&old)));
+            if safe {
+                push_away(&mut m, old.pos, others.iter().copied(), false);
+            }
+            self.teleport_record(id, &ids, m);
+            last = Some(m);
+        }
+        last
     }
 
     fn group_vehicles(&self, group_id: u32) -> Vec<u32> {
@@ -1872,26 +2226,29 @@ impl Host for Game<'_> {
         })
     }
 
-    fn spawn_vehicle(&mut self, addon: usize, name: &str, at: Matrix) -> Option<(u32, u32)> {
+    fn spawn_vehicle(&mut self, addon: usize, name: &str, at: Matrix) -> Option<(Vec<u32>, u32)> {
         let s = &mut *self.s;
-        let definitions = match s.library.as_ref()?.load(name, s.catalog.as_mut()) {
+        let mut definitions = match s.library.as_ref()?.load(name, s.catalog.as_mut()) {
             Ok(definitions) => definitions,
             Err(reason) => {
                 s.info(format!("addon {addon}: server.spawnVehicle({name:?}): {reason}"));
                 return None;
             }
         };
-        // The vehicles the document is cut into, one group; the first's id
-        // is the answer.
-        let ids = s.spawn_vehicles(name, definitions, transform_of(&at))?;
-        let id = ids[0];
-        let group = s.world.as_ref()?.record(id).map_or(id, |v| v.group_id);
+        // The vehicles the document is cut into, one group. Their records
+        // are the constructor's (`sub_1404A87F0` of v1.15.33: `V+208` is 0
+        // and stays so): off the map; and without the document's authors
+        // (`V+168`), which only a workbench spawn copies (`sub_140654240`).
+        definitions.iter_mut().for_each(|d| d.authors.clear());
+        let records = vec![crate::vehicle::Record { on_map: false, ..Default::default() }; definitions.len()];
+        let ids = s.spawn_vehicles_with(name, definitions, transform_of(&at), &records)?;
+        let group = s.world.as_ref()?.record(ids[0]).map_or(ids[0], |v| v.group_id);
         s.addon_host_spawned(&ids, group);
-        Some((id, group))
+        Some((ids, group))
     }
 
     fn spawn_addon_vehicle(&mut self, addon: usize, component: &Component, file: &std::path::Path, at: Matrix) -> Option<(Vec<u32>, u32)> {
-        let (ids, group) = self.s.spawn_component_vehicles(addon, component, file, at)?;
+        let (ids, group) = self.s.spawn_component_vehicles(addon, component, file, at, false)?;
         self.s.addon_host_spawned(&ids, group);
         Some((ids, group))
     }
@@ -1904,13 +2261,13 @@ impl Host for Game<'_> {
         Some(VehicleData {
             group_id: v.group_id,
             simulating,
-            transform: matrix_of(&v.transform),
+            transform: matrix_of(&v.frame()),
             tags_full: v.record.tags_full.clone(),
             editable: v.record.editable,
             invulnerable: v.record.invulnerable,
             is_static: v.definition.is_static,
             // `V+192`.
-            name: Some(record_name(v).to_owned()),
+            name: Some(v.map_name().to_owned()),
             // `V+168`: the document's authors.
             authors: v.definition.authors.clone(),
         })
@@ -1948,7 +2305,11 @@ impl Host for Game<'_> {
     }
 
     fn vehicle_boxes(&self) -> Vec<[f64; 6]> {
-        self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().map(|v| sw_script::addon::world_box(&matrix_of(&v.transform), v.record.bounds)).collect())
+        // `sub_1405FBF50` (v1.15.33) passes over the records being
+        // despawned (`V+0`), which are there until the tick ends.
+        let gone = &self.s.streamer.despawned;
+        let records = self.s.world.iter().flat_map(|w| w.records()).filter(|v| !gone.contains(&v.id));
+        records.map(|v| sw_script::addon::world_box(&matrix_of(&v.frame()), v.record_box())).collect()
     }
 
     fn object(&self, object_id: u32) -> Option<ObjectData> {
@@ -1964,7 +2325,7 @@ impl Host for Game<'_> {
             .or_else(|| s.streamer.away.get(object_id))?;
         // Loaded (`obj+0 == 4`): every one but those the streamer keeps
         // away or is loading.
-        let simulating = s.streamer.away.get(object_id).is_none() && !s.streamer.loading.iter().flat_map(|p| &p.objects).any(|o| o.id as u32 == object_id);
+        let simulating = s.object_loaded(object_id);
         // What the constructor (`sub_140443120`) leaves an object without
         // a character's or creature's block of its own.
         let mut data = ObjectData {
@@ -2008,11 +2369,9 @@ impl Host for Game<'_> {
         // One not loaded (state 0) goes without a word at the end of the
         // manager's tick (`sub_1404E45B0`: `+4`, or `+5` with state 0),
         // whether at once or not; one being loaded is loaded first.
-        if self.s.streamer.away.take(object_id).is_some() {
-            self.s.object_removed(object_id);
-            if let Some(h) = self.s.addons.as_mut() {
-                h.state.object_names.remove(&object_id);
-            }
+        if let Some(o) = self.s.streamer.away.get_mut(object_id) {
+            o.is_discard = true;
+            self.s.streamer.discarded.push(object_id);
             return true;
         }
         if let Some(o) = self.s.streamer.loading.iter_mut().flat_map(|p| p.objects.iter_mut()).find(|o| o.id as u32 == object_id) {
@@ -2021,13 +2380,8 @@ impl Host for Game<'_> {
         }
         let Some(index) = self.s.loose.iter().position(|o| o.id as u32 == object_id) else { return self.object(object_id).is_some() };
         if instant {
-            // `obj+4`: taken out at once.
-            self.s.loose.remove(index);
-            self.s.object_removed(object_id);
-            self.s.tell_everyone(&Event::RemoveObject { object_id });
-            if let Some(h) = self.s.addons.as_mut() {
-                h.state.object_names.remove(&object_id);
-            }
+            // `obj+4`: taken out at the end of the tick.
+            self.s.streamer.discarded.push(object_id);
         } else {
             // `obj+5` `is_discard`: it goes when the streamer lets it go
             // (`session::streamer`).
@@ -2037,8 +2391,18 @@ impl Host for Game<'_> {
     }
 
     fn set_object_pos(&mut self, object_id: u32, at: [f64; 3]) -> bool {
-        // One not loaded is where it is put, untold (UNVERIFIED: whether
-        // the original puts it into the tree again there).
+        // Not the original's (0x140606F50 writes it into the body): a place
+        // that is no number would be the end of the physics.
+        if !at.iter().all(|v| v.is_finite()) {
+            return self.object(object_id).is_some();
+        }
+        // `sub_140606F50`: the object's place and its box in the tree, then
+        // `W+208 = 0`: the streamer's pass runs in this tick, which loads
+        // one put near a player and lets go one sent away. One not loaded
+        // is told to nobody.
+        if self.object(object_id).is_some() {
+            self.s.streamer.pass_next_tick();
+        }
         let crate::streamer::Streamer { away, loading, .. } = &mut self.s.streamer;
         if let Some(object) = away.get_mut(object_id).or_else(|| loading.iter_mut().flat_map(|p| p.objects.iter_mut()).find(|o| o.id as u32 == object_id)) {
             object.transform[12..15].copy_from_slice(&at);
@@ -2060,6 +2424,9 @@ impl Host for Game<'_> {
         }
         body.push(0);
         self.s.tell_everyone_item(&PoolItem { type_id: 86, body });
+        self.s.npc_put(object_id, at);
+        self.s.animal_put(object_id);
+        self.s.creature_put(object_id);
         true
     }
 
@@ -2120,7 +2487,7 @@ impl Host for Game<'_> {
             self.s.empty_seats(vehicle_id);
         }
         let group = self.s.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
-        self.s.part_ropes(&group, &[vehicle_id], true);
+        self.s.part_ropes(&group, &[vehicle_id]);
         self.s.addon_queue("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(x), Arg::Num(y), Arg::Num(z)]);
         true
     }
@@ -2181,7 +2548,7 @@ impl Host for Game<'_> {
         let loaded = world.spawned().iter().any(|v| v.id == vehicle_id);
         let Some(vehicle) = world.record_mut(vehicle_id) else { return false };
         let first = vehicle.record.transponder.replace(on).is_none();
-        let at = vehicle.transform.pos;
+        let at = vehicle.frame().pos;
         if let (true, false, Some(physics)) = (first, loaded, self.s.physics.as_mut()) {
             physics.board_mut().put_beacon(vehicle_id, at);
         }
@@ -2206,9 +2573,10 @@ impl Host for Game<'_> {
     }
 
     fn random_free_cell(&mut self, from: [f64; 3], min: f32, max: f32) -> Option<[f64; 3]> {
-        let world = self.s.world.as_ref()?;
-        let tiles = world.tiles().into_iter().filter(|(_, _, name)| !name.is_empty()).map(|(x, z, _)| (x, z)).collect();
-        let (x, z) = crate::playlist::random_free_cell(&tiles, from, min, max, &[], || self.s.host_rand())?;
+        let tiles = &self.s.world.as_ref()?.tile_index().named;
+        let mut seed = self.s.host_seed;
+        let (x, z) = crate::playlist::random_free_cell(tiles, from, min, max, &[], || rand(&mut seed))?;
+        self.s.host_seed = seed;
         Some([f64::from(x) * 1000.0, 0.0, f64::from(z) * 1000.0])
     }
 
@@ -2228,7 +2596,7 @@ impl Host for Game<'_> {
                 let file = spawn.vehicle_file.as_ref()?;
                 // No vehicle: the record stays, the table has none and no
                 // callback follows (`sub_1404D7C80`, `LABEL_100`).
-                let Some((ids, group)) = self.s.spawn_component_vehicles(spawn.addon, component, file, spawn.at) else { return Some(spawned) };
+                let Some((ids, group)) = self.s.spawn_component_vehicles(spawn.addon, component, file, spawn.at, true) else { return Some(spawned) };
                 // `sub_140600D70` (1.15.33), before the component's own.
                 for one in &ids {
                     self.s.addon_vehicle_spawned(*one, None, 0);
@@ -2250,7 +2618,9 @@ impl Host for Game<'_> {
                 // Into the tree of objects not loaded (`sub_140452B50`,
                 // `sub_140452F20`): the streamer's next pass loads it when
                 // a player is within 1900 m (`onObjectLoad`, event 77).
+                let kind = object.kind();
                 self.s.add_away(object);
+                self.no_arid_creature(id as u32, kind);
             }
             // A button keeps its vehicle button's name; a path node is
             // nothing to spawn.
@@ -2326,10 +2696,17 @@ impl Host for Game<'_> {
     }
 
     fn despawn_vehicle(&mut self, vehicle_id: u32, instant: bool) -> bool {
-        // `sub_1405AA020`: at once (`V+0`, the despawn callback now), or
-        // discarded (`V+1`: a loaded one when it is let go).
+        // `sub_1405FE580` (1.15.33): at once (the callback now, whether or
+        // not there is such a vehicle, then `V+0`: it is there until the
+        // end of the tick), or discarded (`V+1`: a loaded one when it is
+        // let go).
         if instant {
-            self.s.despawn_vehicle(vehicle_id)
+            self.s.addon_event("onVehicleDespawn", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1)]);
+            let there = self.s.world.as_ref().is_some_and(|w| w.record(vehicle_id).is_some());
+            if there {
+                self.s.streamer.despawned.push(vehicle_id);
+            }
+            there
         } else {
             self.s.discard_vehicle(vehicle_id)
         }
@@ -2354,13 +2731,14 @@ impl Host for Game<'_> {
 
     fn tile(&self, at: [f64; 3]) -> Option<Tile> {
         let cell = ((at[0] / sw_core::ground::TILE).round() as i32, (at[2] / sw_core::ground::TILE).round() as i32);
-        let (x, y, name) = self.s.world.as_ref()?.tiles().into_iter().find(|(x, y, _)| (*x, *y) == cell)?;
-        let (sea_floor, cost) = self.s.tile_facts.get(&(x, y)).copied().unwrap_or((-6.0, 0));
-        Some(Tile { name, sea_floor, cost, purchased: self.s.owned.contains(&(x, y)) })
+        let index = self.s.world.as_ref()?.tile_index();
+        let name = index.list[*index.at.get(&cell)?].2.clone();
+        let (sea_floor, cost) = self.s.tile_facts.get(&cell).copied().unwrap_or((-6.0, 0));
+        Some(Tile { name, sea_floor, cost, purchased: self.s.owned.contains(&cell) })
     }
 
     fn tile_transform(&self, at: [f64; 3], name: &str, range: f32) -> Option<[f64; 3]> {
-        nearest_tile_transform(self.s.world.as_ref()?.tiles(), at, name, range)
+        nearest_tile_transform(&self.s.world.as_ref()?.tile_index().list, at, name, range)
     }
 
     fn start_tile(&self) -> Option<(String, [f64; 3])> {
@@ -2425,7 +2803,7 @@ impl Host for Game<'_> {
         // `sub_1405ACB50` looks in the whole object ring: an object that
         // is no loose one (a character, one kept away) answers its own
         // `+1316`, which the constructor sets for every object.
-        self.s.fire_data(id as i32).or_else(|| self.s.object_ref(id).map(|o| o.is_fire_lit))
+        self.s.fire_data(id as i32)
     }
 
     fn spawn_special_wave(&mut self, whirlpool: bool, at: &sw_script::addon::Matrix, magnitude: f32) -> bool {
@@ -2448,6 +2826,10 @@ impl Host for Game<'_> {
         self.s.add_damage(vehicle_id, amount, radius, voxel)
     }
 
+    fn take_called(&mut self) -> Vec<(&'static str, Vec<Arg>)> {
+        self.s.addons.as_mut().map_or_else(Vec::new, |h| std::mem::take(&mut h.state.called))
+    }
+
     fn tell_item(&mut self, peer: Option<u16>, type_id: u32, body: Vec<u8>) {
         // clearRadiation (0x140513530): the host is one of those it tells.
         if type_id == 159 && peer.is_none() {
@@ -2465,6 +2847,10 @@ impl Host for Game<'_> {
         self.s.addons.as_ref().map_or(&[], |h| &h.state.zones)
     }
 
+    fn look_at_zone(&mut self, index: usize) {
+        self.s.look_at_zone(index);
+    }
+
     fn custom_command(&mut self, text: &str) {
         // `sub_1405A3BD0`: the words cut at every " ", empty ones kept
         // (`sub_1400CF520`), then `sub_1404DAD50(.., 0xFFFF, 1, 1)`.
@@ -2479,9 +2865,11 @@ impl Host for Game<'_> {
         // `sub_1404DB7F0` (`onPlayerDie`; nothing for no peer); then event
         // 100 to every peer in the game, the host's own copy too
         // (`sub_1405F8100`). The original calls `onPlayerDie` at once.
+        // The host's copy dies when its own peer takes the event, after
+        // the script (seen on 1.15.33: the health is 0 in the next tick).
         let s = &mut *self.s;
-        if let Some(object) = s.object_mut(object_id) {
-            crate::character::kill(object);
+        if s.object_mut(object_id).is_some() {
+            s.host_queue.push((crate::session::KILLED, object_id.to_le_bytes().to_vec()));
             let peer = s.peers.iter().find(|p| p.character.as_ref().is_some_and(|c| c.id as u32 == object_id)).cloned();
             if let Some(peer) = peer {
                 s.addon_player("onPlayerDie", &peer);
@@ -2610,47 +2998,20 @@ impl Host for Game<'_> {
         let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| v.record.player_created).map(|v| v.id).collect());
         ids.sort_unstable();
         for id in ids {
-            self.s.despawn_vehicle(id);
+            self.despawn_vehicle(id, true);
         }
     }
 
     fn spawn_object(&mut self, at: Matrix, kind: u32) -> Option<u32> {
         // `sub_140452B50`: the counter at `game+21216`, the constructor
-        // `sub_140443120` with that type, into the ring; whatever the type
-        // (no DLC is looked at). The blocks are the constructor's: a
-        // character of type 1 (`constructed_character`), an animal of type
-        // 0 and a creature of type 28 at scale 1, health 100; an empty item
-        // (`+192`), a bomb fixed to nothing (`+232`, `+236`, `+240` -1), a
-        // drill of 1 segment (`+276`). A cartridge (64) is not made: the
-        // constructor leaves its `+224` type as the heap had it.
-        // `sub_1404525C0` puts it into the tree of objects not loaded: the
-        // streamer's next pass loads it (`onObjectLoad`, the add for the
-        // clients) when a player is near, as a component's object.
-        use sw_proto::object::{kind as k, Body, Bomb, Item, Vitals};
-        let body = match kind {
-            k::LOOT => Body::Loot { loot_type: 0 },
-            k::CHARACTER => Body::Character { vitals: Vitals::default(), character: constructed_character() },
-            k::ANIMAL => Body::Animal { vitals: Vitals::default(), animal_type: 0, scale: 1.0, is_perch: false },
-            k::CREATURE => Body::Creature { vitals: Vitals::default(), creature_type: 28, scale: 1.0 },
-            k::ITEM => Body::Item(Item::EMPTY),
-            k::BOMB => Body::Bomb {
-                item: Item::EMPTY,
-                bomb: Bomb { vehicle_id: -1, body_id: -1, unique_id: -1, body_offset: [0.0; 3], component: false, component_voxel: [0; 3] },
-            },
-            k::DRILL => Body::Drill { segments: 1 },
-            k::CARTRIDGE => return None,
-            other => Body::Other(other),
-        };
+        // `sub_140443120` with that type (`constructed_body`), into the
+        // ring; whatever the type (no DLC is looked at). `sub_1404525C0`
+        // puts it into the tree of objects not loaded: the streamer's next
+        // pass loads it (`onObjectLoad`, the add for the clients) when a
+        // player is near, as a component's object.
         let id = self.s.world.as_mut()?.new_object_id();
-        self.s.add_away(Object::new(id, body, at));
-        // A creature without the arid DLC: its serializer, writing it for
-        // the clients or a save, sets `obj+4` (`object_serialization.md`
-        // 4.1), and the manager takes it out. UNVERIFIED: here it goes at
-        // once, before it is loaded, so no client is told of it; the
-        // original may tell its add before its removal.
-        if kind == k::CREATURE && !self.dlc()[1] {
-            self.despawn_object(id as u32, true);
-        }
+        self.s.add_away(Object::new(id, constructed_body(kind), at));
+        self.no_arid_creature(id as u32, kind);
         Some(id as u32)
     }
 
@@ -2686,13 +3047,8 @@ impl Host for Game<'_> {
         // `sub_1405A4BC0`: through the object's `+144` and its `+16`, the
         // creature's AI, which a loaded creature has: `+984..+1000` the
         // place; on the host it also goes to state 2 (walk there), the
-        // state before kept, its ticks and path reset. Kept here for a
-        // creature (type 72) only: what the original writes through
-        // another type's `+144` is not a creature's AI.
-        let is_creature = self.s.object_ref(object_id).is_some_and(|o| o.kind() == sw_proto::object::kind::CREATURE);
-        if is_creature {
-            self.state().creature_targets.insert(object_id, at);
-        }
+        // state before kept, its ticks and path reset.
+        self.s.send_creature(object_id, at);
     }
 
     fn vehicles_by_name(&self, name: &[u8]) -> Vec<u32> {
@@ -2702,7 +3058,7 @@ impl Host for Game<'_> {
         // spawn's map icon name or empty. The ring's order is the one they
         // were made in, loaded or not (seen on the original); its map's own
         // vehicles are among them, which have no record here.
-        let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| record_name(v).as_bytes() == name).map(|v| v.id).collect());
+        let mut ids: Vec<u32> = self.s.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| v.map_name().as_bytes() == name).map(|v| v.id).collect());
         ids.sort_unstable();
         ids
     }
@@ -2713,8 +3069,7 @@ impl Host for Game<'_> {
     }
 
     fn set_ai(&mut self, object_id: u32, set: AiSet) -> bool {
-        // Kept for `getAITarget`; nothing here acts on them (NPCs' AI is
-        // not ported).
+        // Read by the AI of the one it is (`session::driver`).
         if self.s.object_ref(object_id).is_none() {
             return false;
         }
@@ -2726,7 +3081,8 @@ impl Host for Game<'_> {
         // vt+80 `sub_1405A6820`: the first record of the ring at `game+48`
         // with that id gets `V+352` (its AI's team), and every peer of the
         // game event 151 `set_vehicle_team` {u32 vehicle, u32 team};
-        // whether there was the record. Kept here; no vehicle AI reads it.
+        // whether there was the record. Read by the armed characters on
+        // foot (`session::gunman`).
         if self.s.world.as_ref().and_then(|w| w.record(vehicle_id)).is_none() {
             return false;
         }
@@ -2838,22 +3194,37 @@ impl Host for Game<'_> {
 
     fn set_character_seated(&mut self, object_id: u32, vehicle_id: u32, seat: ComponentKey) {
         // A character with its entity (UNVERIFIED: every character object
-        // here is taken to have one; creatures, the other branch, are not
-        // made here); the vehicle loaded; the seat by `sub_14073FCA0`
+        // here is taken to have one), or a creature of a kind that sits
+        // (0x140606180: a dog, `+72` 2); the vehicle loaded; the seat by `sub_14073FCA0`
         // (custom name) or its origin voxel, in the seats' list; free or
         // already the character's (the name branch also wants no creature
         // there). Then request 12 {character, vehicle, body, voxel} into
         // the host's queue (`game+640+832`): sat as a player's request,
         // and told as event 20 from peer 0.
         let s = &mut *self.s;
-        if !matches!(s.object_ref(object_id).map(|o| &o.body), Some(sw_proto::object::Body::Character { .. })) {
-            return;
-        }
+        let alive = match s.object_ref(object_id).map(|o| &o.body) {
+            Some(sw_proto::object::Body::Character { .. }) => None,
+            Some(sw_proto::object::Body::Creature { vitals, creature_type, .. }) => {
+                let sits = sw_core::creature::BREEDS.get(*creature_type as usize).is_some_and(|b| b.ways & sw_core::creature::way::SITS != 0);
+                if !sits {
+                    return;
+                }
+                Some(vitals.health > 0.0)
+            }
+            _ => return,
+        };
         let (Some(world), Some(catalog)) = (s.world.as_ref(), s.catalog.as_mut()) else { return };
         let Some(vehicle) = world.spawned().iter().find(|v| v.id == vehicle_id) else { return };
         let Some((body, index)) = find_listed(catalog, &vehicle.definition, Listed::Seat, &seat) else { return };
         let voxel = vehicle.definition.component_plans[body as usize][index].position;
         let place = crate::seat::SeatPlace { vehicle: vehicle_id, body, voxel };
+        if let Some(alive) = alive {
+            // Alive in a seat of `seat_pose` 0, 1, 3 or 5, dead in a bed.
+            let pose = crate::physics::seat_at_of(vehicle, body, voxel, catalog).map_or(0, |s| s.pose);
+            if !(if alive { matches!(pose, 0 | 1 | 3 | 5) } else { pose == 3 }) {
+                return;
+            }
+        }
         if s.seats.occupant(place).is_some_and(|by| by != object_id) {
             return;
         }
@@ -2900,17 +3271,6 @@ impl Host for Game<'_> {
         let carried = sw_proto::object::Item { item, oxygen: float_value, uses: int_value as u32, ..sw_proto::object::Item::EMPTY };
         self.s.add_loose(Object::new(id, sw_proto::object::Body::Item(carried), at));
         Some(id as u32)
-    }
-}
-
-/// A vehicle record's `V+192` name: a workbench spawn's is its map icon's
-/// custom name or empty (`sub_140654240`, 1.15.33), the only place that
-/// writes it: any other vehicle has none.
-fn record_name(v: &crate::vehicle::Vehicle) -> &str {
-    if v.workbench.is_some() {
-        &v.definition.icon_name
-    } else {
-        ""
     }
 }
 
@@ -2999,7 +3359,7 @@ impl Sessions {
 
     /// `sub_140452F20`: an animal (type 59) of the constructor, the health
     /// of its kind and scale, `+1396` the kind, `+1400` the scale.
-    fn new_animal(&mut self, at: Matrix, kind: u32, scale: f32) -> Option<Object> {
+    pub(crate) fn new_animal(&mut self, at: Matrix, kind: u32, scale: f32) -> Option<Object> {
         use sw_proto::object::{Body, Vitals};
         let id = self.world.as_mut()?.new_object_id();
         let health = animal_health(kind, scale);
@@ -3040,7 +3400,7 @@ impl Sessions {
             .or_else(|| self.streamer.away.get(object_id))
     }
 
-    fn object_mut(&mut self, object_id: u32) -> Option<&mut Object> {
+    pub(super) fn object_mut(&mut self, object_id: u32) -> Option<&mut Object> {
         let crate::streamer::Streamer { away, loading, .. } = &mut self.streamer;
         self.peers
             .iter_mut()
@@ -3163,6 +3523,7 @@ mod tests {
             update_at: None,
             events: Vec::new(),
             raw: Vec::new(),
+            asked_for_mods: false,
             cursor: None,
             character: Some(character),
             stats: super::super::NetStats { peer_id: 1, ..super::super::NetStats::default() },
@@ -3173,8 +3534,10 @@ mod tests {
             hold_off_ticks: 0,
             workbench: None,
             map_vehicles: Default::default(),
+            map_zones: Default::default(),
             scope: None,
             talking: false,
+            radio: Default::default(),
             asleep: false,
         });
         let initial = Game { s: &mut s }.player_look_direction(1).unwrap();
@@ -3201,7 +3564,7 @@ mod tests {
             (0, 0, "data/tiles/a.xml".to_owned()),
             (156, 0, "data/tiles/a.xml".to_owned()),
         ];
-        let find = |at, name, range| nearest_tile_transform(tiles.clone(), at, name, range);
+        let find = |at, name, range| nearest_tile_transform(&tiles, at, name, range);
         assert_eq!(find([500.0, 0.0, 0.0], "data/tiles/a.xml", 1000.0), Some([0.0, 0.0, 0.0]));
         assert_eq!(find([500.0, 0.0, 0.0], "data/tiles/a.xml", 999.0), Some([1000.0, 0.0, 0.0]));
         assert_eq!(find([-500.0, 0.0, 0.0], "data/tiles/a.xml", 0.0), Some([0.0, 0.0, 0.0]));
@@ -3402,15 +3765,16 @@ mod tests {
     fn a_despawned_character_and_a_reset_vehicle_leave_the_seat_free() {
         let (mut s, _) = super::super::tests::two_in_the_world();
         let mut catalog = super::super::tests::driving();
-        let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = vec![("01_block", 0, "", [0, 0, 0], ""), ("seat", 0, "", [1, 0, 0], "")];
+        let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = vec![("01_block", 0, "", [0, 0, 0], ""), ("seat", 0, "", [2, 0, 0], "")];
         let definition = crate::vehicle::Definition::parse(&super::super::tests::built(&parts, &[]), Some(&mut catalog)).unwrap();
         s.set_definitions(catalog);
         let id = s.spawn_vehicle("seat", definition, Transform::default()).unwrap();
         s.stream_now();
-        let place = crate::seat::SeatPlace { vehicle: id, body: 0, voxel: [1, 0, 0] };
+        let place = crate::seat::SeatPlace { vehicle: id, body: 0, voxel: [2, 0, 0] };
         s.loose.push(Object::new_player(900, 0xFFFF, 0, b"survivor", [0.0; 3], false));
         s.seats.attach(900, place, 0);
         assert!(Game { s: &mut s }.despawn_object(900, true));
+        s.streamer_step(1);
         assert_eq!(s.seats.occupant(place), None);
         let bob = s.peer(2).unwrap().character().unwrap().id as u32;
         s.seats.attach(bob, place, 0);
@@ -3430,11 +3794,6 @@ mod tests {
         let out = tick(&mut s, &cfg, 1, 42, &[]);
         assert!(items_to(&out, 1).contains(&Event::SetVehicleTooltip { vehicle_id: 7, text: b"Cabin".to_vec() }.to_item().unwrap()));
         assert!(items_to(&out, 1).contains(&Event::SetVehicleTooltip { vehicle_id: 3133, text: b"Gone".to_vec() }.to_item().unwrap()));
-        let item = s.world.as_ref().unwrap().contents().iter().find(|item| item.type_id == 43).unwrap();
-        let Some(Event::AddVehicle(vehicle)) = Event::decode_body(43, &mut sw_proto::Reader::new(&item.body)) else {
-            panic!("recorded vehicle");
-        };
-        assert_eq!(vehicle.custom_tooltip, b"Cabin");
     }
 
     #[test]
@@ -3452,6 +3811,31 @@ mod tests {
         body.push(1);
         assert!(items_to(&out, 1).contains(&PoolItem { type_id: 101, body }));
         assert!(!s.addons().unwrap().list()[0].stubs.contains_key("reviveCharacter"));
+    }
+
+    /// The host's own copy of who is revived takes event 101 too (v1.15.33
+    /// `sub_14064D1C0`), so `getCharacterData` and who joins later have it
+    /// alive; one that is not down gets no health of it.
+    #[test]
+    fn who_a_script_revives_is_alive_for_the_server_too() {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        s.set_addons(&cfg, vec![("Revive".into(), "missions/revive".into(),
+            b"n = 0 function onTick() n = n + 1 local a = server.getPlayerCharacterID(1)\n\
+              if n == 1 then far = server.spawnCharacter(matrix.translation(9000, 0, 0)) server.reviveCharacter(a)\n\
+              elseif n == 2 then server.killCharacter(a) server.killCharacter(far)\n\
+              elseif n == 3 then server.reviveCharacter(a) server.reviveCharacter(far) end end".to_vec())]);
+        let health = |s: &Sessions| crate::character::health(s.peer(1).unwrap().character().unwrap());
+        let whole = health(&s);
+        // Each a tick after it was asked for.
+        let seen: Vec<_> = (0..4).map(|_| { tick(&mut s, &cfg, 1, 42, &[]); health(&s) }).collect();
+        assert_eq!(seen, [whole, whole, Some(0.0), Some(10.0)]);
+        // One that is not loaded stays dead (seen on 1.15.33).
+        let far = global_number(&s, "far") as u32;
+        assert_eq!(crate::character::health(s.object_ref(far).unwrap()), Some(0.0));
     }
 
     #[test]
@@ -3705,9 +4089,10 @@ mod tests {
         tick(&mut s, &cfg, 1, 42, &[requests(1, vec![Request::RespawnPlayer])]);
         tick(&mut s, &cfg, 1, 42, &[requests(1, vec![Request::Other { type_id: 10, body: named_press }, Request::Other { type_id: 10, body: let_go }])]);
         let character = s.peer(1).unwrap().character().unwrap().id as u32;
-        s.addon_seat(character, 77, true);
-        s.addon_seat(character, 77, false);
-        s.addon_seat(character + 1, 78, true);
+        let place = |vehicle| crate::seat::SeatPlace { vehicle, body: 0, voxel: [0; 3] };
+        s.addon_seat(character, &place(77), true);
+        s.addon_seat(character, &place(77), false);
+        s.addon_seat(character + 1, &place(78), true);
         tick(&mut s, &cfg, 1, 42, &[]);
         assert_eq!(
             log_of(&s),
@@ -3730,20 +4115,28 @@ mod tests {
     #[test]
     fn a_placed_vehicle_keeps_clear_and_tells_where_it_was() {
         let at = sw_script::addon::translation([10.0, 0.0, 0.0]);
+        let none = [0.0; 3];
         // Nothing near: where it was asked to go.
-        let others = [(1, [500.0, 0.0, 0.0]), (2, [0.0, 0.0, 0.0])];
-        assert_eq!(placed_matrix(at, [0.0, 0.0, 0.0], 2, others.into_iter(), false, false, true), at);
+        assert_eq!(placed_matrix(at, none, none, [[500.0, 0.0, 0.0]].into_iter(), false, false, true), at);
         // A vehicle 10 m from the target, 10 m from where this one was in
         // x: 100 m back along that line.
-        let others = [(1, [20.0, 0.0, 0.0]), (2, [10.0, 0.0, 0.0])];
-        let m = placed_matrix(at, [10.0, 0.0, 0.0], 2, others.into_iter(), false, false, true);
+        let m = placed_matrix(at, [10.0, 0.0, 0.0], none, [[20.0, 0.0, 0.0]].into_iter(), false, false, true);
         assert_eq!([m[12], m[13], m[14]], [-90.0, 0.0, 0.0]);
         // Without the space DLC, the height is kept within -1000 and 10000.
         let high = sw_script::addon::translation([200_000.0, 15_000.0, 0.0]);
-        let m = placed_matrix(high, [0.0; 3], 2, std::iter::empty(), false, false, false);
+        let m = placed_matrix(high, none, none, std::iter::empty(), false, false, false);
         assert_eq!([m[12], m[13]], [128_000.0, 10_000.0]);
-        assert_eq!(placed_matrix(high, [0.0; 3], 2, std::iter::empty(), true, false, false), high);
-
+        assert_eq!(placed_matrix(high, none, none, std::iter::empty(), true, false, false), high);
+        // Measured on the original (v1.15.33): `setVehiclePosSafe` of a
+        // loaded vehicle set twice before in the same tick, another vehicle
+        // 97 m from it; `moveGroupSafe` of a group near another.
+        let near = |m: Matrix, at: [f64; 3]| (0..3).for_each(|k| assert!((m[12 + k] - at[k]).abs() < 2e-3, "{m:?} for {at:?}"));
+        let (record, body) = ([-50.2143, 99.8929, 199.9643], [-49.7857, 60.1071, 200.0357]);
+        let to = sw_script::addon::translation([-50.0, 95.0, 200.0]);
+        let m = placed_matrix(to, record, [0, 1, 2].map(|k| record[k] - body[k]), [[-55.5660, 138.8002, 297.2922]].into_iter(), false, false, true);
+        near(m, [-45.3294, 97.7145, 107.1939]);
+        let to = sw_script::addon::translation([-50.0, 80.0, 230.0]);
+        near(placed_matrix(to, [-40.0, 310.0, 420.0], none, [body].into_iter(), false, true, true), [-47.0618, 155.0302, 296.0442]);
     }
 
     /// The game's own zone playlists make the world's zones before any
@@ -3804,14 +4197,172 @@ mod tests {
         assert!(id >= 1.0, "{:?}", addon.first_errors());
         assert_eq!(addon.global("ok"), Some(sw_script::mlua::Value::Boolean(true)));
         assert_eq!((addon.global_number("n"), addon.global_number("bad"), addon.global("bad_ok")), (Some(1.0), Some(-1.0), Some(sw_script::mlua::Value::Boolean(false))));
-        let at = s.world.as_ref().unwrap().record(id as u32).unwrap().transform.pos;
-        assert_eq!(at, [10.0, 21.0, 30.0]);
+        let vehicle = s.world.as_ref().unwrap().record(id as u32).unwrap();
+        assert_eq!(vehicle.transform.pos, [10.0, 21.0, 30.0]);
+        // Not a mission's for the clients, unlike a component's (map code 2).
+        assert_eq!((vehicle.record.mission, vehicle.record.player_created, vehicle.record.editable), (false, false, false));
         // Nobody is in the game: the vehicle is not loaded, and there is no
         // `onVehicleLoad` until a player comes near (`crate::streamer`).
         tick(&mut s, &cfg, 1, 42, &[]);
         assert!(log_of(&s).is_empty());
         // The group is told first here, as the original does.
         assert_eq!(global_text(&s, "made").as_deref(), Some("group vehicle "));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A server with Alice in it and a library that has "two", a document
+    /// of an author's with two blocks 10 m apart that nothing joins; one
+    /// addon notes the teleports.
+    fn with_two(tag: &str) -> (Sessions, ServerConfig, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sw-addon-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let block = |z: i32| {
+            let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = vec![("01_block", 0, "", [0, 0, z], "")];
+            let text = super::super::tests::built(&parts, &[]);
+            text[text.find("<components>").unwrap()..text.find("</body>").unwrap()].to_owned()
+        };
+        let text = format!(
+            "<vehicle><authors><author steam_id=\"7\" username=\"bob\"/></authors><bodies><body unique_id=\"1\">{}</body><body unique_id=\"2\">{}</body></bodies></vehicle>",
+            block(0),
+            block(40)
+        );
+        std::fs::write(dir.join("two.xml"), text).unwrap();
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.catalog = Some(super::super::tests::driving());
+        s.set_vehicle_library(crate::vehicle::Library::new(&dir));
+        let info = AddonInfo { name: "Two".into(), path: "t".into(), file_store: 4, locations: Vec::new(), folder: None };
+        let script = b"log = {} function onVehicleTeleport(v, peer, x, y, z) log[#log + 1] = v .. ' ' .. peer .. string.format(' %.1f %.1f %.1f', x, y, z) end";
+        s.set_playlists(&cfg, vec![(info, script.to_vec())]);
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        (s, cfg, dir)
+    }
+
+    fn close_to(a: [f64; 3], b: [f64; 3]) {
+        assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-3), "{a:?} for {b:?}");
+    }
+
+    /// `server.spawnVehicle` makes records of the constructor's: off the
+    /// map, no authors, every one it was cut into named. Then
+    /// `moveGroup`, `setGroupPos` and `setGroupPosSafe` (v1.15.33
+    /// `sub_1405FC650`, `sub_1405FD7C0`; the rules as measured on it).
+    #[test]
+    fn a_group_goes_somewhere_as_it_stands() {
+        let (mut s, cfg, dir) = with_two("group");
+        let [x, y, z] = s.world.as_ref().unwrap().spawn_position();
+        let at = |by: [f64; 3]| sw_script::addon::translation([x + by[0], y + by[1], z + by[2]]);
+        let (ids, group) = Game { s: &mut s }.spawn_vehicle(0, "two", at([10.0, 30.0, 0.0])).unwrap();
+        assert_eq!(ids, [1, 2]);
+        for v in s.world.as_ref().unwrap().records() {
+            assert!(!v.record.on_map && v.record.player_created && v.definition.authors.is_empty() && v.group_id == group);
+        }
+        s.stream_now();
+        assert_eq!(s.world.as_ref().unwrap().spawned().len(), 2);
+        let frames = |s: &Sessions| [1, 2].map(|id| s.world.as_ref().unwrap().record(id).unwrap().frame());
+
+        // Moved: both by what the first one goes by, no teleport told.
+        let was = frames(&s);
+        s.peers[0].update_at = Some(0);
+        let m = Game { s: &mut s }.place_group(group, at([20.0, 40.0, 5.0]), true, false).unwrap();
+        assert_eq!(m, at([20.0, 40.0, 5.0]), "the matrix given, not the vehicle's");
+        let now = frames(&s);
+        close_to(now[0].pos, [m[12], m[13], m[14]]);
+        let by = [0, 1, 2].map(|k| now[0].pos[k] - was[0].pos[k]);
+        close_to(now[1].pos, [0, 1, 2].map(|k| was[1].pos[k] + by[k]));
+        assert_eq!(s.peers[0].events.iter().filter(|i| i.type_id == 181).count(), 2);
+        tick(&mut s, &cfg, 1, 42, &[]);
+        assert!(log_of(&s).is_empty());
+
+        // Set, a quarter turn about y with it: the second keeps its place
+        // to the first and turns with it.
+        let was = frames(&s);
+        let mut to = at([0.0, 50.0, 20.0]);
+        (to[0], to[2], to[8], to[10]) = (0.0, -1.0, 1.0, 0.0);
+        Game { s: &mut s }.place_group(group, to, false, false).unwrap();
+        let now = frames(&s);
+        close_to(now[0].pos, [to[12], to[13], to[14]]);
+        let apart = [0, 1, 2].map(|k| was[1].pos[k] - was[0].pos[k]);
+        assert!(apart[2] > 9.0, "{apart:?}");
+        close_to(now[1].pos, [to[12] + apart[2], to[13] + apart[1], to[14] - apart[0]]);
+        // Set again before it was let go: each is past its place by as much
+        // as its record is ahead of its body, as the original's were.
+        let ahead = [0, 1].map(|n| {
+            let body = s.world.as_ref().unwrap().record(1 + n as u32).unwrap().pose(0).0;
+            [0, 1, 2].map(|k| now[n].pos[k] - body[k])
+        });
+        let to = at([0.0, 60.0, 20.0]);
+        Game { s: &mut s }.place_group(group, to, false, false).unwrap();
+        close_to(frames(&s)[0].pos, [0, 1, 2].map(|k| to[12 + k] + ahead[0][k]));
+        tick(&mut s, &cfg, 1, 42, &[]);
+        tick(&mut s, &cfg, 1, 42, &[]);
+        let told = log_of(&s);
+        assert_eq!(told.len(), 4, "{told:?}");
+        assert!(told[0].starts_with(&format!("1 -1 {:.1} ", was[0].pos[0])) && told[1].starts_with("2 -1 "), "{told:?}");
+
+        // Safe: each keeps clear by itself, the answer is the last one's.
+        s.stream_now();
+        let to = at([0.0, 70.0, 20.0]);
+        let last = Game { s: &mut s }.place_group(group, to, false, true).unwrap();
+        close_to(frames(&s)[1].pos, [last[12], last[13], last[14]]);
+        assert_eq!(Game { s: &mut s }.place_group(99, to, false, true), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `server.isLocationClear` (`sub_1405FBF50`): a loaded vehicle is its
+    /// bodies' box, also of a player's; one not loaded before a point; one
+    /// despawned this tick is not there.
+    #[test]
+    fn a_location_is_clear_of_the_bodies_of_vehicles() {
+        let (mut s, _, dir) = with_two("clear");
+        let [x, y, z] = s.world.as_ref().unwrap().spawn_position();
+        let to = sw_script::addon::translation([x + 10.0, y + 30.0, z]);
+        // A hardpoint's cell above it is in the box though not solid.
+        let kind = "<definition type=\"0\" mass=\"1\"><voxels><voxel flags=\"1\"><position/></voxel><voxel flags=\"0\"><position y=\"1\"/></voxel></voxels></definition>";
+        s.catalog.as_mut().unwrap().insert("01_block", sw_core::definition::ComponentDefinition::parse(kind).unwrap());
+        Game { s: &mut s }.spawn_vehicle(0, "two", to).unwrap();
+        let sizes = |s: &mut Sessions| Game { s }.vehicle_boxes().iter().map(|b| [0, 1, 2].map(|k| b[3 + k] - b[k])).collect::<Vec<_>>();
+        assert_eq!(sizes(&mut s), [[0.0; 3]; 2]);
+        s.stream_now();
+        for size in sizes(&mut s) {
+            close_to(size, [0.25, 0.5, 0.25]);
+        }
+        assert!(Game { s: &mut s }.despawn_vehicle(1, true));
+        assert_eq!((sizes(&mut s).len(), s.world.as_ref().unwrap().records().count()), (1, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An addon's object component is made whatever its type: with the
+    /// constructor's block (`sub_1404D7C80` case 1), as seen on the
+    /// original. Without the arid DLC a creature does not stay.
+    #[test]
+    fn an_object_component_of_every_type_is_made() {
+        let (info, folder) = component_playlist("types");
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.catalog = Some(super::super::tests::driving());
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        let fire = info.locations[0].components[1].clone();
+        s.set_playlists(&cfg, vec![(info, Vec::new())]);
+        let kinds = [1, 59, 64, 65, 66, 72, 73];
+        let made: Vec<u32> = kinds
+            .iter()
+            .map(|kind| {
+                let component = Component { kind: 1, dynamic_object_type: *kind, ..fire.clone() };
+                let spawn = ComponentSpawn { addon: 0, component: &component, at: sw_script::addon::translation([9000.0, 0.0, 0.0]), vehicle_file: None, parent_vehicle: 0 };
+                Game { s: &mut s }.spawn_component(&spawn).expect("made").id
+            })
+            .collect();
+        assert!(made.windows(2).all(|w| w[1] == w[0] + 1), "{made:?}");
+        let there = |s: &Sessions| s.streamer.away.iter().filter(|o| o.is_mission && made.contains(&(o.id as u32))).map(|o| o.kind()).collect::<Vec<_>>();
+        assert_eq!(there(&s), kinds.map(|k| k as u32));
+        for id in &made {
+            assert_eq!(Game { s: &mut s }.object(*id).unwrap().name, fire.display_name);
+        }
+        tick(&mut s, &cfg, 1, 42, &[]);
+        assert_eq!(there(&s), [1, 59, 64, 65, 66, 73], "a creature needs the arid DLC");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -3838,6 +4389,86 @@ mod tests {
             </components></l></locations></locations></playlist>"#;
         let playlist = crate::playlist::parse(xml).unwrap();
         (AddonInfo { name: "Components".into(), path: "c".into(), file_store: 4, locations: playlist.locations, folder: Some(folder.clone()) }, folder)
+    }
+
+    /// What a function brings about is told before it returns, as asked on
+    /// the original: a component with its vehicle, a despawn while the
+    /// vehicle is still there - it is until the tick ends -, and a despawn of
+    /// one that is not.
+    #[test]
+    fn addons_are_told_from_inside_the_function() {
+        let (info, folder) = component_playlist("inside");
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.catalog = Some(super::super::tests::driving());
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let script = b"heard = ''\n\
+            local function note(t) heard = heard .. t .. ';' end\n\
+            local function there(v) local _, ok = server.getVehicleData(v) return tostring(ok) end\n\
+            function onVehicleSpawn() note('vehicle') end\n\
+            function onGroupSpawn() note('group') end\n\
+            function onSpawnAddonComponent(_, _, kind) note(kind) end\n\
+            function onVehicleDespawn(v) note('despawn ' .. there(v)) end\n\
+            function onCustomCommand(_, _, _, _, c) note(c) end\n\
+            function onTick() n = (n or 0) + 1\n\
+              if n == 1 then boat = server.spawnAddonComponent(matrix.translation(100, 2, 300), 0, 0, 2).id note('made') end\n\
+              if n == 2 then server.command('?hey') note('said')\n\
+                note(tostring(server.despawnVehicle(boat, true))) note(there(boat)) end\n\
+              if n == 3 then note(there(boat)) note(tostring(server.despawnVehicle(boat, true))) end end";
+        s.set_playlists(&cfg, vec![(info, script.to_vec())]);
+        for _ in 0..3 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        let heard = global_text(&s, "heard").unwrap();
+        assert!(heard.ends_with("vehicle;group;vehicle;made;?hey;said;despawn true;true;true;false;despawn false;false;"), "{heard}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The zones with `show_zone_on_map` are told to the players (event 140,
+    /// `sub_140538AF0`), one fixed to a vehicle again where that goes, and
+    /// `server.getZones` says the same place.
+    #[test]
+    fn zones_on_the_map_are_told_and_go_with_their_vehicle() {
+        let (mut info, folder) = component_playlist("map zones");
+        let pad = &mut info.locations[0].components[0];
+        (pad.show_on_map, pad.name, pad.display_name) = (true, "type=camp,hospital".into(), "The Boat's".into());
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.catalog = Some(super::super::tests::driving());
+        tick(&mut s, &cfg, 1, 42, &[named("alice")]);
+        tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
+        let script = b"n = 0 function onTick() n = n + 1\n\
+            local m = matrix.translation(100, 2, 300)\n\
+            if n == 1 then server.spawnAddonComponent(m, 0, 0, 0)\n\
+              boat = server.spawnAddonComponent(m, 0, 0, 2, -1).vehicle_ids[1]\n\
+              server.spawnAddonComponent(m, 0, 0, 0, boat) end\n\
+            if n == 150 then server.setVehiclePos(boat, matrix.translation(100, 2, 340)) end\n\
+            x, _, z = matrix.position(server.getZones('type=camp')[2].transform) end";
+        s.set_playlists(&cfg, vec![(info, script.to_vec())]);
+        let mut told: Vec<(u32, u32, String, [f64; 3])> = Vec::new();
+        for _ in 0..300 {
+            let out = tick(&mut s, &cfg, 1, 42, &[]);
+            told.extend(items_to(&out, 1).iter().filter(|i| i.type_id == 140).map(|i| match Event::decode_body(140, &mut sw_proto::Reader::new(&i.body)) {
+                Some(Event::UpdateMapAddonZone { position, name, zone, kind }) => (zone, kind, String::from_utf8(name).unwrap(), position),
+                other => panic!("{other:?}"),
+            }));
+        }
+        let addon = &s.addons().unwrap().list()[0];
+        assert!(addon.first_errors().is_empty(), "{:?}", addon.first_errors());
+        let boat = s.world.as_ref().unwrap().spawned().last().unwrap();
+        let (frame, middle) = (boat.frame(), boat.middle().unwrap());
+        let from = crate::vehicle::rotate(frame.rot, middle);
+        // The one that stands is told once, the boat's after each move.
+        assert!(told.iter().all(|t| (t.1, t.2.as_str()) == (1, "The Boat's")), "{told:?}");
+        assert_eq!(told.iter().filter(|t| t.0 == 0).map(|t| t.3).collect::<Vec<_>>(), [[100.0, 2.0, 300.0]]);
+        let moved: Vec<[f64; 3]> = told.iter().filter(|t| t.0 == 1).map(|t| t.3).collect();
+        assert!(moved.len() >= 2 && (moved[0][2] - 300.0).abs() < 10.0 && (moved.last().unwrap()[2] - 340.0).abs() < 10.0, "{moved:?}");
+        let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+        assert!(near(addon.global_number("x").unwrap(), frame.pos[0] + from[0]) && near(addon.global_number("z").unwrap(), frame.pos[2] + from[2]));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// `server.spawnAddonComponent` (`sub_1405AE120`): each kind of
@@ -4006,6 +4637,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// All of an environment location is made in a new world
+    /// (`sub_140545600`), kept by a save under the same ids, not made
+    /// again, and added to a save of before it was made.
+    #[test]
+    fn an_environment_location_is_made_once_for_a_world() {
+        let (mut info, folder) = component_playlist("environment");
+        (info.locations[0].env_mod, info.locations[0].env_spawn_count) = (true, 1);
+        let cfg = ServerConfig { dlc_arid: true, ..ServerConfig::default() };
+        let with_tile = || {
+            let mut world = crate::world::tests::sample();
+            let tile = Event::InitTile { x: 0, y: 1, name: b"data/tiles/test_tile.xml".to_vec(), flag: false };
+            crate::world::tests::add_recorded(&mut world, tile.to_item().unwrap());
+            world
+        };
+        let script = b"heard = ''\n\
+            function onSpawnAddonComponent(id, name, kind) heard = heard .. kind .. ' ' end\n\
+            function onVehicleSpawn(id, peer, x, y, z) heard = heard .. 'v' .. peer .. ' ' end";
+        let start = |world, back: Option<crate::save::AddonWorld>| {
+            let mut s = Sessions::new();
+            s.arid_dlc = true;
+            s.set_world(world);
+            s.catalog = Some(super::super::tests::driving());
+            if let Some(back) = back {
+                s.set_addon_world(back);
+                s.set_addon_savedata(Vec::new());
+            }
+            s.set_playlists(&cfg, vec![(info.clone(), script.to_vec())]);
+            s.run_addons();
+            s
+        };
+        // The vehicles, the objects (id and kind) and the zone's parent.
+        let there = |s: &Sessions| {
+            let vehicles: Vec<u32> = s.world.as_ref().unwrap().records().map(|v| v.id).collect();
+            let mut objects: Vec<(i32, u32)> = s.streamer.away.iter().chain(&s.loose).map(|o| (o.id, o.kind())).collect();
+            objects.sort_unstable();
+            let zones = &s.addons.as_ref().unwrap().state.zones;
+            (vehicles, objects, zones.iter().map(|z| z.parent_vehicle_id).collect::<Vec<_>>())
+        };
+        let kinds = |s: &Sessions| there(s).1.iter().map(|o| o.1).collect::<Vec<_>>();
+        let heard = |s: &Sessions| addon_global_string(&s.addons().unwrap().list()[0], "heard");
+
+        let mut s = start(with_tile(), None);
+        let made = there(&s);
+        assert_eq!((made.0.len(), made.1.len()), (1, 6));
+        assert_eq!(made.2, made.0, "the zone is fixed to the vehicle");
+        assert_eq!(heard(&s), "zone fire v-1 vehicle loot flare character animal creature ");
+        let parent = |s: &Sessions| s.streamer.away.iter().find(|o| o.kind() == 58).unwrap().fire_vehicle_parent_id;
+        assert_eq!(parent(&s), 0);
+        s.run_addons();
+        assert_eq!(there(&s), made);
+
+        let save = s.world_to_keep(None, &[]).unwrap();
+        let (kept, _) = crate::save::WorldSave::decode(&save.encode()).unwrap();
+        assert_eq!(kept, save);
+        let mut world = with_tile();
+        let back = kept.restore(&mut world, Some(&mut super::super::tests::driving()), None);
+        assert_eq!(back.notes, Vec::<String>::new());
+        let s = start(world, back.addon_world);
+        assert_eq!(there(&s), made);
+        assert_eq!(heard(&s), "");
+
+        // A world no addon ran in so far: a loaded scene gets none of it
+        // from the first ones (`sub_140613030`).
+        let mut none = Sessions::new();
+        none.set_world(with_tile());
+        let (kept, _) = crate::save::WorldSave::decode(&none.world_to_keep(None, &[]).unwrap().encode()).unwrap();
+        assert!(kept.addon_world.is_none() && kept.scene.is_some());
+        let mut world = with_tile();
+        let back = kept.restore(&mut world, Some(&mut super::super::tests::driving()), None);
+        let s = start(world, back.addon_world);
+        assert_eq!((there(&s), heard(&s)), ((vec![], vec![], vec![]), String::new()));
+
+        // As a server wrote it that made only the zones and path nodes.
+        let old = crate::save::WorldSave { scene: None, vehicles: Vec::new(), ..save };
+        let (old, _) = crate::save::WorldSave::decode(&old.encode()).unwrap();
+        assert!(old.scene.is_none());
+        let mut world = with_tile();
+        let back = old.restore(&mut world, Some(&mut super::super::tests::driving()), None);
+        let s = start(world, back.addon_world);
+        let now = there(&s);
+        assert_eq!((now.0.len(), kinds(&s)), (1, made.1.iter().map(|o| o.1).collect()));
+        assert_eq!(now.2, now.0, "one zone, fixed to the vehicle made now");
+        assert_eq!(heard(&s), "fire v-1 vehicle loot flare character animal creature ");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// `server.getFishData` / `getFishHotspots` (`sub_1405B6860`,
     /// `sub_140499BC0`).
     #[test]
@@ -4065,9 +4782,10 @@ mod tests {
         );
         s.set_addons(&cfg, vec![("Port".into(), "missions/port".into(), script.into_bytes())]);
         let first = tick(&mut s, &cfg, 1, 42, &[]);
-        // The server's copy right after the apply: diesel only among the
-        // liquids, 10 units (100 L).
+        // The server's copy as its peer takes the event in the next tick:
+        // diesel only among the liquids, 10 units (100 L).
         {
+            s.take_own_sets();
             let vehicle = s.world.as_ref().unwrap().spawned().iter().find(|v| v.id == id).unwrap();
             let (body, index) = find_listed(s.catalog.as_mut().unwrap(), &vehicle.definition, Listed::Water, &ComponentKey::Name(b"diesel_out".to_vec())).unwrap();
             let (v, _) = vehicle.logic.as_ref().unwrap().drive().fluids.tank(body, index as u32).unwrap();
@@ -4081,7 +4799,6 @@ mod tests {
         let cap = addon.global_number("cap").unwrap();
         assert!(cap > 100.0, "capacity {cap}");
         assert_eq!(addon.global_number("same"), addon.global_number("before"));
-        // A tick of the vehicle later the pipes have moved some.
         assert!((addon.global_number("after").unwrap() - 100.0).abs() < 5.0, "{:?}", addon.global_number("after"));
         assert!((addon.global_number("diesel").unwrap() - 100.0).abs() < 5.0);
         assert_eq!((addon.global("none"), addon.global("none_ok")), (Some(Nil), Some(Boolean(false))));
@@ -4097,6 +4814,31 @@ mod tests {
         assert!(items.iter().any(|i| i.type_id == 29));
         let keypad_events = items.iter().filter(|i| i.type_id == 27).count();
         assert!(keypad_events >= 1, "{keypad_events}");
+    }
+
+    /// What a script does to a vehicle with `server.addDamage` is told to
+    /// the addons, though a script is running as it happens (the original
+    /// makes it event 52 at the end of the world step, and its own peer's
+    /// apply calls `onVehicleDamaged`).
+    #[test]
+    fn damage_a_script_does_is_told_to_the_addons() {
+        let cfg = ServerConfig::default();
+        let (mut s, _) = crate::session::tests::two_in_the_world();
+        s.set_physics(None);
+        let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = (0..9).map(|i| ("01_block", 0, "", [i % 3, 0, i / 3], "")).collect();
+        let definition = crate::vehicle::Definition::parse(&crate::session::tests::built(&parts, &[]), Some(&mut crate::session::tests::driving())).unwrap();
+        let id = s.spawn_vehicle("plate", definition, Transform { pos: [0.0, 50.0, 0.0], ..Transform::default() }).unwrap();
+        s.stream_now();
+        let script = format!(
+            "t, told, sum = 0, 0, 0\n\
+             function onTick() t = t + 1 if t == 2 then done = server.addDamage({id}, 5, 1, 0, 1, 2) end end\n\
+             function onVehicleDamaged(v, amount) if v == {id} then told, sum = told + 1, sum + amount end end"
+        );
+        s.set_addons(&cfg, vec![("Hurts".into(), "missions/hurts".into(), script.into_bytes())]);
+        for _ in 0..4 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        assert_eq!(["told", "sum"].map(|n| global_number(&s, n)), [9.0, 27.0]);
     }
 
     /// `setVehicleWeapon` on a drum of the game: the count asked for, as
@@ -4395,7 +5137,8 @@ mod tests {
 
     /// The object functions on an addon's fire and a player's character:
     /// `getObjectPos`, `getObjectData` (`sub_1404463E0`), `setObjectPos`
-    /// (event 86), `despawnObject` (at once: event 79; not: kept, marked).
+    /// (event 86), `despawnObject` (at once: there until the end of the
+    /// tick, event 79; not: kept, marked).
     #[test]
     fn objects_are_read_moved_and_despawned() {
         let (info, folder) = component_playlist("objects");
@@ -4412,7 +5155,7 @@ mod tests {
               fire = server.spawnAddonComponent(matrix.translation(1, 2, 3), 0, 0, 1).object_id\n\
               loot = server.spawnAddonComponent(matrix.translation(4, 5, 6), 0, 0, 3).object_id\n\
               away_sim, away_ok = server.getObjectSimulating(fire) return end\n\
-              if done or loaded < 2 then return end done = true\n\
+              if done then _, later = server.getObjectPos(fire) end if done or loaded < 2 then return end done = true\n\
               sim, sim_ok = server.getObjectSimulating(fire)\n\
               local m, ok = server.getObjectPos(fire) fx = m[13] fok = ok\n\
               local d = server.getObjectData(fire) kind = d.object_type hp = d.hp incap = d.incapacitated dead = d.dead\n\
@@ -4438,8 +5181,9 @@ mod tests {
         assert_eq!((addon.global("incap"), addon.global("dead")), (Some(Boolean(false)), Some(Boolean(false))));
         assert_eq!(addon_global_string(addon, "player"), "alice");
         assert_eq!((addon.global("moved"), addon.global_number("fy")), (Some(Boolean(true)), Some(20_000.0)));
-        assert_eq!((addon.global("gone"), addon.global("still_there")), (Some(Boolean(true)), Some(Boolean(false))));
+        assert_eq!((addon.global("gone"), addon.global("still_there")), (Some(Boolean(true)), Some(Boolean(true))));
         assert_eq!((addon.global("kept"), addon.global("loot_there")), (Some(Boolean(true)), Some(Boolean(true))));
+        assert_eq!(addon.global("later"), Some(Boolean(false)));
         // A player's character is there, and stays.
         assert_eq!(addon.global("mine"), Some(Boolean(true)));
         assert!(s.peer(1).unwrap().character().is_some());
@@ -4526,10 +5270,9 @@ mod tests {
         assert_eq!(creature("beast"), (100.0, 28, 1.0));
         let Body::Character { character, vitals } = &added[&id("npc")].body else { panic!() };
         assert_eq!((character.outfit, character.color_seed, character.char_type, character.tail_offset, character.visual.is_male, vitals.clone()), (0, 0, 1, [0.0; 3], true, Vitals::default()));
-        // The teams of their definitions, the place the dog walks to.
+        // The teams of their definitions.
         let state = &s.addons.as_ref().unwrap().state;
         assert_eq!([state.ai[&id("dog")].team, state.ai[&id("wolf")].team, state.ai[&id("zombie")].team], [29, 28, 27]);
-        assert_eq!(state.creature_targets[&id("dog")], [9.0, 9.0, 9.0]);
     }
 
     /// `setAIVehicleTeam` (`sub_1405A6820`): the record's team and event
@@ -4574,7 +5317,9 @@ mod tests {
         assert!(addon.first_errors().is_empty(), "{:?}", addon.first_errors());
         use sw_script::mlua::Value::Boolean;
         assert_eq!((addon.global_number("dog"), addon.global("dog_ok")), (Some(-1.0), Some(Boolean(false))));
-        assert_eq!((addon.global("beast_ok"), addon.global("beast_there")), (Some(Boolean(true)), Some(Boolean(false))));
+        // Made, and gone by the end of the tick.
+        assert_eq!((addon.global("beast_ok"), addon.global("beast_there")), (Some(Boolean(true)), Some(Boolean(true))));
+        assert!(s.streamer.away.is_empty());
     }
 
     /// `server.getOceanTransform` (`sub_1405B0E20` -> `sub_140483620`): a
@@ -4854,7 +5599,8 @@ mod tests {
         // A player's character keeps its type: only the health is set.
         assert_eq!(crate::character::health(alice), Some(33.0));
         let b = s.peer(2).unwrap().character().unwrap();
-        assert_eq!(crate::character::health(b), Some(0.0));
+        // The host's copy dies with the next tick (`host_requests`).
+        assert_eq!(crate::character::health(b), Some(100.0));
         let b = b.id as u32;
         // bob is an admin now, and so not kicked; alice is.
         assert!(s.peer(2).unwrap().is_admin);
@@ -4889,6 +5635,8 @@ mod tests {
         kept.apply_access(AccessChange::Ban(9));
         kept.apply_access(AccessChange::AddAdmin(43));
         assert_eq!((kept.admins.as_slice(), kept.blacklist.as_slice()), (&[43][..], &[9][..]));
+        tick(&mut s, &cfg, 1, 42, &[]);
+        assert_eq!(crate::character::health(s.object_ref(b).unwrap()), Some(0.0));
     }
 
     /// The zones, the map id counter and the path nodes go into the save
@@ -4966,6 +5714,26 @@ mod tests {
         assert_eq!(global_text(&s, "heard").as_deref(), Some("map;spawn 6;spawn 5;load 5;tick 1;"));
     }
 
+    /// The queue's round has no end but the queue's (`sub_140613750` line
+    /// 1418): however much was queued, `onTick` comes after all of it, and
+    /// in a new world `onCreate`'s is told before the first tick
+    /// (`sub_140613030` line 155).
+    #[test]
+    fn all_that_is_queued_is_told_in_one_round() {
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        let script = b"told = 0 function onVehicleTeleport() told = told + 1 end function onTick() seen = told end\n\
+            function onCreate() made = told end";
+        s.set_addons(&ServerConfig::default(), vec![("Many".into(), "missions/many".into(), script.to_vec())]);
+        let read = |s: &Sessions, name: &str| s.addons().unwrap().list()[0].global_number(name);
+        for k in 0..1000 {
+            s.addon_queue("onVehicleTeleport", vec![Arg::Int(k), Arg::Int(-1), Arg::Num(0.0), Arg::Num(0.0), Arg::Num(0.0)]);
+        }
+        s.begin_tick(16, 16);
+        s.run_addons();
+        assert_eq!((read(&s, "made"), read(&s, "seen")), (Some(0.0), Some(1000.0)));
+    }
+
     /// `?reload_scripts`: the text read again from its folder, with the
     /// addon's `g_savedata` as it was before `onDestroy` and the zones there
     /// were. Of the callbacks waiting the old text hears what the original
@@ -5010,7 +5778,8 @@ mod tests {
         use sw_core::volcano::Volcano;
         let cfg = ServerConfig { admins: vec![42], ..ServerConfig::default() };
         let mut world = crate::world::tests::sample();
-        let volcano = Volcano { tile: (3, 4), position: [3000.0, 90.0, 4000.0], capable: true, ..Volcano::default() };
+        let mut volcano = Volcano::default();
+        (volcano.tile, volcano.position, volcano.capable) = ((3, 4), [3000.0, 90.0, 4000.0], true);
         let blobs = [vec![0, 0], vec![0; 12], vec![0], Volcano::write_blob(&[volcano]), vec![], vec![]];
         crate::world::tests::add_recorded(&mut world, Event::LoadEnvState { blobs }.to_item().unwrap());
         for (x, y, name) in [(3, 4, "data/tiles/lava.xml"), (0, 1, "")] {

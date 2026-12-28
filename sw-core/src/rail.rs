@@ -69,6 +69,16 @@ pub struct Track {
 pub struct Rails {
     pub nodes: Vec<Node>,
     pub segments: Vec<Segment>,
+    /// The segments whose box reaches into a square of [`CELL`] metres (x,
+    /// z), in their order: a bogie off the rails looks for one every tick.
+    cells: std::collections::HashMap<[i32; 2], Vec<u32>>,
+}
+
+/// A side of the squares of [`Rails::cells`].
+const CELL: f64 = 64.0;
+
+fn cell(v: f64) -> i32 {
+    (v / CELL).floor() as i32
 }
 
 /// How near two nodes are made one: under a metre (squared, in single
@@ -229,12 +239,18 @@ impl Rails {
     /// box 10 m past the two ends (`sub_1401AEFA0`).
     fn cut(&mut self) {
         self.segments.clear();
+        self.cells.clear();
         for (i, node) in self.nodes.iter().enumerate() {
             for link in &node.links {
                 let Some(other) = self.nodes.get(link.to as usize) else { continue };
                 let (a, b) = (node.position, other.position);
                 let low = [0, 1, 2].map(|k| (if b[k] <= a[k] { b[k] } else { a[k] }) - BOX);
                 let high = [0, 1, 2].map(|k| (if a[k] <= b[k] { b[k] } else { a[k] }) + BOX);
+                for x in cell(low[0])..=cell(high[0]) {
+                    for z in cell(low[2])..=cell(high[2]) {
+                        self.cells.entry([x, z]).or_default().push(self.segments.len() as u32);
+                    }
+                }
                 self.segments.push(Segment { from: i as u32, to: link.to, length: link.length, dir: link.dir, low, high });
             }
         }
@@ -243,7 +259,8 @@ impl Rails {
     /// The segments whose box holds a point (`sub_1406FD650` with a box of
     /// no size).
     pub fn segments_at(&self, p: [f64; 3]) -> impl Iterator<Item = &Segment> + '_ {
-        self.segments.iter().filter(move |s| (0..3).all(|k| s.low[k] <= p[k] && p[k] <= s.high[k]))
+        let near = self.cells.get(&[cell(p[0]), cell(p[2])]).map_or(&[][..], |c| &c[..]);
+        near.iter().map(|&i| &self.segments[i as usize]).filter(move |s| (0..3).all(|k| s.low[k] <= p[k] && p[k] <= s.high[k]))
     }
 
     /// The nearest node with three links or more within `radius` of a place
@@ -334,6 +351,11 @@ mod tests {
         // A segment for each link, each way, boxed 10 m past its ends.
         assert_eq!(rails.segments.len(), 4);
         assert_eq!(rails.segments[1], Segment { from: 1, to: 0, length: 500.0, dir: [-1.0, 0.0, 0.0], low: [-10.0, 0.0, -10.0], high: [510.0, 20.0, 10.0] });
+        // The squares give what going through all of them would.
+        for p in (-60..1100).step_by(7).flat_map(|x| [-11.0, -10.0, 0.0, 9.5, 64.0].map(|z| [f64::from(x), 5.0, z])) {
+            let all: Vec<_> = rails.segments.iter().filter(|s| (0..3).all(|k| s.low[k] <= p[k] && p[k] <= s.high[k])).collect();
+            assert_eq!(rails.segments_at(p).collect::<Vec<_>>(), all, "{p:?}");
+        }
         assert_eq!(rails.segments_at([700.0, 10.0, 3.0]).map(|s| (s.from, s.to)).collect::<Vec<_>>(), [(1, 2), (2, 1)]);
     }
 

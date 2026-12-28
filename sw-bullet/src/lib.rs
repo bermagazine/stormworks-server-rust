@@ -103,6 +103,10 @@ mod ffi {
         pub fn swb_world_stock_compound_pairs(w: *mut SwWorld);
         #[cfg(test)]
         pub fn swb_world_stock_mesh_pairs(w: *mut SwWorld);
+        #[cfg(test)]
+        pub fn swb_world_stock_solver(w: *mut SwWorld);
+        #[cfg(test)]
+        pub fn swb_world_shared_pairs(w: *mut SwWorld) -> c_int;
         pub fn swb_set_stock_mesh(on: c_int);
         pub fn swb_world_set_collision_threads(w: *mut SwWorld, threads: c_int);
         pub fn swb_world_step(w: *mut SwWorld) -> c_int;
@@ -144,6 +148,8 @@ mod ffi {
         pub fn swb_body_box(w: *mut SwWorld, half: *const f64, mass: f64, pose: *const f64, group: c_int, mask: c_int, friction: f64, user: u64) -> *mut SwBody;
         pub fn swb_body_set_ccd(b: *mut SwBody, threshold: f64, radius: f64);
         pub fn swb_body_set_angular_factor(b: *mut SwBody, factor: f64);
+        pub fn swb_body_set_angular_factor_axes(b: *mut SwBody, factor: *const f64);
+        pub fn swb_body_capsule_z(w: *mut SwWorld, radius: f64, height: f64, mass: f64, pose: *const f64, group: c_int, mask: c_int, friction: f64, user: u64) -> *mut SwBody;
         pub fn swb_body_set_mass(b: *mut SwBody, mass: f64);
         pub fn swb_body_set_friction(b: *mut SwBody, friction: f64);
         pub fn swb_body_set_world_transform(b: *mut SwBody, pose: *const f64);
@@ -154,6 +160,7 @@ mod ffi {
         pub fn swb_body_set_gravity(b: *mut SwBody, g: *const f64);
         pub fn swb_body_set_damping(b: *mut SwBody, linear: f64, angular: f64);
         pub fn swb_body_set_sleeping_thresholds(b: *mut SwBody, linear: f64, angular: f64);
+        pub fn swb_body_set_idle(b: *mut SwBody, seconds: f64);
         pub fn swb_body_set_velocity(b: *mut SwBody, v: *const f64, w: *const f64);
         pub fn swb_body_set_pose(b: *mut SwBody, pose: *const f64);
         pub fn swb_body_place_static(w: *mut SwWorld, b: *mut SwBody, pose: *const f64);
@@ -163,6 +170,7 @@ mod ffi {
         pub fn swb_body_mass(b: *const SwBody, out: *mut f64);
         pub fn swb_body_ignore(w: *mut SwWorld, a: *mut SwBody, b: *mut SwBody, ignore: c_int);
         pub fn swb_body_aabb(b: *const SwBody, skip: c_int, out: *mut f64) -> c_int;
+        pub fn swb_body_reaches(b: *const SwBody, skip: c_int, below: f64, above: f64) -> c_int;
         pub fn swb_body_wide_aabb(b: *const SwBody, out: *mut f64);
         pub fn swb_body_child(b: *const SwBody, index: c_int, pose: *mut f64, kind: *mut c_int, tag: *mut c_int) -> c_int;
 
@@ -181,6 +189,8 @@ mod ffi {
         pub fn swb_slider_frames(j: *mut SwJoint, fa: *const f64, fb: *const f64);
         pub fn swb_fixed(w: *mut SwWorld, a: *mut SwBody, b: *mut SwBody, fa: *const f64, fb: *const f64) -> *mut SwJoint;
         pub fn swb_point(w: *mut SwWorld, a: *mut SwBody, b: *mut SwBody, pa: *const f64, pb: *const f64, nocollide: c_int) -> *mut SwJoint;
+        pub fn swb_fixed_frames(j: *mut SwJoint, fa: *const f64, fb: *const f64);
+        pub fn swb_point_pivot(j: *mut SwJoint, pa: *const f64);
         pub fn swb_cone_twist(w: *mut SwWorld, a: *mut SwBody, b: *mut SwBody, fa: *const f64, fb: *const f64) -> *mut SwJoint;
         pub fn swb_cone_twist_limit(j: *mut SwJoint, swing1: f64, swing2: f64, twist: f64, softness: f64, bias: f64, relaxation: f64);
         pub fn swb_cone_twist_damping(j: *mut SwJoint, damping: f64);
@@ -194,6 +204,7 @@ mod ffi {
         pub fn swb_rope_anchor(r: *mut SwRope, node: c_int, b: *mut SwBody, local: *const f64);
         pub fn swb_rope_rest_length(r: *mut SwRope, length: f64);
         pub fn swb_rope_force(r: *mut SwRope, node: c_int, f: *const f64);
+        pub fn swb_rope_velocity(r: *mut SwRope, node: c_int, v: *const f64);
         pub fn swb_rope_anchor_impulse(r: *const SwRope, i: c_int, out: *mut f64) -> c_int;
         pub fn swb_rope_damping(r: *mut SwRope, damping: f64);
         pub fn swb_rope_nodes(r: *const SwRope, out: *mut f64, capacity: c_int) -> c_int;
@@ -819,6 +830,14 @@ impl World {
         self.keep(raw)
     }
 
+    /// The same along Z.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_capsule_z(&mut self, radius: f64, height: f64, mass: f64, pose: Pose, groups: Option<(i32, i32)>, friction: f64, user: u64) -> Body {
+        let (group, mask) = filter(groups);
+        let raw = unsafe { ffi::swb_body_capsule_z(self.raw, radius, height, mass.max(0.0), pose.raw().as_ptr(), group, mask, friction, user) };
+        self.keep(raw)
+    }
+
     /// A `btSphereShape`, Bullet's inertia of it; never put to sleep with
     /// `no_sleep`. The mass is taken as it is, as the original's
     /// `event_create_sphere` (`sub_1400F5A50`) takes it: the body set-up
@@ -868,6 +887,13 @@ impl World {
     pub fn set_angular_factor(&mut self, body: Body, factor: f64) {
         if let Some(raw) = self.body(body) {
             unsafe { ffi::swb_body_set_angular_factor(raw, factor) }
+        }
+    }
+
+    /// An angular factor for each axis.
+    pub fn set_angular_factor_axes(&mut self, body: Body, factor: [f64; 3]) {
+        if let Some(raw) = self.body(body) {
+            unsafe { ffi::swb_body_set_angular_factor_axes(raw, factor.as_ptr()) }
         }
     }
 
@@ -1021,6 +1047,14 @@ impl World {
         }
     }
 
+    /// `setDeactivationTime` (`sub_1401089D0`): as if it had been at rest
+    /// for so long.
+    pub fn set_idle(&mut self, body: Body, seconds: f64) {
+        if let Some(raw) = self.body(body) {
+            unsafe { ffi::swb_body_set_idle(raw, seconds) }
+        }
+    }
+
     pub fn set_velocity(&mut self, body: Body, velocity: [f64; 3], spin: [f64; 3]) {
         if let Some(raw) = self.body(body) {
             unsafe { ffi::swb_body_set_velocity(raw, velocity.as_ptr(), spin.as_ptr()) }
@@ -1086,6 +1120,15 @@ impl World {
         let mut out = [0.0; 6];
         let skip = if skip == 0 { i32::MIN } else { skip };
         (unsafe { ffi::swb_body_aabb(raw, skip, out.as_mut_ptr()) } != 0).then(|| ([out[0], out[1], out[2]], [out[3], out[4], out[5]]))
+    }
+
+    /// Whether the box of [`World::aabb`] goes below `below` and above
+    /// `above`, had without going through a large compound's children.
+    pub fn reaches(&self, body: Body, skip: i32, below: f64, above: f64) -> Option<(bool, bool)> {
+        let raw = self.body(body)?;
+        let skip = if skip == 0 { i32::MIN } else { skip };
+        let sides = unsafe { ffi::swb_body_reaches(raw, skip, below, above) };
+        (sides >= 0).then_some((sides & 1 != 0, sides & 2 != 0))
     }
 
     /// The box about the box of a body's shape, turned with it: never
@@ -1226,6 +1269,20 @@ impl World {
         let (ra, rb) = (self.body(a)?, self.body(b)?);
         let raw = unsafe { ffi::swb_point(self.raw, ra, rb, pivots[0].as_ptr(), pivots[1].as_ptr(), c_int::from(nocollide)) };
         self.keep_joint(raw, a, b)
+    }
+
+    /// A fixed constraint's two frames, given anew.
+    pub fn fixed_frames(&mut self, joint: Joint, frames: [Frame; 2]) {
+        if let Some(raw) = self.joint(joint) {
+            unsafe { ffi::swb_fixed_frames(raw, frames[0].raw().as_ptr(), frames[1].raw().as_ptr()) }
+        }
+    }
+
+    /// Where a ball socket sits on its first body, given anew.
+    pub fn point_pivot(&mut self, joint: Joint, pivot: [f64; 3]) {
+        if let Some(raw) = self.joint(joint) {
+            unsafe { ffi::swb_point_pivot(raw, pivot.as_ptr()) }
+        }
     }
 
     /// A `btConeTwistConstraint` (Bullet 2.87's own: the cone about the
@@ -1444,6 +1501,13 @@ impl World {
         Ghost(self.ghosts.len() as u32 - 1)
     }
 
+    /// A ghost does not see a body, or does again.
+    pub fn ghost_ignores(&mut self, ghost: Ghost, body: Body, on: bool) {
+        if let (Some(raw), Some(b)) = (self.ghost(ghost), self.body(body)) {
+            unsafe { ffi::swb_ghost_ignore(raw, b, c_int::from(on)) }
+        }
+    }
+
     fn ghost(&self, ghost: Ghost) -> Option<*mut ffi::SwGhost> {
         self.ghosts.get(ghost.0 as usize).copied().filter(|g| !g.is_null())
     }
@@ -1523,6 +1587,13 @@ impl World {
     pub fn rope_force(&mut self, rope: Rope, node: u32, force: [f64; 3]) {
         if let Some(raw) = self.rope(rope) {
             unsafe { ffi::swb_rope_force(raw, node as c_int, force.as_ptr()) }
+        }
+    }
+
+    /// How fast a node goes from now on.
+    pub fn set_rope_velocity(&mut self, rope: Rope, node: u32, velocity: [f64; 3]) {
+        if let Some(raw) = self.rope(rope) {
+            unsafe { ffi::swb_rope_velocity(raw, node as c_int, velocity.as_ptr()) }
         }
     }
 
@@ -1766,6 +1837,25 @@ mod tests {
         }
     }
 
+    /// A body put in turned has the inertia of the unturned one until its
+    /// first sub-step has moved it (`add_body`): a long box a quarter turn
+    /// about, twisted about its long axis.
+    #[test]
+    fn the_first_sub_step_takes_the_inertia_of_the_unturned_body() {
+        let mut world = World::new(60);
+        let quarter = std::f64::consts::FRAC_1_SQRT_2;
+        let inertia = box_inertia(12.0, [1.0, 1.0, 5.0]);
+        let body = world.add_compound(one_box([0.5, 0.5, 2.5]), 12.0, Some(inertia), Pose { position: [0.0, 10.0, 0.0], rotation: [0.0, quarter, 0.0, quarter] }, None, 0.8, 1);
+        let mut spin = 0.0;
+        for moment in [inertia[0], inertia[2]] {
+            world.apply_force(body, [0.0; 3], [1.0, 0.0, 0.0]);
+            world.step();
+            let now = world.state(body).unwrap().spin[0];
+            assert!((now - spin - 1.0 / 60.0 / moment).abs() < 1e-6, "{now} {spin} {moment}");
+            spin = now;
+        }
+    }
+
     /// A box on a hinge about the world's Y axis, on a static post.
     fn turntable(world: &mut World, mass: f64) -> (Body, Joint) {
         let post = world.add_compound(one_box([0.1; 3]), 0.0, None, Pose::at([0.0, 5.0, 0.0]), None, 0.8, 1);
@@ -1918,6 +2008,44 @@ mod tests {
         let through = world.ray([0.0, rest.position[1], 2.0], [0.0, rest.position[1] - 0.12, -2.0], &[], TAG_CORE);
         let met = world.ray([0.0, rest.position[1] - 0.1, 2.0], [0.0, rest.position[1] - 0.1, -2.0], &[], 0);
         assert!(through.is_none_or(|h| h.user != 3) && met.is_some_and(|h| h.user == 3), "{through:?} {met:?}");
+    }
+
+    /// [`World::reaches`] says of a compound's box what [`World::aabb`]
+    /// does, however it is turned and wherever it is.
+    #[test]
+    fn a_compound_reaches_as_low_and_high_as_its_box() {
+        let mut world = World::new(180);
+        let mut shape = Compound::new();
+        for i in 0..40 {
+            let at = f64::from(i);
+            shape.add_box(Pose::at([at * 0.25 - 5.0, (at * 1.7).sin(), (at * 0.9).cos() * 2.0]), [0.125, 0.25, 0.4], if i % 7 == 0 { TAG_CORE } else { 0 });
+        }
+        let long = world.add_compound(shape, 60.0, None, Pose::at([0.0; 3]), None, 0.8, 1);
+        let core = world.add_compound({
+            let mut ball = Compound::new();
+            ball.add_sphere(Pose::at([0.0; 3]), 0.1, TAG_CORE);
+            ball
+        }, 60.0, None, Pose::at([0.0; 3]), None, 0.8, 2);
+        let single = world.add_box([0.4, 0.25, 0.3], 1.0, Pose::at([0.0; 3]), None, 0.6, 3);
+        let mut seen = [0; 4];
+        for k in 0..4000 {
+            let k = f64::from(k);
+            let half = [(k * 0.37).sin(), (k * 0.11).cos(), (k * 0.23).sin(), (k * 0.05).cos() + 1.1];
+            let length = half.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let pose = Pose { position: [k, (k * 0.013).sin() * 9.0, -k], rotation: half.map(|v| v / length) };
+            for body in [long, core, single] {
+                world.set_pose(body, pose);
+                for skip in [0, TAG_CORE] {
+                    let wanted = world.aabb(body, skip).map(|(low, high)| (low[1] < -1.0, high[1] > 1.0));
+                    assert_eq!(world.reaches(body, skip, -1.0, 1.0), wanted, "{k} {skip}");
+                    if let Some((under, over)) = wanted {
+                        seen[usize::from(under) * 2 + usize::from(over)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+        assert_eq!(world.reaches(core, TAG_CORE, -1.0, 1.0), None);
     }
 
     #[test]
@@ -2119,6 +2247,189 @@ mod tests {
             assert!(touching > 1000, "{touching}");
         }
     }
+
+    /// islands.cpp against Bullet's own loop over the islands: machines of
+    /// six boxes on hinges with motors, a slider, a point and a fixed joint
+    /// (some hung from a post that stands), stacks and single boxes, dropped
+    /// so that islands meet, part and fall asleep, for 6 s; every body's
+    /// state, contact and joint's impulse the same to the last bit, tick
+    /// after tick. And again with a kinematic plate under some of them.
+    #[test]
+    fn islands_solved_side_by_side_are_solved_as_bullet_does() {
+        fn scene(plate: bool) -> (World, Vec<Body>, Vec<Joint>) {
+            let mut world = World::new(180);
+            world.add_mesh(&FLOOR, Some((STATIC_FILTER, ALL_FILTER)), 0.8, GROUND).unwrap();
+            let (mut bodies, mut joints) = (Vec::new(), Vec::new());
+            if plate {
+                let plate = world.add_box([6.0, 0.25, 6.0], 500.0, Pose::at([0.0, 0.25, 0.0]), Some((STATIC_FILTER, ALL_FILTER)), 0.8, 2);
+                world.set_collision_flags(plate, 2);
+            }
+            let axis = |origin: [f64; 3]| Frame::at(origin);
+            let mut post = None;
+            for k in 0..24u32 {
+                let (x, z) = (f64::from(k % 6) * 5.0 - 13.0, f64::from(k / 6) * 6.0 - 9.0);
+                let lift = 1.0 + f64::from(k % 5) * 0.4;
+                let box_at = |world: &mut World, p: [f64; 3], mass: f64| world.add_box([0.4, 0.25, 0.3], mass, Pose::at(p), None, 0.6, 100 + u64::from(k));
+                let parts: Vec<Body> = (0..6).map(|i| box_at(&mut world, [x + f64::from(i % 3), lift + 0.6 * f64::from(i / 3), z], 20.0 + 3.0 * f64::from(i))).collect();
+                match k % 4 {
+                    // Loose: two rows of a stack.
+                    0 => {}
+                    kind => {
+                        let near = [axis([0.5, 0.0, 0.0]), axis([-0.5, 0.0, 0.0])];
+                        let over = [axis([0.0, 0.3, 0.0]), axis([0.0, -0.3, 0.0])];
+                        let hinge = world.add_hinge(parts[0], parts[1], near, true).unwrap();
+                        world.hinge_motor(hinge, true, 2.0 - f64::from(k) * 0.2, 5.0);
+                        world.set_feedback(hinge, true);
+                        let slider = world.add_slider(parts[1], parts[2], near, true).unwrap();
+                        world.slider_limits(slider, [-0.1, 0.3], [0.0, 0.0]);
+                        world.slider_motor(slider, true, 0.5, 200.0);
+                        joints.extend([hinge, slider]);
+                        joints.push(world.add_fixed(parts[0], parts[3], over).unwrap());
+                        joints.push(world.add_point(parts[1], parts[4], [[0.0, 0.3, 0.0], [0.0, -0.3, 0.0]], true).unwrap());
+                        // One on a standing post; one on a kinematic one,
+                        // which every second such machine has in common with
+                        // the one before.
+                        if kind != 1 {
+                            let new = kind == 3 || k % 8 == 2;
+                            let (on, at) = post.filter(|_| !new).unwrap_or_else(|| {
+                                let at = [x + 2.0, lift + 1.5, z];
+                                let body = world.add_box([0.1; 3], if kind == 3 { 0.0 } else { 12.5 }, Pose::at(at), Some((STATIC_FILTER, ALL_FILTER)), 0.8, 3);
+                                world.set_collision_flags(body, if kind == 3 { 1 } else { 6 });
+                                (body, at)
+                            });
+                            joints.push(world.add_hinge(on, parts[5], [axis([x + 2.0 - at[0], lift + 1.0 - at[1], z - at[2]]), axis([0.0, 0.4, 0.0])], true).unwrap());
+                            if kind == 2 {
+                                post = Some((on, at));
+                            }
+                        }
+                    }
+                }
+                // One of them thrown at the next.
+                world.set_velocity(parts[k as usize % 6], [if k % 3 == 0 { 6.0 } else { 0.0 }, 0.0, if k % 5 == 0 { -5.0 } else { 0.0 }], [0.0, f64::from(k), 0.0]);
+                bodies.extend(parts);
+            }
+            (world, bodies, joints)
+        }
+        for (threads, plate) in [(1, false), (4, false), (4, true)] {
+            let (mut ours, bodies, joints) = scene(plate);
+            ours.set_collision_threads(threads);
+            let (mut stock, _, _) = scene(plate);
+            unsafe { ffi::swb_world_stock_solver(stock.raw) };
+            let (mut touching, mut slept) = (0, 0);
+            for tick in 0..360 {
+                ours.step();
+                stock.step();
+                for &b in &bodies {
+                    assert_eq!(format!("{:?}", ours.state(b)), format!("{:?}", stock.state(b)), "{threads} thread(s), plate {plate}, tick {tick}");
+                    assert_eq!(ours.is_sleeping(b), stock.is_sleeping(b));
+                    slept += usize::from(ours.is_sleeping(b));
+                }
+                for &j in &joints {
+                    assert_eq!(format!("{:?}", ours.applied_impulse(j)), format!("{:?}", stock.applied_impulse(j)), "{threads} thread(s), plate {plate}, tick {tick}");
+                }
+                let (a, b) = (ours.contacts(), stock.contacts());
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "{threads} thread(s), plate {plate}, tick {tick}");
+                touching += a.iter().filter(|c| c.users.iter().all(|&u| u >= 100)).count();
+            }
+            // They met each other, and some came to rest.
+            assert!(touching > 1000 && slept > 0, "{touching} {slept}");
+        }
+    }
+
+    /// Pairs gone through by several threads (parallel.cpp: the longest
+    /// first, and those of two bodies that do not move within a step left
+    /// out once they were found apart in it) against one thread's: players'
+    /// kinematic capsules and ghosts, walked over the ground, into it and
+    /// out of it, among boxes that fall and are run into.
+    #[test]
+    fn pairs_collided_side_by_side_are_collided_as_by_one_thread() {
+        let scene = |threads: usize| {
+            let mut world = World::new(180);
+            world.set_collision_threads(threads);
+            for k in 0..6 {
+                let floor = FLOOR.map(|p| [p[0] * 0.2 + f64::from(k) * 3.0 - 7.0, f64::from(k % 2) * 0.1, p[2] * 0.2]);
+                world.add_mesh(&floor, Some((STATIC_FILTER, ALL_FILTER)), 0.8, GROUND).unwrap();
+            }
+            let walkers: Vec<Body> = (0..12)
+                .map(|k| {
+                    let body = world.add_box([0.2, 0.6, 0.2], 12.5, Pose::at([0.0, 3.0, f64::from(k)]), Some((STATIC_FILTER, ALL_FILTER)), 0.5, 200 + k as u64);
+                    world.set_collision_flags(body, if k % 2 == 0 { 6 } else { 2 });
+                    body
+                })
+                .collect();
+            let boxes: Vec<Body> = (0..12).map(|k| world.add_box([0.3; 3], 5.0, Pose::at([f64::from(k) - 6.0, 2.0 + f64::from(k % 3), 0.5]), None, 0.6, 100 + k as u64)).collect();
+            (world, walkers, boxes)
+        };
+        let (mut one, walkers, boxes) = scene(1);
+        let (mut four, _, _) = scene(4);
+        let mut touched = 0;
+        for tick in 0..600 {
+            let t = f64::from(tick);
+            for (k, &walker) in walkers.iter().enumerate() {
+                // Some stand still for a while.
+                let t = if (tick / 50 + k as i32) % 4 == 0 { f64::from(tick / 50) * 50.0 } else { t };
+                let k = k as f64;
+                let pose = Pose::at([(t * 0.02 + k).sin() * 7.0, 0.65 + (t * 0.05 + k).sin() * 0.3, (t * 0.013 + 2.0 * k).cos() * 3.0]);
+                one.set_pose(walker, pose);
+                four.set_pose(walker, pose);
+            }
+            one.step();
+            four.step();
+            for &b in boxes.iter().chain(&walkers) {
+                assert_eq!(format!("{:?}", one.state(b)), format!("{:?}", four.state(b)), "tick {tick}");
+            }
+            let (a, b) = (one.contacts(), four.contacts());
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "tick {tick}");
+            touched += a.iter().filter(|c| c.users.iter().any(|&u| u >= 200)).count();
+        }
+        assert!(touched > 500, "{touched}");
+    }
+
+    /// A large hull that slides over bumpy ground, its children shared out
+    /// between threads, against one thread's: every state and every contact
+    /// the same to the last bit, in the same order.
+    #[test]
+    fn the_children_of_one_large_hull_are_collided_side_by_side() {
+        let scene = |threads: usize| {
+            let mut world = World::new(180);
+            world.set_collision_threads(threads);
+            let mut corners = Vec::new();
+            for i in 0..40 {
+                for j in 0..40 {
+                    let (x, z) = (f64::from(i) * 0.5 - 10.0, f64::from(j) * 0.5 - 10.0);
+                    let p = |x: f64, z: f64| [x, 0.12 * (1.3 * x).sin() * (0.9 * z).cos(), z];
+                    let (x1, z1) = (x + 0.5, z + 0.5);
+                    corners.extend([p(x, z), p(x, z1), p(x1, z1), p(x, z), p(x1, z1), p(x1, z)]);
+                }
+            }
+            world.add_mesh(&corners, Some((STATIC_FILTER, ALL_FILTER)), 0.8, GROUND).unwrap();
+            let mut hull = Compound::new();
+            for x in 0..32 {
+                for z in 0..24 {
+                    hull.add_box(Pose::at([f64::from(x) * 0.25 - 3.875, 0.0, f64::from(z) * 0.25 - 2.875]), [0.123; 3], 0);
+                }
+            }
+            let body = world.add_compound(hull, 4000.0, None, Pose { position: [0.0, 0.7, 0.0], rotation: [0.02, 0.1, 0.03, 0.994] }, None, 0.4, 10);
+            world.set_velocity(body, [2.0, 0.0, -0.7], [0.1, 0.6, 0.0]);
+            (world, body)
+        };
+        let (mut one, body) = scene(1);
+        let (mut four, _) = scene(4);
+        let mut touched = 0;
+        for tick in 0..180 {
+            one.step();
+            four.step();
+            assert_eq!(format!("{:?}", one.state(body)), format!("{:?}", four.state(body)), "tick {tick}");
+            let (a, b) = (one.contacts(), four.contacts());
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "tick {tick}");
+            touched += a.len();
+        }
+        assert!(touched > 1000, "{touched}");
+        // SAFETY: the world lives.
+        let shared = unsafe { (ffi::swb_world_shared_pairs(one.raw), ffi::swb_world_shared_pairs(four.raw)) };
+        assert!(shared.0 == 0 && shared.1 > 100, "{shared:?}");
+    }
+
     /// mesh.cpp's convex-concave and compound-mesh algorithms against
     /// Bullet's own: a hull of boxes, wedges, balls and wheels, single
     /// boxes, balls and hulls dropped onto bumpy ground made of two

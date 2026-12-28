@@ -11,9 +11,14 @@
 //!
 //! How many threads: [`THREADS`] (0, the default: one fewer than the
 //! machine's cores, at most 7; 1: no threads, everything on the caller's).
+//!
+//! [`crew`] is for pieces that differ much in length (the runs of vehicles
+//! whose logic is ticked side by side): a thread left without a piece helps
+//! with what a piece still at work gives to be shared ([`share`]).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// How many threads [`each`] uses, the caller's included; 0 is the
 /// machine's cores less one, at most 7 (`--physics-threads`).
@@ -46,14 +51,25 @@ struct Job {
     /// of it (`busy` back at 0).
     work: &'static (dyn Fn(usize) + Sync),
     count: usize,
+    /// How many of the kept threads may work on it, from the first.
+    helpers: usize,
     next: AtomicUsize,
     busy: AtomicUsize,
     panicked: std::sync::atomic::AtomicBool,
 }
 
+impl Job {
+    /// SAFETY: whoever makes one sees to it that `work` is not called after
+    /// it is gone (see `Job::work`).
+    unsafe fn new(count: usize, helpers: usize, work: &(dyn Fn(usize) + Sync)) -> Arc<Job> {
+        let work: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(work) };
+        Arc::new(Job { work, count, helpers, next: AtomicUsize::new(0), busy: AtomicUsize::new(1), panicked: std::sync::atomic::AtomicBool::new(false) })
+    }
+}
+
 struct Pool {
     /// The job being run, and a number that changes with each new one.
-    job: Mutex<(Option<std::sync::Arc<Job>>, u64)>,
+    job: Mutex<(Option<Arc<Job>>, u64)>,
     start: Condvar,
     done: Mutex<()>,
     finished: Condvar,
@@ -72,13 +88,14 @@ fn work_on(job: &Job) {
         if i >= job.count {
             break;
         }
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.work)(i))).is_err() {
+        // The caller panics in its turn, and that one counts.
+        if crate::caught::catch(|| (job.work)(i)).is_err() {
             job.panicked.store(true, Ordering::Relaxed);
         }
     }
 }
 
-fn worker(pool: &'static Pool) {
+fn worker(pool: &'static Pool, number: usize) {
     let mut seen = 0u64;
     loop {
         let job = {
@@ -89,7 +106,7 @@ fn worker(pool: &'static Pool) {
             seen = slot.1;
             slot.0.clone()
         };
-        let Some(job) = job else { continue };
+        let Some(job) = job.filter(|job| number < job.helpers) else { continue };
         // A thread that comes late to a job already done takes nothing.
         if job.busy.fetch_add(1, Ordering::AcqRel) == usize::MAX {
             continue;
@@ -106,7 +123,12 @@ fn worker(pool: &'static Pool) {
 /// threads; returns when every piece is done. A piece that panics makes
 /// this panic once all are done.
 pub fn each(count: usize, work: &(dyn Fn(usize) + Sync)) {
-    let threads = threads().min(count);
+    each_on(threads(), count, work);
+}
+
+/// [`each`] on up to `threads` threads.
+fn each_on(threads: usize, count: usize, work: &(dyn Fn(usize) + Sync)) {
+    let threads = threads.min(count);
     if threads <= 1 {
         (0..count).for_each(work);
         return;
@@ -116,7 +138,7 @@ pub fn each(count: usize, work: &(dyn Fn(usize) + Sync)) {
     // `THREADS` grew.
     while pool.spawned.load(Ordering::Relaxed) < threads - 1 {
         let n = pool.spawned.fetch_add(1, Ordering::Relaxed);
-        if std::thread::Builder::new().name(format!("sw-work-{n}")).spawn(move || worker(pool)).is_err() {
+        if std::thread::Builder::new().name(format!("sw-work-{n}")).spawn(move || worker(pool, n)).is_err() {
             pool.spawned.fetch_sub(1, Ordering::Relaxed);
             break;
         }
@@ -126,8 +148,7 @@ pub fn each(count: usize, work: &(dyn Fn(usize) + Sync)) {
     // before `busy` is 0 again and the job is taken out of the pool; a
     // worker that sees the job after that finds no piece left and never
     // calls it (`next` is past `count` once `busy` reached 0).
-    let work: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(work) };
-    let job = std::sync::Arc::new(Job { work, count, next: AtomicUsize::new(0), busy: AtomicUsize::new(1), panicked: std::sync::atomic::AtomicBool::new(false) });
+    let job = unsafe { Job::new(count, threads - 1, work) };
     {
         let mut slot = pool.job.lock().unwrap_or_else(|e| e.into_inner());
         slot.0 = Some(job.clone());
@@ -168,6 +189,123 @@ pub fn each_mut<T: Send>(items: &mut [T], work: impl Fn(usize, &mut T) + Sync) {
     });
 }
 
+/// The threads of one [`crew`]: the runs not done yet, and what the runs at
+/// work have given to be shared.
+struct Crew {
+    state: Mutex<(usize, Vec<Arc<Job>>)>,
+    changed: Condvar,
+}
+
+thread_local! {
+    /// The crew this thread works in.
+    static CREW: Cell<*const Crew> = const { Cell::new(std::ptr::null()) };
+}
+
+impl Crew {
+    fn state(&self) -> std::sync::MutexGuard<'_, (usize, Vec<Arc<Job>>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Works on what the runs share out until every run is done.
+    fn help(&self) {
+        let mut state = self.state();
+        loop {
+            let job = state.1.iter().find(|job| job.next.load(Ordering::Relaxed) < job.count).cloned();
+            if let Some(job) = job {
+                // Counted in and out under the lock, as `share` looks.
+                job.busy.fetch_add(1, Ordering::AcqRel);
+                drop(state);
+                work_on(&job);
+                state = self.state();
+                job.busy.fetch_sub(1, Ordering::AcqRel);
+                self.changed.notify_all();
+            } else if state.0 == 0 {
+                return;
+            } else {
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+/// Runs `run(i)` for each `i` in `0..count` on up to `threads` threads,
+/// begun in their order; returns when all are done. A thread that finds none
+/// left helps those at work with what they [`share`]. Each calls `leave`
+/// at its end.
+pub fn crew(threads: usize, count: usize, run: &(dyn Fn(usize) + Sync), leave: &(dyn Fn() + Sync)) {
+    /// A run done, also when it panicked.
+    struct Done<'a>(&'a Crew);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.state().0 -= 1;
+            self.0.changed.notify_all();
+        }
+    }
+    struct Member(*const Crew);
+    impl Drop for Member {
+        fn drop(&mut self) {
+            CREW.with(|c| c.set(self.0));
+        }
+    }
+    let crew = Crew { state: Mutex::new((count, Vec::new())), changed: Condvar::new() };
+    let next = AtomicUsize::new(0);
+    each_on(threads, threads, &|_| {
+        let _member = Member(CREW.with(|c| c.replace(&crew)));
+        loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= count {
+                break;
+            }
+            let _done = Done(&crew);
+            run(i);
+        }
+        crew.help();
+        leave();
+    });
+}
+
+/// Whether this thread works in a [`crew`], whose threads may help it.
+pub fn crewed() -> bool {
+    !CREW.with(Cell::get).is_null()
+}
+
+/// Runs `work(i)` for each `i` in `0..count`, begun in their order, with
+/// the threads of the [`crew`] that have nothing else to do; returns when
+/// all are done. Outside a crew, on this thread.
+pub fn share(count: usize, work: &(dyn Fn(usize) + Sync)) {
+    let crew = CREW.with(Cell::get);
+    if crew.is_null() || count < 2 {
+        (0..count).for_each(work);
+        return;
+    }
+    // SAFETY: a thread's crew outlives its work in it ([`crew`]).
+    let crew = unsafe { &*crew };
+    // SAFETY: helpers take it from the crew's list under its lock; it is
+    // taken off the list, and nobody is in it any more, before this returns.
+    let job = unsafe { Job::new(count, usize::MAX, work) };
+    crew.state().1.push(job.clone());
+    crew.changed.notify_all();
+    work_on(&job);
+    let mut state = crew.state();
+    state.1.retain(|other| !Arc::ptr_eq(other, &job));
+    while job.busy.load(Ordering::Acquire) != 1 {
+        state = crew.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(state);
+    if job.panicked.load(Ordering::Relaxed) {
+        panic!("a piece of a run's shared work panicked");
+    }
+}
+
+/// [`share`] over a slice: `work(i, &mut items[i])` for each item.
+pub fn share_mut<T: Send>(items: &mut [T], work: impl Fn(usize, &mut T) + Sync) {
+    let slots: Vec<Mutex<&mut T>> = items.iter_mut().map(Mutex::new).collect();
+    share(slots.len(), &|i| {
+        let mut item = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+        work(i, &mut item);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +330,29 @@ mod tests {
             }
         }
         THREADS.store(0, Ordering::Relaxed);
+    }
+
+    /// Every run and every piece shared out in one is done once, whoever
+    /// does it, and all are done when [`crew`] returns.
+    #[test]
+    fn a_crew_does_every_run_and_every_shared_piece_once() {
+        for threads in [1, 2, 4, 6] {
+            for round in 0..200usize {
+                let runs = round % 7;
+                let done: Vec<Vec<AtomicUsize>> = (0..runs).map(|r| (0..(r * 5) % 11).map(|_| AtomicUsize::new(0)).collect()).collect();
+                crew(threads, runs, &|r| {
+                    assert!(crewed());
+                    share(done[r].len(), &|i| {
+                        if (r + i + round) % 5 == 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                        done[r][i].fetch_add(1, Ordering::SeqCst);
+                    });
+                    assert!(done[r].iter().all(|n| n.load(Ordering::SeqCst) == 1));
+                }, &|| {});
+                assert!(!crewed());
+                assert!(done.iter().flatten().all(|n| n.load(Ordering::SeqCst) == 1));
+            }
+        }
     }
 }

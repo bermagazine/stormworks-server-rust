@@ -93,6 +93,13 @@ pub struct AttachState {
 }
 
 impl AttachState {
+    /// Its 120 bytes, as event 80 of a character has them too.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+
     fn decode(r: &mut Reader) -> Self {
         AttachState {
             carrying_object: SceneAttachment::decode(r),

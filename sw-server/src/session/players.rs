@@ -45,6 +45,8 @@ impl Sessions {
                 if let (Some(object_id), Some(slot), Some(item)) = (word(body, 0), word(body, 4), body.get(8..).and_then(ch::read_item)) {
                     if let Some(character) = self.character_by_id(object_id) {
                         ch::set_slot(character, slot, item);
+                    } else if let Some(npc) = self.npc_object(object_id) {
+                        ch::set_slot(npc, slot, item);
                     }
                 }
                 false
@@ -59,12 +61,13 @@ impl Sessions {
             // on_use_inventory_equipment: event 40 for the others, whose
             // apply puts the item as its user has it now, switched on or
             // off, into the slot; a rope, hose or cable switched off lets
-            // go of the rope in the hand (v1.15.33 `sub_14063BB90` ->
-            // `sub_14049CF90`).
+            // go of the rope in the hand, a radio or a remote control goes as
+            // it says (v1.15.33 `sub_14063BB90` -> `sub_14049CF90`).
             81 => {
                 if let (Some(slot), Some(item), Some(character)) = (word(body, 0), body.get(4..).and_then(ch::read_item), self.own_character(index)) {
                     let id = character.id as u32;
                     ch::use_equipment(character, slot, item);
+                    self.equipment_used(id, &item);
                     if matches!(item.item, 7 | 16 | 22) && !item.is_active {
                         if let Some(physics) = self.physics.as_mut() {
                             physics.character_lets_go_of_ropes(id);
@@ -78,6 +81,8 @@ impl Sessions {
                 if let (Some(object_id), Some(amount), Some(&revive)) = (word(body, 0), float(body, 4), body.get(8)) {
                     if let Some(character) = self.character_by_id(object_id) {
                         ch::recover(character, amount, revive != 0);
+                    } else {
+                        self.npc_recovered(object_id, amount, revive != 0);
                     }
                 }
                 false
@@ -143,6 +148,7 @@ impl Sessions {
             shown.is_active = false;
         }
         if slot != 0 {
+            self.equipment_used(character, &shown);
             self.tell_everyone_item(&ch::on_use_inventory_equipment(character, value, &shown));
         }
         let lying = ch::carried_item(&mut object).map(|i| *i).unwrap_or(Item::EMPTY);
@@ -208,11 +214,12 @@ impl Sessions {
     /// that it was used, the item lies in the world as an object of its
     /// own, and the slot is empty. A fish swims off again (event 104,
     /// `session::fish`).
-    fn drop_item(&mut self, character: u32, slot: u32, mut item: Item, transform: [f64; 16], velocity: [f32; 3]) {
+    pub(super) fn drop_item(&mut self, character: u32, slot: u32, mut item: Item, transform: [f64; 16], velocity: [f32; 3]) {
         if !ch::keeps_switch(item.item) {
             item.is_active = false;
         }
         if slot != 0 {
+            self.equipment_used(character, &item);
             self.tell_everyone_item(&ch::on_use_inventory_equipment(character, slot, &item));
         }
         // The object the item became, 0 for a fish (`sub_140604400`).
@@ -238,6 +245,8 @@ impl Sessions {
         }
         if slot != 0 {
             if let Some(c) = self.character_by_id(character) {
+                ch::set_slot(c, slot, Item::EMPTY);
+            } else if let Some(c) = self.npc_object(character) {
                 ch::set_slot(c, slot, Item::EMPTY);
             }
             self.tell_everyone_item(&ch::set_inventory_item(character, slot, &Item::EMPTY, true));

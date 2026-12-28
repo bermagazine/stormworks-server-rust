@@ -24,10 +24,11 @@ pub enum Value {
     Audio,
 }
 
-/// The `type` of a script block, of a video switchbox, and of a
+/// The `type` of a script block, of a video and an audio switchbox, and of a
 /// microprocessor's connections that carry a picture (in, out).
 pub const SCRIPT: u32 = 56;
 pub const VIDEO_SWITCHBOX: u32 = 57;
+pub const AUDIO_SWITCHBOX: u32 = 59;
 
 /// What each kind of part has, by `type`, in the order its state is
 /// written: its inputs (`in..`), its outputs (`out..`) and what else it

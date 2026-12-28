@@ -169,8 +169,14 @@ pub struct DriveSettings {
     /// `control_mode_<i>` that is 1, for each `hotkey_<j>` that is 1
     /// (push), and for each that is neither that nor 0 (toggle).
     pub axis_sensitivity: Option<[f32; 4]>,
+    /// What a character that is no player's steers from it (`seat+5660`,
+    /// `crate::drive::ai`).
+    pub ai_type: u32,
     pub trims: [f32; 4],
     pub trigger: u32,
+    /// Its `hat_mesh`: which hat the one in it wears, 0 for none; only with
+    /// one does it have a headset.
+    pub hat_mesh: Option<i32>,
     pub integrating: u8,
     pub hotkey_push: u64,
     pub hotkey_off: u64,
@@ -333,6 +339,8 @@ pub struct GateSettings {
     /// impact sensor's `impact_sensor_threshold` and a pressure plate's
     /// `pressure_sensor_resistance`.
     pub is_infrared: bool,
+    /// A microphone's `is_inverted`.
+    pub is_inverted: bool,
     pub sensor_radius: f32,
     pub sensor_type: u32,
     pub sensor_mode: u32,
@@ -365,6 +373,7 @@ impl GateSettings {
             max_lever_value: None,
             starting_lever_value: None,
             is_infrared: false,
+            is_inverted: false,
             sensor_radius: 5.0,
             sensor_type: 0,
             sensor_mode: 1,
@@ -565,6 +574,44 @@ impl Blueprint {
         }
     }
 
+    /// Takes out the components `gone` says, one list for each body
+    /// ([`crate::mass::dropped`]): with each its record of every setting,
+    /// the records of those after it in the body numbered anew. The links
+    /// stay; the logic looks up what is at their ends.
+    pub fn leave_out(&mut self, gone: &[Vec<bool>]) {
+        // For each component its new number, `None` for one taken out.
+        let places: Vec<Vec<Option<usize>>> = gone
+            .iter()
+            .map(|body| {
+                let mut next = 0..;
+                body.iter().map(|out| if *out { None } else { next.next() }).collect()
+            })
+            .collect();
+        for (body, places) in self.bodies.iter_mut().zip(&places) {
+            let mut place = places.iter();
+            body.components.retain(|_| place.next().is_none_or(Option::is_some));
+        }
+        fn renumber<T>(all: &mut Vec<T>, places: &[Vec<Option<usize>>], at: impl Fn(&mut T) -> (usize, &mut usize)) {
+            all.retain_mut(|record| {
+                let (body, component) = at(record);
+                match places.get(body).and_then(|b| b.get(*component)) {
+                    Some(Some(place)) => {
+                        *component = *place;
+                        true
+                    }
+                    Some(None) => false,
+                    None => true,
+                }
+            });
+        }
+        renumber(&mut self.buttons, &places, |r| (r.body, &mut r.component));
+        renumber(&mut self.chips, &places, |r| (r.body, &mut r.component));
+        renumber(&mut self.drives, &places, |r| (r.body, &mut r.component));
+        renumber(&mut self.gates, &places, |r| (r.body, &mut r.component));
+        renumber(&mut self.signals, &places, |r| (r.body, &mut r.component));
+        renumber(&mut self.weapons, &places, |r| (r.body, &mut r.component));
+    }
+
     /// How many components the bodies have between them.
     pub fn components(&self) -> usize {
         self.bodies.iter().map(|b| b.components.len()).sum()
@@ -676,7 +723,7 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
         }
         (["vehicle", "bodies", "body", "components"], _) => {
             let name = tag.get("d").unwrap_or("01_block");
-            let definition = s.names.entry(name).or_insert_with(|| Arc::from(name)).clone();
+            let definition = s.names.entry(name).or_insert_with(|| Arc::from(crate::chip::plan::unescape(name))).clone();
             let mirror: u8 = tag.number("t", 0)?;
             s.bodies.last_mut().expect("inside a body").components.push(ComponentPlan {
                 definition,
@@ -702,8 +749,8 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                 b.sensitivity = tag.number("sensitivity", b.sensitivity)?;
                 b.default_state = tag.get("default_state") == Some("true");
             }
-            const GATES: [&str; 12] = [
-                "sensitivity", "timer_scalar_1", "timer_scalar_2", "lss_mode", "func_type", "property_text", "is_infrared", "sensor_radius",
+            const GATES: [&str; 13] = [
+                "sensitivity", "timer_scalar_1", "timer_scalar_2", "lss_mode", "func_type", "property_text", "is_infrared", "is_inverted", "sensor_radius",
                 "sensor_type", "sensor_mode", "radar_fov", "radar_rotation",
             ];
             if tag.attributes.iter().any(|(name, _)| GATES.contains(name)) {
@@ -715,6 +762,7 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                 g.func_type = of_gate(tag, "func_type", 0);
                 g.property_text = tag.get("property_text").map(crate::chip::plan::unescape).unwrap_or_default();
                 g.is_infrared = tag.get("is_infrared") == Some("true");
+                g.is_inverted = tag.get("is_inverted") == Some("true");
                 g.sensor_radius = of_gate(tag, "sensor_radius", 5.0);
                 g.sensor_type = of_gate(tag, "sensor_type", 0);
                 g.sensor_mode = of_gate(tag, "sensor_mode", 1);
@@ -746,14 +794,14 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                 s.flare_color = stated(tag, "flare_color");
                 s.muzzle_velocity = stated(tag, "muzzle_velocity");
             }
-            const DRIVES: [&str; 46] = [
+            const DRIVES: [&str; 48] = [
                 "grip_factor", "stiffness_factor", "damping_factor", "wheel_size", "tyre_pressure", "tire_type", "double_wheel",
                 "trigger", "blade_count", "blade_pitch", "gear_ratio_1", "gear_ratio_2", "max_force_scale",
                 "max_force_scalar", "gear_ratio", "input_velocity", "throttle_min", "throttle_max", "burn_rate", "fuel_factor",
                 "fin_factor", "spawn_charge", "ordinance_type", "fluid_type", "fluid_fill", "blade_length",
                 "keel_force_factor", "input_ch_1", "input_ch_2", "input_ch_3", "color_mode", "rotation_speed", "scale",
                 "fluid_filter", "interactive_default_state", "rcs_thrust", "rcs_threshold", "starting_rotation", "coal_fill", "ore_filter", "ore_filter_1", "convert_type",
-                "fuel_spawn", "spawn_rod", "spring_factor", "temp",
+                "fuel_spawn", "spawn_rod", "spring_factor", "temp", "ai_type", "hat_mesh",
             ];
             let of_seat = |name: &str| name.starts_with("hotkey_") || name.starts_with("control_mode_");
             if tag.attributes.iter().any(|(name, _)| DRIVES.contains(name) || *name == "rps_limit" || of_seat(name)) {
@@ -766,6 +814,8 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                 d.tire_type = stated(tag, "tire_type");
                 d.double_wheel = tag.get("double_wheel") == Some("true");
                 d.trigger = stated(tag, "trigger").unwrap_or(0);
+                d.ai_type = stated(tag, "ai_type").unwrap_or(0);
+                d.hat_mesh = stated(tag, "hat_mesh");
                 d.blade_count = stated(tag, "blade_count");
                 d.blade_pitch = stated(tag, "blade_pitch");
                 d.blade_length = stated::<f32>(tag, "blade_length").filter(|v| v.is_finite());

@@ -8,12 +8,13 @@
 //! (`sub_140498D60` on the host's apply), 79 `collect_fish`
 //! (`sub_140604CF0`), 112 `load_fish` (`sub_140605680`).
 //!
-//! The fish do not move: the per-fish update (`sub_140425080`) swims a
-//! physics body of each and is not ported. Of it only the timers are kept.
+//! Each fish swims a physics body (`sw_core::fish::swim`,
+//! `physics::fishes`), from what scares it and the lures of request 109.
 
 use super::*;
 use crate::character as ch;
-use sw_core::fish::{self, Change, Hotspot, Sea, Wildlife};
+use sw_core::fish::swim::{Hook, Lure, Scare, Word};
+use sw_core::fish::{self, Change, Fish, Hotspot, Sea, Wildlife};
 use sw_proto::object::Item;
 
 /// Read a `u32` of a body.
@@ -86,6 +87,9 @@ impl Sessions {
         if !self.wildlife.enabled {
             return;
         }
+        if let Some(physics) = &self.physics {
+            physics.fish_moved(&mut self.wildlife.fish);
+        }
         self.tell_fish_motion(tick);
         // The characters of the peers, in the order of the peer list.
         let players: Vec<[f64; 3]> = self.peers.iter().filter(|p| p.state == PeerState::Loaded).filter_map(Self::view_of).collect();
@@ -108,8 +112,161 @@ impl Sessions {
                 Change::Despawned { id } => self.tell_everyone(&Event::DespawnFish { fish_id: id }),
             }
         }
-        self.wildlife.age();
+        // A hooked one pulls away from where its angler is now
+        // (0x1404EE9B0: `+496` from the character `+488`).
+        let anglers: Vec<(u32, [f64; 3])> = self.wildlife.fish.iter().filter_map(|f| Some((f.id, self.loaded_object(f.swim.hook?.character)?.position()))).collect();
+        for (id, at) in anglers {
+            if let Some(hook) = self.wildlife.fish.iter_mut().find(|f| f.id == id).and_then(|f| f.swim.hook.as_mut()) {
+                hook.at = at;
+            }
+        }
+        let scares = self.fish_scares();
+        self.fish_lures.retain(|l| l.ticks > 0);
+        if let Some(physics) = &mut self.physics {
+            let vehicles = self.world.as_ref().map_or(&[][..], |w| w.spawned());
+            let told = physics.fish_swim(vehicles, &mut self.wildlife.fish, &scares, &mut self.fish_lures);
+            for (id, word) in told {
+                self.fish_says(id, word);
+            }
+        }
         self.probe_and_sync();
+    }
+
+    /// What scares fish and crabs this tick (`sub_1404ED550`): every
+    /// character, whatever fell into the water, and the lures fish took.
+    /// A noise scares them as far as a quarter of its reach, 40 m at most.
+    fn fish_scares(&mut self) -> Vec<Scare> {
+        let players = self.peers.iter().filter(|p| p.state == PeerState::Loaded).filter_map(|p| p.character.as_ref());
+        let people = players.chain(&self.loose).filter(|o| matches!(o.body, Body::Character { .. }));
+        let mut went = HashMap::default();
+        let mut scares = Vec::new();
+        for o in people {
+            let (id, at) = (o.id as u32, o.position());
+            let before = self.fish_saw.get(&id).copied().unwrap_or(at);
+            let d = [0, 1, 2].map(|k| before[k] - at[k]);
+            scares.push(Scare { at, radius: 5.0, quick: Some((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32) });
+            went.insert(id, at);
+        }
+        self.fish_saw = went;
+        for id in self.physics.iter().flat_map(|p| p.splashes()) {
+            if let Some(o) = self.loose.iter().find(|o| o.id as u32 == id) {
+                scares.push(Scare { at: o.position(), radius: 10.0, quick: None });
+            }
+        }
+        scares.extend(self.noises.iter().map(|n| Scare { at: n.at, radius: (n.reach * 0.25).min(40.0), quick: None }));
+        for lure in &mut self.fish_lures {
+            lure.ticks -= 1;
+            if lure.taken {
+                scares.push(Scare { at: lure.at, radius: 10.0, quick: None });
+            }
+        }
+        scares
+    }
+
+    /// Event 106 `sync_fish` of a fish as it is now.
+    fn sync_fish(fish: &Fish) -> Event {
+        Event::SyncFish {
+            fish_id: fish.id,
+            state: fish.state,
+            float_18: fish.steer[0],
+            float_1c: fish.steer[1],
+            heading: fish.heading,
+            timers: fish.timers.map(|t| t as u16),
+        }
+    }
+
+    /// What a fish's tick had to tell: to every peer, the host's own copy
+    /// too.
+    fn fish_says(&mut self, id: u32, word: Word) {
+        match word {
+            Word::Behaves => {
+                if let Some(event) = self.wildlife.get(id).map(Self::sync_fish) {
+                    self.tell_everyone(&event);
+                }
+            }
+            Word::Hooks { lure, kind, from } => {
+                let mut body = Vec::with_capacity(84);
+                for v in [lure.character, lure.float, lure.hook, id, kind] {
+                    body.extend(v.to_le_bytes());
+                }
+                for v in from {
+                    body.extend(v.to_le_bytes());
+                }
+                self.hook_fish(&body);
+                self.tell_everyone_item(&PoolItem { type_id: 179, body });
+            }
+        }
+    }
+
+    /// Event 179 `hook_fish` on the host's own copy: the character, the
+    /// float, the hook, the fish, what happens (0 it is on the hook, 1 off,
+    /// 2 it only bit, 3 it tears itself off), and the fish's matrix as seen
+    /// from the lure.
+    pub(super) fn hook_fish(&mut self, body: &[u8]) {
+        let (Some(character), Some(float), Some(hook), Some(id), Some(kind)) = (word(body, 0), word(body, 4), word(body, 8), word(body, 12), word(body, 16)) else { return };
+        let Some(angler) = self.character_by_id(character).map(|c| c.position()) else { return };
+        let taken = self.wildlife.fish.iter().any(|f| f.swim.hook.is_some_and(|h| h.hook == hook));
+        let lure = self.fish_lures.iter().find(|l| l.hook == hook).map(|l| l.at);
+        let Some(physics) = self.physics.as_mut() else { return };
+        let Some((mut hooked, _, _)) = physics.movable_state(hook) else { return };
+        let Some(floats) = physics.movable_state(float).map(|(m, _, _)| [m[12], m[13], m[14]]) else { return };
+        let Some(fish) = self.wildlife.fish.iter_mut().find(|f| f.id == id) else { return };
+        match kind {
+            0 if fish.swim.hook.is_none() && !taken => {
+                let from: Option<Vec<f32>> = body.get(20..84).map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect());
+                let Some(from) = from else { return };
+                // The hook goes where the angler said the lure is.
+                if let Some(lure) = lure {
+                    hooked[12..15].copy_from_slice(&lure);
+                    physics.put_movable(hook, &hooked);
+                }
+                let at = [hooked[12], hooked[13], hooked[14]];
+                fish.transform = std::array::from_fn(|k| f64::from(from[k]) + if (12..15).contains(&k) { at[k - 12] } else { 0.0 });
+                if physics.hang_fish(fish, hook) {
+                    fish.swim.hook = Some(Hook { character, float, hook, at: angler });
+                    fish.swim.hung = 0;
+                }
+                physics.push_movable(float, [0.0, -2000.0, 0.0], floats);
+            }
+            2 => physics.push_movable(float, [0.0, -1000.0, 0.0], floats),
+            1 => {
+                fish.swim.hook = None;
+                physics.unhang_fish(id);
+            }
+            3 if fish.swim.hook.is_some_and(|h| h.hook == hook) => {
+                if fish.swim.wet > 0.5 {
+                    physics.push_movable(float, [0.0, -2000.0, 0.0], floats);
+                }
+                fish.breaks_free();
+                physics.unhang_fish(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// The fish on a hook that goes is off it (`sub_1404A45C0`).
+    pub(super) fn fish_off(&mut self, hook: u32) {
+        for fish in self.wildlife.fish.iter_mut().filter(|f| f.swim.hook.is_some_and(|h| h.hook == hook)) {
+            fish.swim.hook = None;
+            if let Some(physics) = self.physics.as_mut() {
+                physics.unhang_fish(fish.id);
+            }
+        }
+    }
+
+    /// Request 109 `update_fishing_lure` (`sub_1404ECEB0`): where an
+    /// angler's lure is, kept for 90 ticks.
+    pub(super) fn update_fishing_lure(&mut self, body: &[u8]) {
+        let (Some(character), Some(float), Some(hook)) = (word(body, 0), word(body, 4), word(body, 8)) else { return };
+        if body.len() < 36 {
+            return;
+        }
+        let at = std::array::from_fn(|k| f64::from_le_bytes(body[12 + 8 * k..20 + 8 * k].try_into().expect("8 bytes")));
+        let lure = Lure { at, taken: false, character, float, hook, ticks: 90 };
+        match self.fish_lures.iter_mut().rev().find(|l| l.character == character || l.float == float || l.hook == hook) {
+            Some(known) => *known = lure,
+            None => self.fish_lures.push(lure),
+        }
     }
 
     /// Event 131 for every fish and every peer, by distance
@@ -169,14 +326,7 @@ impl Sessions {
         if let Some(f) = self.wildlife.fish.iter_mut().find(|f| f.id == fish.id) {
             f.steer = steer;
         }
-        let event = Event::SyncFish {
-            fish_id: fish.id,
-            state: fish.state,
-            float_18: steer[0],
-            float_1c: steer[1],
-            heading: fish.heading,
-            timers: fish.timers.map(|t| t as u16),
-        };
+        let event = Self::sync_fish(&Fish { steer, ..fish.clone() });
         for p in self.peers.iter_mut().filter(|p| p.state == PeerState::Loaded && p.update_at.is_some()) {
             let Some(view) = Self::view_of(p) else { continue };
             let d = ((at[0] - view[0]).powi(2) + (at[1] - view[1]).powi(2) + (at[2] - view[2]).powi(2)).sqrt().abs() as f32;
@@ -440,6 +590,35 @@ mod tests {
             }
             assert_eq!(spawned > 0, on, "{spawned} fish spawned with wildlife {on}");
         }
+    }
+
+    /// A halibut put where one was on the original server v1.15.33 swims
+    /// off as that one did (1.3 m/s, at its depth), and the player, 60 m
+    /// away, is told where it went with event 131.
+    #[test]
+    fn a_fish_swims_and_the_player_hears_where() {
+        use sw_core::space::{with_backend, Backend};
+        with_backend(Backend::Bullet, || {
+            let Some(mut lab) = lab::Lab::new("function act(t) end", &[]) else { return };
+            lab.s.wildlife.enabled = true;
+            lab.s.wildlife.add(31, 0, [-113.034, -8.199, -5.831], [0.9981, 0.0, 0.0618], 1.0);
+            let id = lab.s.wildlife.fish.last().unwrap().id;
+            let mut told = Vec::new();
+            for (t, item) in lab.hear(1500, &[131]) {
+                if let Some(Event::SetWildlifeMotionState { fish_id, position, .. }) = Event::decode_body(131, &mut sw_proto::Reader::new(&item.body)) {
+                    if fish_id == id {
+                        told.push((t, position));
+                    }
+                }
+            }
+            println!("{told:.3?}");
+            let (first, last) = (told[0], told[told.len() - 1]);
+            let ticks = f64::from(last.0 - first.0);
+            let far = (last.1[0] - first.1[0]).hypot(last.1[2] - first.1[2]);
+            assert!(told.len() >= 2 && (0.8..1.6).contains(&(far / ticks * 60.0)), "{told:?}");
+            assert!((-12.0..-2.0).contains(&last.1[1]), "{told:?}");
+            assert_eq!(lab.s.physics.as_ref().unwrap().fishes.len(), lab.s.wildlife.fish.len());
+        });
     }
 
     #[test]

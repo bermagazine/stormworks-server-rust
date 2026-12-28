@@ -11,7 +11,7 @@ const CELL: (i32, i32) = (0, -2);
 /// A cell with these trees at their places in it, `(place, foot x, y, z,
 /// size)`, and nothing but sprouts beside.
 fn cell_of(trees: &[(usize, [f64; 3], f32)]) -> Forest {
-    let mut all = vec![Tree { at: [-240.0, -90.0, 260.0], size: 0.001 }; 1 + trees.iter().map(|t| t.0).max().unwrap()];
+    let mut all = vec![Tree { at: [-240.0, -90.0, 240.0], size: 0.001 }; 1 + trees.iter().map(|t| t.0).max().unwrap()];
     for &(place, at, size) in trees {
         all[place] = Tree { at: [at[0] as f32, at[1] as f32, (at[2] + 1000.0) as f32], size };
     }
@@ -180,15 +180,17 @@ fn trees_have_bodies_only_near_what_moves() {
         let f = space.frame(body).unwrap();
         assert!((f.centre[0] + 224.0 - 60.0).abs() < 2.0 && f.spin == [0.0; 3], "it met none: {f:?}");
         space.remove(body);
-        for _ in 0..80 {
+        // Each is looked at within 64 steps; one that takes the place of one
+        // that went, within the next 64.
+        for _ in 0..200 {
             space.step();
         }
         assert_eq!(space.tree_bodies(), 0);
     });
 }
 
-/// A fallen tree: 2500 kg that topples from where the tree leant and comes
-/// to lie on the ground.
+/// A fallen tree: 2500 kg that stands where the tree leant until the hit
+/// that felled it turns it over, and comes to lie on the ground.
 #[test]
 fn a_trunk_topples_and_lies() {
     with_backend(Backend::Bullet, || {
@@ -202,6 +204,7 @@ fn a_trunk_topples_and_lies() {
         // compound's inertia is Bullet's.
         let (low, high) = space.bounds(trunk).unwrap();
         assert!((high[1] - low[1] - 9.5).abs() < 0.2 && (low[1] - 3.25).abs() < 0.1, "{low:?} {high:?}");
+        space.set_frame(trunk, f.centre, f.rotation, [0.0; 3], [1.0, 0.0, 0.0]);
         for _ in 0..1200 {
             space.step();
         }

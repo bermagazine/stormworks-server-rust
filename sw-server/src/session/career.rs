@@ -131,7 +131,8 @@ impl Sessions {
             }
             let mut nearest = f32::MAX;
             for v in world.records().filter(|v| v.definition.is_static) {
-                let (dx, dz) = (v.transform.pos[0] - trade.marker.at[0], v.transform.pos[2] - trade.marker.at[2]);
+                let at = v.frame().pos;
+                let (dx, dz) = (at[0] - trade.marker.at[0], at[2] - trade.marker.at[2]);
                 let squared = (dx * dx) as f32 + (dz * dz) as f32;
                 if nearest > squared && squared < NEAR_SQUARED {
                     nearest = squared;
@@ -426,13 +427,13 @@ pub(super) mod tests {
     fn a_seat_is_free_when_who_sat_there_or_the_vehicle_is_gone() {
         let (mut s, cfg) = career(1000, |_| {});
         let mut catalog = driving();
-        let text = built(&[("01_block", 0, "", [0, 0, 0], ""), ("seat", 0, "", [1, 0, 0], "")], &[]);
+        let text = built(&[("01_block", 0, "", [0, 0, 0], ""), ("seat", 0, "", [2, 0, 0], "")], &[]);
         let definition = Definition::parse(&text, Some(&mut catalog)).unwrap();
         s.set_definitions(catalog);
         let id = s.spawn_vehicle("seat", definition, Transform::default()).unwrap();
         s.stream_now();
         let sit = |s: &mut Sessions, character: i32| {
-            let body = [character, id as i32, 0, 1, 0, 0].map(i32::to_le_bytes).concat();
+            let body = [character, id as i32, 0, 2, 0, 0].map(i32::to_le_bytes).concat();
             tick(s, &cfg, 1, 42, &[request(1, vec![Request::Other { type_id: 12, body }])]);
             s.group_held(&[id])
         };
@@ -486,7 +487,7 @@ pub(super) mod tests {
         }
 
         // Sent home.
-        let home = crate::vehicle::FromWorkbench { home: Transform::default(), stood: None, zone_id: None, area: Vec::new(), place: [0.0; 3], packed: Vec::new() };
+        let home = crate::vehicle::FromWorkbench { home: Transform::default(), stood: None, zone_id: None, area: Vec::new(), place: [0.0; 3], packed: Default::default() };
         s.world.as_mut().unwrap().set_workbench(id, home);
         assert!(sit(&mut s, bob));
         tick(&mut s, &cfg, 2, 43, &[other(29, [&id.to_le_bytes()[..], &[0]].concat())]);

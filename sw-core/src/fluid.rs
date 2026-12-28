@@ -45,7 +45,7 @@ pub const LIQUID: [bool; FLUIDS] = [true, true, true, false, false, true, true, 
 /// Air is kept as what it is made of (`sub_1403C85E0`).
 const AIR_SPLIT: [(usize, f32); 3] = [(NITROGEN, 0.7896), (OXYGEN, 0.21), (CO2, 0.0004)];
 /// The room a volume keeps for gas (`sub_140200310`: 8.0, 0x1409ADE50).
-const ROOM: f32 = 8.0;
+pub(crate) const ROOM: f32 = 8.0;
 /// Highest pressure, atmospheres (60.0, 0x1409ADF78).
 const TOP: f32 = 60.0;
 /// The capacity of a fluid island (`island+8`, 4.0 at creation; nothing
@@ -351,6 +351,95 @@ pub fn mix(a: f32, x: &mut Volume, y: &mut Volume, mask: u32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub fn to_volume(slot: &mut Slot, island: &mut Volume, w: &mut Volume, head: f32, opening: f32, no_back: bool, no_fwd: bool, mask: u32) -> Volume {
     let mut rec = Volume::empty(0.0);
+    to_volume_noted(slot, island, w, head, opening, no_back, no_fwd, mask, &mut rec);
+    rec
+}
+
+/// [`to_volume`] with a record that may hold something already, as one of a
+/// mod's part does (v1.15.33 `sub_140254750`): the original does not empty
+/// it first. The amounts of the fluids not in `mask` stay and count in its
+/// total - so in what `w` or the island take of the warmth, and in the
+/// slot's flow - and when nothing moves all of it is taken for what did.
+#[allow(clippy::too_many_arguments)]
+pub fn to_volume_noted(slot: &mut Slot, island: &mut Volume, w: &mut Volume, head: f32, opening: f32, no_back: bool, no_fwd: bool, mask: u32, rec: &mut Volume) {
+    let opening = opening_of(opening);
+    match granted(slot, island, w, head, opening, no_back, no_fwd) {
+        (Some(true), x) => {
+            rec.temp = island.temp;
+            rec.rad = island.rad;
+            let part = x / island.total;
+            carry(island, w, part, mask, rec, 1.0);
+            let (m, wt) = (rec.total, w.total);
+            if m + wt > 0.001 {
+                w.temp = ((m * rec.temp) + (wt * w.temp)) / (m + wt);
+                w.rad = ((rec.total * rec.rad) + (wt * w.rad)) / (rec.total + wt);
+            }
+        }
+        (Some(false), x) => {
+            rec.temp = w.temp;
+            rec.rad = w.rad;
+            let part = -x / w.total;
+            carry(w, island, part, mask, rec, -1.0);
+            let whole = island.total - rec.total;
+            if whole > 0.001 {
+                island.temp = ((island.total * island.temp) - (rec.total * rec.temp)) / whole;
+                island.rad = ((island.total * island.rad) - (rec.total * rec.rad)) / (island.total - rec.total);
+            }
+        }
+        (None, _) => {}
+    }
+    slot.flow = litres(rec, 1.0);
+    if !no_back && !no_fwd {
+        let a = 1.0 - (rec.total / 0.01).abs();
+        if a > 0.0 {
+            mix(a.min(1.0) * 0.1 * opening, w, island, mask);
+        }
+    }
+}
+
+/// [`to_volume_noted`] of a mod's script that names the volume itself for
+/// the record: each amount is overwritten with what moved before that is
+/// added to it. So what flows in stands there twice, in the place of what
+/// there was, and what flows out leaves nothing behind.
+#[allow(clippy::too_many_arguments)]
+pub fn to_volume_noted_in_itself(slot: &mut Slot, island: &mut Volume, w: &mut Volume, head: f32, opening: f32, no_back: bool, no_fwd: bool, mask: u32) {
+    let opening = opening_of(opening);
+    let (forward, x) = granted(slot, island, w, head, opening, no_back, no_fwd);
+    if let Some(forward) = forward {
+        if forward {
+            (w.temp, w.rad) = (island.temp, island.rad);
+        }
+        let part = if forward { x / island.total } else { -x / w.total };
+        for i in (0..FLUIDS).filter(|i| mask >> i & 1 != 0) {
+            let m = if forward { part * island.vol[i] } else { -w.vol[i] * part };
+            island.vol[i] = (island.vol[i] - m).max(0.0);
+            w.vol[i] = (m + m).max(0.0);
+        }
+        island.recount();
+        w.recount();
+        let whole = if forward { w.total + w.total } else { island.total - w.total };
+        if whole > 0.001 {
+            let even = |of_w: f32, of_island: f32| match forward {
+                true => ((w.total * of_w) + (w.total * of_w)) / whole,
+                false => ((island.total * of_island) - (w.total * of_w)) / whole,
+            };
+            let (temp, rad) = (even(w.temp, island.temp), even(w.rad, island.rad));
+            let changed = if forward { &mut *w } else { &mut *island };
+            (changed.temp, changed.rad) = (temp, rad);
+        }
+    }
+    slot.flow = litres(w, 1.0);
+    if !no_back && !no_fwd {
+        let a = 1.0 - (w.total / 0.01).abs();
+        if a > 0.0 {
+            mix(a.min(1.0) * 0.1 * opening, w, island, mask);
+        }
+    }
+}
+
+/// The first half of [`to_volume_noted`]: the slot's request, and what moves
+/// now of the last one's grant: into `w` (`true`), out of it, or nothing.
+fn granted(slot: &mut Slot, island: &Volume, w: &Volume, head: f32, opening: f32, no_back: bool, no_fwd: bool) -> (Option<bool>, f32) {
     let p_i = island.push();
     let c_i = island.cap.min(ROOM);
     let h_i = island.level();
@@ -358,7 +447,6 @@ pub fn to_volume(slot: &mut Slot, island: &mut Volume, w: &mut Volume, head: f32
     let c_w = w.cap.min(ROOM);
     let h_w = w.level();
     let mut d = (h_i - h_w) - head;
-    let opening = opening_of(opening);
     let mut request = 0.0;
     if !(no_back && d < 0.0) {
         if no_fwd {
@@ -400,55 +488,26 @@ pub fn to_volume(slot: &mut Slot, island: &mut Volume, w: &mut Volume, head: f32
         None
     };
     match forward {
-        Some(true) => {
-            if island.total > 0.0 {
-                if p_i <= x {
-                    x = p_i;
-                }
-                if c_w <= x {
-                    x = c_w;
-                }
-                rec.temp = island.temp;
-                rec.rad = island.rad;
-                let part = x / island.total;
-                carry(island, w, part, mask, &mut rec, 1.0);
-                let (m, wt) = (rec.total, w.total);
-                if m + wt > 0.001 {
-                    w.temp = ((m * rec.temp) + (wt * w.temp)) / (m + wt);
-                    w.rad = ((rec.total * rec.rad) + (wt * w.rad)) / (rec.total + wt);
-                }
+        Some(true) if island.total > 0.0 => {
+            if p_i <= x {
+                x = p_i;
             }
-        }
-        Some(false) if x < 0.0 => {
-            let wt = w.total;
-            if wt > 0.0 {
-                if x <= -wt {
-                    x = -wt;
-                }
-                if x <= -1.0 {
-                    x = -1.0;
-                }
-                rec.temp = w.temp;
-                rec.rad = w.rad;
-                let part = -x / wt;
-                carry(w, island, part, mask, &mut rec, -1.0);
-                let whole = island.total - rec.total;
-                if whole > 0.001 {
-                    island.temp = ((island.total * island.temp) - (rec.total * rec.temp)) / whole;
-                    island.rad = ((island.total * island.rad) - (rec.total * rec.rad)) / (island.total - rec.total);
-                }
+            if c_w <= x {
+                x = c_w;
             }
+            (forward, x)
         }
-        _ => {}
-    }
-    slot.flow = litres(&rec, 1.0);
-    if !no_back && !no_fwd {
-        let a = 1.0 - (rec.total / 0.01).abs();
-        if a > 0.0 {
-            mix(a.min(1.0) * 0.1 * opening, w, island, mask);
+        Some(false) if x < 0.0 && w.total > 0.0 => {
+            if x <= -w.total {
+                x = -w.total;
+            }
+            if x <= -1.0 {
+                x = -1.0;
+            }
+            (forward, x)
         }
+        _ => (None, x),
     }
-    rec
 }
 
 /// `sub_1402027B0(slot_a, slot_b, head, opening, one_way, mask, rec)`: a
@@ -460,17 +519,25 @@ pub fn to_volume(slot: &mut Slot, island: &mut Volume, w: &mut Volume, head: f32
 /// are on the same one.
 #[allow(clippy::too_many_arguments)]
 pub fn between(slots: &mut [Slot], islands: &mut [Volume], a: u32, b: u32, head: f32, opening: f32, one_way: bool, mask: u32) -> Volume {
-    let rec = Volume::empty(0.0);
+    let mut rec = Volume::empty(0.0);
+    between_noted(slots, islands, a, b, head, opening, one_way, mask, &mut rec);
+    rec
+}
+
+/// [`between`] with a record that may hold something already (v1.15.33
+/// `sub_140255910`): see [`to_volume_noted`].
+#[allow(clippy::too_many_arguments)]
+pub fn between_noted(slots: &mut [Slot], islands: &mut [Volume], a: u32, b: u32, head: f32, opening: f32, one_way: bool, mask: u32, rec: &mut Volume) {
     let (ia, ib) = match (slots.get(a as usize), slots.get(b as usize)) {
         (Some(sa), Some(sb)) => (sa.island, sb.island),
-        _ => return rec,
+        _ => return,
     };
     if ia == NONE || ib == NONE || ia == ib || ia as usize >= islands.len() || ib as usize >= islands.len() {
-        return rec;
+        return;
     }
     let (va, vb) = two(islands, ia as usize, ib as usize);
     let (sa, sb) = two(slots, a as usize, b as usize);
-    between_volumes(sa, sb, va, vb, head, opening, one_way, mask)
+    between_volumes_noted(sa, sb, va, vb, head, opening, one_way, mask, rec);
 }
 
 /// [`between`] for two slots and their islands wherever they are kept: of
@@ -479,6 +546,12 @@ pub fn between(slots: &mut [Slot], islands: &mut [Volume], a: u32, b: u32, head:
 #[allow(clippy::too_many_arguments)]
 pub fn between_volumes(sa: &mut Slot, sb: &mut Slot, va: &mut Volume, vb: &mut Volume, head: f32, opening: f32, one_way: bool, mask: u32) -> Volume {
     let mut rec = Volume::empty(0.0);
+    between_volumes_noted(sa, sb, va, vb, head, opening, one_way, mask, &mut rec);
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+fn between_volumes_noted(sa: &mut Slot, sb: &mut Slot, va: &mut Volume, vb: &mut Volume, head: f32, opening: f32, one_way: bool, mask: u32, rec: &mut Volume) {
     let p_a = va.push();
     let c_a = va.cap.min(ROOM);
     let h_a = va.level();
@@ -534,7 +607,7 @@ pub fn between_volumes(sa: &mut Slot, sb: &mut Slot, va: &mut Volume, vb: &mut V
             }
             rec.temp = va.temp;
             rec.rad = va.rad;
-            carry(va, vb, x / total, mask, &mut rec, 1.0);
+            carry(va, vb, x / total, mask, rec, 1.0);
             let whole = rec.total + vb.total;
             if whole > 0.001 {
                 vb.temp = ((rec.total * rec.temp) + (vb.total * vb.temp)) / whole;
@@ -552,7 +625,7 @@ pub fn between_volumes(sa: &mut Slot, sb: &mut Slot, va: &mut Volume, vb: &mut V
             }
             rec.temp = vb.temp;
             rec.rad = vb.rad;
-            carry(vb, va, -x / total, mask, &mut rec, -1.0);
+            carry(vb, va, -x / total, mask, rec, -1.0);
             let whole = va.total - rec.total;
             if whole > 0.001 {
                 va.temp = ((va.total * va.temp) - (rec.total * rec.temp)) / whole;
@@ -563,15 +636,14 @@ pub fn between_volumes(sa: &mut Slot, sb: &mut Slot, va: &mut Volume, vb: &mut V
             }
         }
     }
-    sa.flow = litres(&rec, 1.0);
-    sb.flow = litres(&rec, -1.0);
+    sa.flow = litres(rec, 1.0);
+    sb.flow = litres(rec, -1.0);
     if !one_way {
         let m = 1.0 - (rec.total / 0.01).abs();
         if m > 0.0 {
             mix(m.min(1.0) * 0.1 * opening, va, vb, mask);
         }
     }
-    rec
 }
 
 /// Two different elements of a slice, both to change.
@@ -630,11 +702,12 @@ pub fn air(y: f64, temp: f32) -> Volume {
 }
 
 /// The sea a port opens into `depth` metres down: 20 units of sea water
-/// at the pressure there.
-pub fn sea(depth: f64, temp: f32) -> Volume {
+/// and the oil spilt there, at the pressure there.
+pub fn sea(depth: f64, temp: f32, spilt: f32) -> Volume {
     let mut w = Volume::empty(0.0);
+    w.vol[OIL] = spilt;
     w.vol[SEA_WATER] = 20.0;
-    w.total = 20.0;
+    w.total = spilt + 20.0;
     w.temp = temp;
     let p = sea_pressure(depth);
     w.cap = (w.total + ROOM) - ROOM * p / TOP;
@@ -722,12 +795,12 @@ impl Blend {
 
 /// The outside of a port at height `y` where the water stands at
 /// `water`: the sea under it, the air over it (`sub_140227060`), at the
-/// air's or the sea's temperature.
-pub fn outside(y: f64, water: f64, air_temp: f32, sea_temp: f32) -> Volume {
+/// air's or the sea's temperature, with `spilt` oil on the sea.
+pub fn outside(y: f64, water: f64, air_temp: f32, sea_temp: f32, spilt: f32) -> Volume {
     if water <= y {
         air(y, air_temp)
     } else {
-        sea(water - y, sea_temp)
+        sea(water - y, sea_temp, spilt)
     }
 }
 

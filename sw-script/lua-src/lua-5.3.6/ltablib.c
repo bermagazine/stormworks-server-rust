@@ -33,6 +33,11 @@
 #define aux_getn(L,n,w)	(checktab(L, n, (w) | TAB_L), luaL_len(L, n))
 
 
+/* stormworks-rs: as in lstrlib.c; 'i' counts the elements */
+extern void (*sw_lua_steps) (lua_State *L);
+#define sw_steps(L,i)	{ if (((i) & 0x3FF) == 0 && sw_lua_steps) sw_lua_steps(L); }
+
+
 static int checkfield (lua_State *L, const char *key, int n) {
   lua_pushstring(L, key);
   return (lua_rawget(L, -n) != LUA_TNIL);
@@ -89,6 +94,7 @@ static int tinsert (lua_State *L) {
       pos = luaL_checkinteger(L, 2);  /* 2nd argument is the position */
       luaL_argcheck(L, 1 <= pos && pos <= e, 2, "position out of bounds");
       for (i = e; i > pos; i--) {  /* move up elements */
+        sw_steps(L, i);
         lua_geti(L, 1, i - 1);
         lua_seti(L, 1, i);  /* t[i] = t[i - 1] */
       }
@@ -110,6 +116,7 @@ static int tremove (lua_State *L) {
     luaL_argcheck(L, 1 <= pos && pos <= size + 1, 1, "position out of bounds");
   lua_geti(L, 1, pos);  /* result = t[pos] */
   for ( ; pos < size; pos++) {
+    sw_steps(L, pos);
     lua_geti(L, 1, pos + 1);
     lua_seti(L, 1, pos);  /* t[pos] = t[pos + 1] */
   }
@@ -141,12 +148,14 @@ static int tmove (lua_State *L) {
                   "destination wrap around");
     if (t > e || t <= f || (tt != 1 && !lua_compare(L, 1, tt, LUA_OPEQ))) {
       for (i = 0; i < n; i++) {
+        sw_steps(L, i);
         lua_geti(L, 1, f + i);
         lua_seti(L, tt, t + i);
       }
     }
     else {
       for (i = n - 1; i >= 0; i--) {
+        sw_steps(L, i);
         lua_geti(L, 1, f + i);
         lua_seti(L, tt, t + i);
       }
@@ -175,6 +184,7 @@ static int tconcat (lua_State *L) {
   last = luaL_optinteger(L, 4, last);
   luaL_buffinit(L, &b);
   for (; i < last; i++) {
+    sw_steps(L, i);
     addfield(L, &b, i);
     luaL_addlstring(&b, sep, lsep);
   }
@@ -317,6 +327,7 @@ static IdxT partition (lua_State *L, IdxT lo, IdxT up) {
       if (i == up - 1)  /* a[i] < P  but a[up - 1] == P  ?? */
         luaL_error(L, "invalid order function for sorting");
       lua_pop(L, 1);  /* remove a[i] */
+      sw_steps(L, i);
     }
     /* after the loop, a[i] >= P and a[lo .. i - 1] < P */
     /* next loop: repeat --j while P < a[j] */
@@ -324,6 +335,7 @@ static IdxT partition (lua_State *L, IdxT lo, IdxT up) {
       if (j < i)  /* j < i  but  a[j] > P ?? */
         luaL_error(L, "invalid order function for sorting");
       lua_pop(L, 1);  /* remove a[j] */
+      sw_steps(L, j);
     }
     /* after the loop, a[j] <= P and a[j + 1 .. up] >= P */
     if (j < i) {  /* no elements out of place? */

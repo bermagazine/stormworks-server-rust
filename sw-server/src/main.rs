@@ -46,8 +46,10 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      does not do for a new player
   --ghost            for tests with one game: a player that is
                      not a client joins and leaves by turns, walks a circle
-                     around the spawn point and says hello, so that what a
+                     around the spawn point and says hello, carries and
+                     throws a loose object it comes by, so that what a
                      client makes of another player can be watched
+  --ghost-at <x,y,z> the same, around that place
   --spawn <name[:dx,dy,dz]>
                      put the vehicle file
                      <server_dir>/vehicles/<name>.xml into the world at the
@@ -100,8 +102,9 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      cost a player's game nothing
   --draw-scripts <m> not the original's: the server calls the onDraw of the
                      scripts behind a monitor while a player is within <m>
-                     metres of it (15 unless said), so that what a player
-                     picks on a screen counts on the server too; 0 is the
+                     metres of it (15 unless said), wherever the picture
+                     comes from, so that what a player picks on a screen
+                     counts on the server too; 0 is the
                      original dedicated server, which never calls onDraw
   --lua-guard        not the original's: a microcontroller's script gets
                      50 ms a call and is stopped after that, and all scripts
@@ -157,6 +160,7 @@ struct Args {
     world: Option<PathBuf>,
     skip_character_editor: bool,
     ghost: bool,
+    ghost_at: Option<[f64; 3]>,
     /// Vehicles to put into the world at the start: name and offset from
     /// the players' spawn point.
     spawn: Vec<(String, [f64; 3])>,
@@ -193,6 +197,7 @@ fn parse_args() -> Result<Args, String> {
         world: None,
         skip_character_editor: false,
         ghost: false,
+        ghost_at: None,
         spawn: Vec::new(),
         rom: None,
         spawn_at: None,
@@ -224,6 +229,12 @@ fn parse_args() -> Result<Args, String> {
             }
             "--skip-character-editor" => args.skip_character_editor = true,
             "--ghost" => args.ghost = true,
+            "--ghost-at" => {
+                let v = it.next().ok_or("--ghost-at needs x,y,z")?;
+                let numbers: Vec<f64> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                args.ghost_at = Some(<[f64; 3]>::try_from(numbers).map_err(|_| format!("--ghost-at {v}: not three numbers"))?);
+                args.ghost = true;
+            }
             "--spawn" => {
                 let v = it.next().ok_or("--spawn needs a vehicle name")?;
                 args.spawn.push(parse_spawn(&v)?);
@@ -629,12 +640,11 @@ fn save_world_as<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Pers
     }
     let Some(save) = server.world_to_keep(p.config_menu.as_deref(), &p.leave_out) else { return };
     let path = dir.join("world.bin");
-    write_addon_savedata(server, &path, p.saver.path());
     if let Err(e) = sw_server::save::store(&dir.join("players.bin"), &server.characters_to_keep()) {
         log_error!("save: {}: {e}", dir.display());
     }
     let mut saver = sw_server::save::Saver::new(path);
-    saver.start(save);
+    saver.start(save, p.saver.path(), addon_savedata(server));
     log_info!("save: the world copied for writing to {} (asked for)", dir.display());
     p.other = Some(saver);
 }
@@ -650,24 +660,20 @@ fn save_world<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist
     let Some(save) = server.world_to_keep(p.config_menu.as_deref(), &p.leave_out) else { return };
     let copied = started.elapsed().as_secs_f64() * 1000.0;
     let vehicles = save.vehicles.len();
-    write_addon_savedata(server, p.saver.path(), p.saver.path());
+    let own = p.saver.path().to_owned();
     if at_the_end {
-        report(Some(sw_server::save::write_world(p.saver.path(), &save)), p.saver.path());
-    } else if p.saver.start(save) {
+        report(Some(sw_server::save::write_save(&own, &save, &own, addon_savedata(server).as_deref())), &own);
+    } else if p.saver.start(save, &own, addon_savedata(server)) {
         log_info!("save: the world copied in {copied:.2} ms for writing ({why}): {vehicles} vehicle(s)");
     } else {
         log_warn!("save: the world is still being written from the last time; this one ({why}) is left out");
     }
 }
 
-/// The addons' `g_savedata` beside the world (`addons.bin`), on this
-/// thread: the original keeps it in the save (`sub_1404A5FF0`). `own` is
-/// the server's own save.
-fn write_addon_savedata<L: Link, V: TicketVerifier>(server: &Server<L, V>, world: &Path, own: &Path) {
-    let saved = server.sessions().addons().map(|_| server.addon_savedata());
-    if let Err(e) = sw_server::save::store_addons(world, own, saved.as_deref()) {
-        log_error!("save: the addons' g_savedata could not be written beside {}: {e}", world.display());
-    }
+/// The addons' `g_savedata` as it goes beside the world (`addons.bin`): the
+/// original keeps it in the save (`sub_1404A5FF0`).
+fn addon_savedata<L: Link, V: TicketVerifier>(server: &Server<L, V>) -> sw_server::save::AddonSavedata {
+    server.sessions().addons().map(|_| server.addon_savedata())
 }
 
 /// The addons' `g_savedata` saved beside the world, for a world that was
@@ -693,14 +699,19 @@ fn read_addon_savedata(world: &Path) -> Vec<(String, sw_script::savedata::Saved)
 /// Says how a writing of the world went, once it is done.
 fn report(result: Option<Result<sw_server::save::Written, String>>, path: &Path) {
     match result {
-        Some(Ok(w)) => log_info!(
-            "save: the world written to {}: {} vehicle(s), {} byte(s), in {:.1} + {:.1} ms",
-            path.display(),
-            w.vehicles,
-            w.bytes,
-            w.encode_ms,
-            w.write_ms
-        ),
+        Some(Ok(w)) => {
+            if w.unwritten > 0 {
+                log_warn!("save: {} object(s) of the world have no written form and are not in the save", w.unwritten);
+            }
+            log_info!(
+                "save: the world written to {}: {} vehicle(s), {} byte(s), in {:.1} + {:.1} ms",
+                path.display(),
+                w.vehicles,
+                w.bytes,
+                w.encode_ms,
+                w.write_ms
+            );
+        }
         Some(Err(e)) => log_error!("save: the world could not be written: {e}"),
         None => {}
     }
@@ -718,6 +729,8 @@ fn map_for(save_dir: Option<&Path>, wanted: SavedMap, recorded: bool) -> Result<
 /// The drill rods it kept go to `rods`, to be put back once there is a
 /// physics (`Server::restore_rods`), the addons' part of it to `addons`.
 fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<bool>, bool) {
+    // No tick waits yet: the vehicles are read with helpers.
+    let _reading = sw_core::par::reading();
     match sw_server::save::load_world(path) {
         Ok(None) => {
             log_info!("save: there is no {} yet: the world starts as it is made or recorded", path.display());
@@ -729,7 +742,11 @@ fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, 
             }
             let done = saved.restore(world, catalog, menu_now);
             rods.clone_from(&saved.rods);
-            *addons = done.addon_world;
+            // A save of before the addons' part was kept (`SWF5`) has none:
+            // without an `addons.bin` no addon ever ran in it, and the first
+            // ones make no environment locations, as in the original.
+            let ran = path.with_file_name("addons.bin").exists();
+            *addons = done.addon_world.or_else(|| (!ran).then(Default::default));
             for note in &done.notes {
                 log_warn!("save: {note}");
             }
@@ -779,7 +796,17 @@ mod offline {
     }
 }
 
+/// The server runs on a thread with the stack the addons' callbacks may
+/// need, called one from inside another (`sw_script::addon::STACK`).
 fn main() -> ExitCode {
+    let server = std::thread::Builder::new().name("server".to_owned()).stack_size(sw_script::addon::STACK).spawn(serve);
+    match server.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn serve() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -793,6 +820,7 @@ fn main() -> ExitCode {
     if args.debug {
         log::set_max_level(Level::Debug);
     }
+    sw_core::caught::end_with_any_other();
     if args.script_http {
         sw_server::http::serve_scripts();
     }
@@ -867,12 +895,32 @@ fn main() -> ExitCode {
     };
     // The save: under saves/<save_name>/ of the server directory.
     let save_dir = (!cfg.save_name.is_empty()).then(|| args.server_dir.join("saves").join(&cfg.save_name));
+    // The parts of mods: the server's own, then those that vehicles of the
+    // save brought, whose folder is kept up from then on.
+    let packs_dir = save_dir.as_ref().filter(|_| args.persist && cfg.component_mods).map(|dir| dir.join("components"));
+    let mods: Vec<PathBuf> = cfg.mods.iter().map(|path| args.server_dir.join(path)).collect();
+    for dir in mods.iter().filter(|dir| !dir.is_dir()) {
+        log_warn!("mods: there is no folder {}", dir.display());
+    }
+    sw_core::mods::set_folders(mods.clone());
+    let mut mod_parts = Vec::new();
+    if let Some(catalog) = catalog.as_mut() {
+        let (taken, errors) = sw_core::mods::load(catalog, &mods, &rom, packs_dir.as_deref(), cfg.component_mods);
+        if !taken.is_empty() {
+            log_info!("definitions: {} part(s) of mods", taken.len());
+        }
+        mod_parts = taken;
+        for error in errors {
+            log_warn!("definitions: {error}");
+        }
+    }
     let mut persist = None;
     let mut time_stands = None;
     let mut kept_rods = Vec::new();
     let mut addon_saved = None;
     let mut addon_world = None;
     let mut map = SavedMap::of(&cfg);
+    let mut recorded = false;
     // The world: a recorded one when it is given, else a new one, as the
     // original makes it of the seed and the game's files.
     let made = match &args.world {
@@ -886,6 +934,7 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                recorded = true;
                 Some(world)
             }
             Err(e) => {
@@ -913,11 +962,8 @@ fn main() -> ExitCode {
                 );
                 map.put_into(&mut cfg);
             }
-            if !cfg.mods.is_empty() {
-                log_warn!("world: the {} mod(s) of the configuration are not used: tiles, vehicles and components are the game's own, and clients are not told of any mod", cfg.mods.len());
-            }
             let began = Instant::now();
-            match generate::generate(&rom, &generate::Plan::of(&cfg, event_flags)) {
+            match generate::generate(&rom, &generate::Plan { mod_parts, ..generate::Plan::of(&cfg, event_flags) }) {
                 Ok(world) => {
                     log_info!("world: made in {:.1} s: {}", began.elapsed().as_secs_f64(), world.summary());
                     Some(world)
@@ -987,6 +1033,17 @@ fn main() -> ExitCode {
                 }
                 if writable {
                     persist = Some(Persist { saver: sw_server::save::Saver::new(path), other: None, map: map.clone(), config_menu, leave_out: Vec::new() });
+                }
+            }
+            // A recording's vehicles become this server's, unless the save
+            // has them already (then none is left of those it can read).
+            if let Some(catalog) = catalog.as_mut().filter(|_| recorded) {
+                let (adopted, notes) = world.adopt_recorded(catalog);
+                for note in notes {
+                    log_warn!("world: {note}");
+                }
+                if adopted > 0 {
+                    log_info!("world: {adopted} recorded vehicle(s) are vehicles of this server now");
                 }
             }
             for (name, offset) in &args.spawn {
@@ -1090,13 +1147,14 @@ fn main() -> ExitCode {
         log_info!(
             "steam: game server started ({}), tags \"{}\"",
             if args.unlisted { "unlisted" } else { "listed in the server browser" },
-            platform::game_tags(&cfg, 0, false)
+            platform::game_tags(&cfg, 0)
         );
         let mut server = Server::new(cfg, steam.link(), steam.verifier());
         server.set_trace(args.debug);
         server.set_config_file(config_path);
         server.set_ready_to_spawn_after(args.spawn_after_ms);
         server.set_event_flags(event_flags);
+        server.set_mods(&args.server_dir);
         server.set_vehicle_library(vehicles);
         if let Some(catalog) = catalog {
             server.set_definitions(catalog);
@@ -1124,7 +1182,7 @@ fn main() -> ExitCode {
                 log_info!("save: {kept} character(s) of players from earlier runs stand in the world");
             }
             if args.ghost {
-                server.add_ghost();
+                server.add_ghost(args.ghost_at);
                 log_info!("world: a ghost player takes turns being in the game");
             }
         }
@@ -1164,6 +1222,7 @@ fn main() -> ExitCode {
         server.set_config_file(config_path);
         server.set_ready_to_spawn_after(args.spawn_after_ms);
         server.set_event_flags(event_flags);
+        server.set_mods(&args.server_dir);
         server.set_vehicle_library(vehicles);
         if let Some(catalog) = catalog {
             server.set_definitions(catalog);
@@ -1191,7 +1250,7 @@ fn main() -> ExitCode {
                 log_info!("save: {kept} character(s) of players from earlier runs stand in the world");
             }
             if args.ghost {
-                server.add_ghost();
+                server.add_ghost(args.ghost_at);
                 log_info!("world: a ghost player takes turns being in the game");
             }
         }

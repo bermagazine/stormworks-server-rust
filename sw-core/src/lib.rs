@@ -24,10 +24,15 @@
 //! [`ground`] (the collision meshes of the game's tiles) and [`space`]
 //! (the world all of it moves in).
 
+pub mod animal;
+pub mod creature;
 pub mod binary;
 pub mod blueprint;
+pub mod brought;
 pub mod buoyancy;
 pub mod carry;
+pub mod caught;
+pub mod cells;
 pub mod chip;
 pub mod classes;
 pub mod clouds;
@@ -45,6 +50,7 @@ pub mod flight;
 pub mod fluid;
 pub mod forest;
 pub mod ground;
+pub mod gunman;
 pub mod hash;
 pub mod hazards;
 pub mod hull;
@@ -54,6 +60,7 @@ pub mod logic;
 pub mod mass;
 pub mod par;
 pub mod minerals;
+pub mod mods;
 pub mod movable;
 pub mod prof;
 pub mod projectile;
@@ -67,13 +74,14 @@ pub mod spray;
 pub mod state;
 pub mod tile_scene;
 pub mod tornado;
-pub mod volcano;
 pub mod steam;
 pub mod nuclear;
 pub mod oil;
 pub mod oil_spill;
 pub mod path_graph;
 pub mod rail;
+pub mod vitals;
+pub mod volcano;
 pub mod waves;
 pub mod weather;
 pub mod workers;

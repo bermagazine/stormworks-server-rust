@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -51,6 +52,7 @@ zones! {
     LogicSide => "  logic: vehicles ticked side by side (each, on its thread)",
     LogicBatch => "  logic: runs of vehicles ticked side by side",
     LogicAfter => "  logic: magalls/welds, ropes, connections, rails, rigs",
+    Ropes => "    ropes, nets, sails",
     Drops => "drops of what sprays (spray_step, hand_drops_step, douse)",
     Forest => "forest (Sessions::forest_step)",
     Trees => "trees (Physics::keep_trees)",
@@ -107,12 +109,63 @@ zones! {
 
 const COUNT: usize = NAMES.len();
 
+/// What a thread spent in each zone, in [`clock`]'s ticks, and how often it
+/// went in.
+pub type Spent = [(u64, u64); COUNT];
+
 thread_local! {
-    static SPENT: RefCell<[(Duration, u64); COUNT]> = const { RefCell::new([(Duration::ZERO, 0); COUNT]) };
+    static SPENT: RefCell<Spent> = const { RefCell::new([(0, 0); COUNT]) };
+}
+
+/// The time as the zones take it: the processor's own counter where there
+/// is one, for the parts' zones are gone into ten thousand times a tick, and
+/// on a live server they are always on.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn clock() -> u64 {
+    // SAFETY: every x86-64 processor has the instruction.
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn clock() -> u64 {
+    static FIRST: OnceLock<Instant> = OnceLock::new();
+    FIRST.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// When the timing was first turned on, by the system's clock and by
+/// [`clock`].
+fn began() -> &'static (Instant, u64) {
+    static BEGAN: OnceLock<(Instant, u64)> = OnceLock::new();
+    BEGAN.get_or_init(|| (Instant::now(), clock()))
+}
+
+/// Nanoseconds in one of [`clock`]'s ticks, by all the time since
+/// [`began`].
+fn tick_ns() -> f64 {
+    let (instant, count) = *began();
+    loop {
+        let (passed, counted) = (instant.elapsed(), clock().wrapping_sub(count));
+        if passed >= Duration::from_millis(1) && counted > 0 {
+            return passed.as_nanos() as f64 / counted as f64;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+fn spend(zone: Zone, since: u64, now: u64, times: u64) {
+    SPENT.with(|s| {
+        let slot = &mut s.borrow_mut()[zone as usize];
+        // Two processors' counters may be a few ticks apart.
+        slot.0 += now.saturating_sub(since);
+        slot.1 += times;
+    });
 }
 
 /// Turns the timing on or off, for every thread.
 pub fn set_on(on: bool) {
+    began();
     ON.store(on, Relaxed);
 }
 
@@ -124,24 +177,71 @@ pub fn on() -> bool {
 
 /// A zone being timed: its time is counted when it is dropped.
 #[must_use]
-pub struct Timed(Option<(Zone, Instant)>);
+pub struct Timed(Option<(Zone, u64)>);
 
 /// Starts timing `zone`, when timing is on.
 #[inline]
 pub fn zone(zone: Zone) -> Timed {
-    Timed(on().then(|| (zone, Instant::now())))
+    Timed(on().then(|| (zone, clock())))
 }
 
 impl Drop for Timed {
     #[inline]
     fn drop(&mut self) {
         if let Some((zone, started)) = self.0 {
-            let took = started.elapsed();
-            SPENT.with(|s| {
-                let mut s = s.borrow_mut();
-                s[zone as usize].0 += took;
-                s[zone as usize].1 += 1;
-            });
+            spend(zone, started, clock(), 1);
+        }
+    }
+}
+
+/// Zones that follow one another without a gap, each until the next: the
+/// clock is read once where one ends and the other begins, and not at all
+/// between two of the same.
+#[must_use]
+pub struct Laps {
+    on: bool,
+    /// The zone it is in, since when, and how often it was gone into.
+    now: Option<(Zone, u64, u64)>,
+}
+
+impl Laps {
+    #[inline]
+    pub fn new() -> Laps {
+        Laps { on: on(), now: None }
+    }
+
+    /// The time from here on is `zone`'s.
+    #[inline]
+    pub fn to(&mut self, zone: Zone) {
+        if !self.on {
+            return;
+        }
+        match &mut self.now {
+            Some((now, _, times)) if *now == zone => *times += 1,
+            _ => self.turn(Some(zone)),
+        }
+    }
+
+    fn turn(&mut self, zone: Option<Zone>) {
+        let at = clock();
+        if let Some((was, since, times)) = self.now.take() {
+            spend(was, since, at, times);
+        }
+        self.now = zone.map(|zone| (zone, at, 1));
+    }
+}
+
+impl Default for Laps {
+    fn default() -> Laps {
+        Laps::new()
+    }
+}
+
+impl Drop for Laps {
+    #[inline]
+    fn drop(&mut self) {
+        if self.now.is_some() {
+            self.turn(None);
         }
     }
 }
@@ -181,26 +281,49 @@ pub fn take_bullet() -> String {
 /// What this thread spent in each zone since the last take, and how often
 /// it went in, in the order of [`Zone`]; then starts again from nothing.
 pub fn take() -> Vec<(&'static str, Duration, u64)> {
-    SPENT.with(|s| {
-        let taken = std::mem::replace(&mut *s.borrow_mut(), [(Duration::ZERO, 0); COUNT]);
-        NAMES.iter().zip(taken).map(|(name, (d, n))| (*name, d, n)).collect()
-    })
+    let ns = tick_ns();
+    NAMES.iter().zip(take_spent()).map(|(name, (d, n))| (*name, Duration::from_nanos((d as f64 * ns) as u64), n)).collect()
 }
 
 /// What this thread spent since the last take, as it is kept, then starts
 /// again from nothing: for a thread that works for another
 /// ([`add_spent`]). (Zones nest by thread: a helper's zones are its own.)
-pub fn take_spent() -> Vec<(Duration, u64)> {
-    SPENT.with(|s| std::mem::replace(&mut *s.borrow_mut(), [(Duration::ZERO, 0); COUNT]).to_vec())
+pub fn take_spent() -> Spent {
+    SPENT.with(|s| std::mem::replace(&mut *s.borrow_mut(), [(0, 0); COUNT]))
 }
 
 /// Adds what another thread spent ([`take_spent`]) to this thread's.
-pub fn add_spent(spent: &[(Duration, u64)]) {
+pub fn add_spent(spent: &Spent) {
     SPENT.with(|s| {
-        let mut s = s.borrow_mut();
-        for (mine, (d, n)) in s.iter_mut().zip(spent) {
-            mine.0 += *d;
-            mine.1 += *n;
+        for (mine, (d, n)) in s.borrow_mut().iter_mut().zip(spent) {
+            mine.0 += d;
+            mine.1 += n;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Laps count each zone's time once, and the counter's time is the
+    /// clock's.
+    #[test]
+    fn laps_follow_one_another() {
+        take();
+        let started = Instant::now();
+        let mut laps = Laps { on: true, now: None };
+        for zone in [Zone::PartsGate, Zone::PartsGate, Zone::PartsWheel, Zone::PartsGate] {
+            laps.to(zone);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(laps);
+        let whole = started.elapsed();
+        let spent = take();
+        let of = |zone: Zone| (spent[zone as usize].1, spent[zone as usize].2);
+        assert_eq!((of(Zone::PartsGate).1, of(Zone::PartsWheel).1), (3, 1));
+        let both = of(Zone::PartsGate).0 + of(Zone::PartsWheel).0;
+        assert!(of(Zone::PartsGate).0 > of(Zone::PartsWheel).0);
+        assert!(both.as_secs_f64() > 0.019 && both.as_secs_f64() < whole.as_secs_f64() * 1.05, "{both:?} of {whole:?}");
+    }
 }

@@ -33,6 +33,73 @@ pub enum Pool {
     Undecoded { count: u32, tail: Vec<u8> },
 }
 
+/// Reads past one item's body; whether it could.
+fn passed(type_id: u32, r: &mut Reader) -> bool {
+    (Event::decode_body(type_id, r).is_some() || pass_plain(type_id, r)) && !r.truncated()
+}
+
+/// Reads past the body of an event that is no [`Event`] but whose layout is
+/// known: those the functions of addons tell (1.15.33; the writers are in
+/// `sw-script/src/addon.rs` and `sw-server/src/addon.rs`).
+fn pass_plain(type_id: u32, r: &mut Reader) -> bool {
+    match type_id {
+        // The setters of a vehicle's button, keypad, tank, battery, gun:
+        // u16, u32 vehicle, u32 body, the voxel, then their own.
+        26 => r.skip(22 + 14),
+        27 | 28 => r.skip(22 + 8),
+        30 | 31 => r.skip(22 + 4),
+        // `set_inventory_item`, a character's data, a fire's.
+        38 => r.skip(8 + 22 + 1),
+        42 => r.skip(4 + 4 + 2),
+        82 => r.skip(4 + 1),
+        // `play_equipment_sfx`, `set_daylight_hours`.
+        41 => {
+            r.skip(8);
+            r.string();
+            r.skip(1 + 8);
+        }
+        140 => r.skip(4),
+        // `set_map_object`, `set_map_line`.
+        58 => {
+            r.skip(8 + 48 + 8);
+            (r.string(), r.string());
+            r.skip(12);
+        }
+        60 => r.skip(48 + 12),
+        59 | 61 | 76 | 143 => r.skip(4),
+        // `set_map_label`: a list.
+        75 => {
+            for _ in 0..r.u16().unwrap_or(0) {
+                r.skip(24);
+                r.string();
+                r.skip(12);
+            }
+        }
+        // `teleport_player`.
+        85 => r.skip(27),
+        // `set_popup`.
+        142 => {
+            r.string();
+            r.skip(2);
+            r.string();
+            r.skip(28);
+        }
+        // `teleport_dynamic_object`, a revive, a woken volcano.
+        86 => r.skip(4 + 24 + 1),
+        101 => r.skip(4 + 4 + 1),
+        115 => r.skip(8),
+        // `set_daylight_hours`, `update_peer_data`, a vehicle's flag, its team,
+        // `clear_radiation`, `remove_map_addon_zone`, `set_audio_mood`.
+        139 | 141 | 161 => r.skip(4),
+        150 => r.skip(9),
+        151 => r.skip(8),
+        159 => {}
+        174 => r.skip(4),
+        _ => return false,
+    }
+    true
+}
+
 impl Default for Pool {
     fn default() -> Self {
         Pool::Items(Vec::new())
@@ -53,6 +120,27 @@ impl Pool {
 
     pub fn is_undecoded(&self) -> bool {
         matches!(self, Pool::Undecoded { .. })
+    }
+
+    /// The type of the item a received pool could not be read past.
+    pub fn unread_type(&self) -> Option<u32> {
+        self.unread_types().pop()
+    }
+
+    /// That one and those before it: when the last is no type at all, the
+    /// one before was not read to its end.
+    pub fn unread_types(&self) -> Vec<u32> {
+        let Pool::Undecoded { count, tail } = self else { return Vec::new() };
+        let mut r = Reader::new(tail);
+        let mut types = Vec::new();
+        for _ in 0..*count {
+            let Some(type_id) = r.u32() else { break };
+            types.push(type_id);
+            if !passed(type_id, &mut r) {
+                return types;
+            }
+        }
+        Vec::new()
     }
 
     pub fn len(&self) -> usize {
@@ -83,7 +171,7 @@ impl Pool {
                 type_id = crate::event::from_old_number(type_id);
             }
             let body_start = probe.position();
-            if Event::decode_body(type_id, &mut probe).is_none() || probe.truncated() {
+            if !passed(type_id, &mut probe) {
                 break;
             }
             items.push(PoolItem { type_id, body: probe.slice(body_start, probe.position()).to_vec() });
@@ -112,5 +200,27 @@ impl Pool {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A map label and a popup between two known events: the pool is split
+    /// all the same; one of an unknown type is named.
+    #[test]
+    fn what_addons_tell_does_not_hide_the_rest_of_a_pool() {
+        let label = [&1u16.to_le_bytes()[..], &[0; 24], &2u16.to_le_bytes(), b"ab", &[7; 12]].concat();
+        let popup = [&0u16.to_le_bytes()[..], &[1, 1], &1u16.to_le_bytes(), b"x", &[0; 28]].concat();
+        let removed = PoolItem { type_id: 44, body: 5u32.to_le_bytes().to_vec() };
+        let items = vec![removed.clone(), PoolItem { type_id: 75, body: label }, PoolItem { type_id: 142, body: popup }, PoolItem { type_id: 59, body: vec![1; 4] }, removed];
+        let mut w = Writer::default();
+        Pool::Items(items.clone()).encode(&mut w).unwrap();
+        let bytes = w.into_bytes();
+        assert_eq!(Pool::decode(&mut Reader::new(&bytes), false), Pool::Items(items));
+        let mut unknown = 1u32.to_le_bytes().to_vec();
+        unknown.extend([188, 0, 0, 0, 1]);
+        assert_eq!(Pool::decode(&mut Reader::new(&unknown), false).unread_type(), Some(188));
     }
 }

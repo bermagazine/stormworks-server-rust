@@ -223,6 +223,8 @@ pub struct Gate {
     /// `sub_1402D6090`: `(7 x + 11 y + 13 z + 31744) % 30` of its voxel).
     pub damage_counter: u32,
     pub flicker_phase: u32,
+    /// Whether a damaged one was dark when it was last asked.
+    pub off: bool,
     /// A pressure plate's (type 58) slider as the world last read it back
     /// (`J+288` of the constraint at `comp+0x920`), metres; 0 as made
     /// (`sub_1400F6FE0`).
@@ -288,6 +290,7 @@ impl Gate {
             blanked: false,
             damage_counter: 0,
             flicker_phase: 0,
+            off: false,
             plate: 0.0,
         };
         // What a new component has where its vehicle states nothing.
@@ -425,6 +428,7 @@ impl Gate {
             self.damage_counter = if count > phase + 4 * (phase % 5 + 2) + phase % 5 + 2 { 0 } else { count };
             works = count <= phase + 5;
         }
+        self.off = !works;
         if works {
             return (false, counter != self.damage_counter);
         }

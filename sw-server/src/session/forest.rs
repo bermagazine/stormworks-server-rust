@@ -57,7 +57,7 @@ impl Sessions {
         let mut files: HashMap<String, Vec<Tree>> = HashMap::default();
         let mut forest = Forest::default();
         for (x, y, name) in world.tiles() {
-            let trees = files.entry(name).or_insert_with_key(|name| std::fs::read(rom.join(trees_of(name))).map_or_else(|_| Vec::new(), |b| read(&String::from_utf8_lossy(&b))));
+            let trees = files.entry(name).or_insert_with_key(|name| std::fs::read(sw_core::mods::file(rom, &trees_of(name))).map_or_else(|_| Vec::new(), |b| read(&String::from_utf8_lossy(&b))));
             forest.plant((x, y), trees);
         }
         if forest.is_empty() {
@@ -76,6 +76,11 @@ impl Sessions {
         if passed > 0 {
             self.info(format!("the trees of {passed} cell(s) of the world are not those of the game's files: they are as new"));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forest(&self) -> &Forest {
+        &self.woods.forest
     }
 
     /// The forest's tick (`sub_1404BAE70`, in the world step after the
@@ -167,13 +172,15 @@ impl Sessions {
 
     /// A lit flare (state 3), but no smoke, lights the tree nearest to it
     /// within a metre, after the drops (v1.15.33 `sub_140547AD0` with
-    /// `sub_1404BDAC0`).
+    /// `sub_1404BDAC0`). The original asks the flare's record (`+60`), and
+    /// a hand flare's always says smoke, whatever its object does
+    /// (`sub_14049A440` case 57): it lights none.
     pub(super) fn flares_light(&mut self) {
         let forest = &mut self.woods.forest;
         if forest.is_empty() {
             return;
         }
-        for flare in self.loose.iter().filter(|o| items::is_flare(o.kind()) && o.flare_state == 3 && !o.flare_smoke) {
+        for flare in self.loose.iter().filter(|o| items::is_flare(o.kind()) && o.kind() != items::FLARE && o.flare_state == 3 && !o.flare_smoke) {
             forest.light_at(flare.position(), 1.0);
         }
         self.tell_trees();

@@ -205,8 +205,8 @@ pub struct PartInput {
     pub vehicle_damage: bool,
     /// An intake: the value of the world's list of point sources at it
     /// (`sub_140223330(a16, pos)`, the most of `strength / (distance /
-    /// radius)` over the list at `a16+720`, 0 to 1); 0 in clear air. What
-    /// fills that list was not read [?].
+    /// radius)` over the list at `a16+720`, 0 to 1); 0 in clear air. The
+    /// volcanoes fill that list ([`crate::volcano::Smoke`]).
     pub smoke: f32,
     /// An exhaust: all its buffer holds (`comp+1016`), of which `buffer`
     /// is the jet fuel - the afterburner's condition.
@@ -346,7 +346,7 @@ impl Chain {
         electricity: &mut impl Electricity,
     ) -> Option<Push> {
         let p = self.params[i];
-        let thick = jet_air(body.centre[1]);
+        let thick = jet_air(body.mass_height());
         let mut push = None;
         match p.kind {
             JET_INTAKE => {
@@ -792,6 +792,9 @@ mod tests {
         // Less the higher it is, evenly, to nothing at 26 667 m.
         let at = |y: f64| pushed(self::part(EXHAUST), 3500.0, &idle, &stand(y), None).0.unwrap().force[2];
         assert!((at(8000.0) - 56_000.0).abs() < 1.0 && at(30_000.0) == 0.0);
+        // It goes by the height of the centre of mass (`a5+128`).
+        let hung = BodyFrame { mass_centre: [0.0, -4000.0, 0.0], ..stand(12_000.0) };
+        assert_eq!(pushed(self::part(EXHAUST), 3500.0, &idle, &hung, None).0.unwrap().force[2], at(8000.0));
         // The spoiler takes of it; a light vehicle gets 100 m/s2 at most.
         let spoiled = PartInput { value: 0.25, ..idle };
         assert!((pushed(self::part(EXHAUST), 3500.0, &spoiled, &stand(0.0), None).0.unwrap().force[2] - 60_000.0).abs() < 0.01);

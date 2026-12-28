@@ -84,7 +84,7 @@ impl Physics {
     pub(crate) fn hold_bombs(&mut self, objects: &mut [Object], vehicles: &[Vehicle]) {
         for object in objects {
             let ObjectBody::Bomb { bomb, .. } = &mut object.body else { continue };
-            let Some(&i) = self.movables.places.get(&(object.id as u32)) else { continue };
+            let Some(i) = self.movables.list.place(object.id as u32) else { continue };
             let (body, held) = (self.movables.list[i].body, self.movables.list[i].held);
             if held.is_some_and(|held| self.space.frame(held.to).is_some()) {
                 continue;
@@ -116,9 +116,7 @@ impl Physics {
         }
     }
 
-    /// Where the rigid body of an object is (a movable, or a character's
-    /// standing capsule), as the game's 4x4. The bodies of creatures are
-    /// not looked at: the server has none.
+    /// Where the rigid body of an object is, as the game's 4x4.
     pub(crate) fn object_frame(&self, id: u32) -> Option<[f64; 16]> {
         let (at, turn) = self.pose_now(self.body_of_object(id)?)?;
         Some(matrix_of(at, turn))
@@ -143,8 +141,11 @@ impl Physics {
         b.pieces.get(*b.piece_of.get(body as usize)?).map(|p| p.id)
     }
 
+    /// The body a bomb is put on: of a movable, a character's standing
+    /// capsule or an animal of the sea; a creature's is not looked at
+    /// (`sub_1404A5310`).
     fn body_of_object(&self, id: u32) -> Option<BodyId> {
-        self.movables.body_of(id).map(|(body, ..)| body).or_else(|| self.character_standing(id))
+        self.movables.body_of(id).map(|(body, ..)| body).or_else(|| self.character_standing(id)).or_else(|| self.animals.of(id).map(|a| a.body))
     }
 
     /// A body's place and turn as the world left them: a seated character's
@@ -177,7 +178,7 @@ mod tests {
         for tick in 0..ticks {
             physics.keep_movables(loose);
             physics.hold_bombs(loose, vehicles);
-            physics.movables_tick();
+            physics.movables_tick(vehicles);
             physics.step(vehicles, tick);
         }
     }

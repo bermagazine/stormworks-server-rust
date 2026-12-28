@@ -1064,3 +1064,49 @@ fn scripts_over_a_vehicles_time_take_turns() {
         assert!(!purse.is_behind());
     }
 }
+
+/// A purse that microprocessors side by side take parts of is, put together
+/// again, the one that they would have taken from one after the other; and
+/// near its end they do take it one after the other.
+#[test]
+fn a_purse_taken_in_parts_is_the_same_purse() {
+    use std::time::Duration;
+    let cost = |tick: u64, script: u64| Duration::from_micros(200 + tick * 2 + 50 * (script % 3));
+    let (mut whole, mut parted, mut parts, mut alone) = (Purse::default(), Purse::default(), 0, 0);
+    for tick in 0..800 {
+        whole.begin();
+        parted.begin();
+        let mut run = |purse: &mut Purse, script: u64| {
+            if purse.lets() {
+                purse.took(cost(tick, script));
+            }
+        };
+        (0..12).for_each(|script| run(&mut whole, script));
+        if parted.has_room() {
+            let own: Vec<Purse> = (0..3).map(|chip| {
+                let mut own = parted.part();
+                (0..4).for_each(|k| run(&mut own, chip * 4 + k));
+                own
+            }).collect();
+            own.iter().for_each(|own| parted.take_back(own));
+            parts += 1;
+        } else {
+            (0..12).for_each(|script| run(&mut parted, script));
+            alone += 1;
+        }
+        assert_eq!(parted, whole, "tick {tick}");
+    }
+    assert!(parts > 100 && alone > 100, "{parts} {alone}");
+    // What one part puts off is counted among all scripts.
+    let (mut purse, mut second) = (Purse::default(), Purse::default());
+    purse.begin();
+    let mut first = purse.part();
+    (0..4).for_each(|_| assert!(first.lets()));
+    for _ in 0..3 {
+        if second.lets() {
+            second.took(Duration::from_millis(13));
+        }
+    }
+    [first, second].iter().for_each(|own| purse.take_back(own));
+    assert!(purse.is_behind() && purse.put_off == Some(6));
+}

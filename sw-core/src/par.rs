@@ -46,7 +46,7 @@ pub fn limit() -> usize {
 pub struct Reading(bool);
 
 /// This thread reads a vehicle from now until the value is dropped, and
-/// may take helpers for it. Not for the tick's thread.
+/// may take helpers for it. Not for the tick's thread once it ticks.
 pub fn reading() -> Reading {
     BUSY.fetch_add(1, Ordering::AcqRel);
     Reading(READS.with(|r| r.replace(true)))
@@ -136,15 +136,26 @@ pub fn join<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> 
         let a = a();
         return (a, b());
     };
+    let caught = crate::caught::here();
     std::thread::scope(|scope| {
         let helper = scope.spawn(move || {
             let _place = place;
             helping();
+            crate::caught::helper(caught);
             a()
         });
         let b = b();
         (helper.join().unwrap_or_else(rejoin), b)
     })
+}
+
+/// [`join`] when it is `worth` a thread, else `a` and then `b` on this one.
+pub fn join_if<A: Send, B>(worth: bool, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    if worth {
+        return join(a, b);
+    }
+    let a = a();
+    (a, b())
 }
 
 /// `work(state, i)` for each `i` of `0..n`, given back in that order. With
@@ -201,6 +212,7 @@ fn spread<S: Send, T: Send>(
         }
         done
     };
+    let caught = crate::caught::here();
     let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
         let helpers: Vec<_> = places
             .into_iter()
@@ -209,6 +221,7 @@ fn spread<S: Send, T: Send>(
                 let take = &take;
                 scope.spawn(move || {
                     helping();
+                    crate::caught::helper(caught);
                     let done = take(&mut own);
                     // Out of work: its place goes back at once.
                     drop(place);

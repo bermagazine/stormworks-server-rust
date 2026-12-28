@@ -37,20 +37,21 @@ pub(super) fn turn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
 }
 
 /// A body of the scene's objects an explosion's shell may push
-/// (`sw_core::explosion`): a character's standing capsule (entity
-/// `+1144`) or a loose object's body (`+544`), by the object's id.
+/// (`sw_core::explosion`), by the object's id: a character's standing
+/// capsule (entity `+1144`), a loose object's body (`+616`), a creature's
+/// trunk (`+544`), or an animal's body, a kraken's trunk (`+560`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shaken {
     Character(u32),
     Movable(u32),
+    Creature(u32),
+    Animal(u32),
 }
 
 impl Physics {
-    /// The bodies of the scene's objects (`X+21216`) as the shell of an
-    /// explosion meets them (`sub_14049E060`): their centres (`+120`) and
-    /// masses (`+8`). The original's list holds every object; here the
-    /// players' characters and the loose objects that have bodies are its
-    /// objects with bodies (creatures and NPCs have none here).
+    /// The bodies of the scene's objects as the shell of an explosion meets
+    /// them (0x1404F2320): their centres (`+120`) and masses (`+8`). Fish
+    /// are not among them.
     pub(crate) fn shock_bodies(&self, out: &mut Vec<sw_core::explosion::Body<Shaken>>) {
         out.clear();
         for id in self.character_ids() {
@@ -61,6 +62,16 @@ impl Physics {
         for id in self.movable_ids() {
             if let Some((centre, mass)) = self.movable_at(id) {
                 out.push(sw_core::explosion::Body { key: Shaken::Movable(id), centre, mass });
+            }
+        }
+        for c in self.creatures.iter() {
+            if let Some(body) = self.space.npc_body(c.bodies.trunk) {
+                out.push(sw_core::explosion::Body { key: Shaken::Creature(c.id), centre: body.position, mass: c.weighs() });
+            }
+        }
+        for a in self.animals.iter() {
+            if let Some(body) = self.space.npc_body(a.body) {
+                out.push(sw_core::explosion::Body { key: Shaken::Animal(a.id), centre: body.position, mass: a.animal.weighs() });
             }
         }
     }
@@ -77,6 +88,16 @@ impl Physics {
             Shaken::Movable(id) => {
                 if let Some((centre, _)) = self.movable_at(id) {
                     self.push_movable(id, force, centre);
+                }
+            }
+            Shaken::Creature(id) => {
+                if let Some(body) = self.creatures.of(id).map(|c| c.bodies.trunk) {
+                    self.space.npc_push(body, force);
+                }
+            }
+            Shaken::Animal(id) => {
+                if let Some(body) = self.animals.of(id).map(|a| a.body) {
+                    self.space.npc_push(body, force);
                 }
             }
         }
@@ -235,7 +256,7 @@ impl Physics {
     }
 
     /// The piece of a body id and the vehicle's place in `bodies`.
-    fn piece_of_id(&self, id: BodyId) -> Option<(usize, usize)> {
+    pub(super) fn piece_of_id(&self, id: BodyId) -> Option<(usize, usize)> {
         self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)
     }
 
@@ -255,7 +276,7 @@ impl Physics {
     }
 
     /// The document bodies a piece holds, in their order.
-    fn bodies_of(&self, at: usize, piece: usize) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn bodies_of(&self, at: usize, piece: usize) -> impl Iterator<Item = u32> + '_ {
         self.bodies[at].piece_of.iter().enumerate().filter(move |&(_, &k)| k == piece).map(|(b, _)| b as u32)
     }
 }
@@ -405,6 +426,8 @@ pub(crate) struct Field<'a> {
     /// `player_damage` (settings+75): what the characters with bodies,
     /// all players' (`char_type` 0), may be hurt by.
     pub player_damage: bool,
+    /// `npc_damage` (settings+76): the same for those that are no player's.
+    pub npc_damage: bool,
     pub seed: &'a mut u32,
     /// What [`Blast::vehicle`] found of each vehicle: nothing moves while
     /// a field lives (the effects are applied after), and a vehicle's box
@@ -514,7 +537,8 @@ impl Blast for Field<'_> {
     }
 
     fn character(&self, id: u32) -> Option<CharacterAt> {
-        self.physics.character_at(id, self.player_damage)
+        let hurts = if self.physics.is_npc(id) { self.npc_damage } else { self.player_damage };
+        self.physics.character_at(id, hurts)
     }
 
     /// The host's `rand()` (MSVC: `214013 s + 2531011`, bits 16..30).
@@ -568,7 +592,7 @@ mod tests {
             shots.push_impact(12, 1, [at[0], at[1] + 2.0, at[2]], [0.0; 3], [0.0; 3], 1.0, true, None);
             let mut seed = 1;
             let mut out = Vec::new();
-            let mut field = Field { physics: &mut physics, vehicles: &vehicles, vehicle_damage: true, player_damage: true, seed: &mut seed, boxes: Default::default() };
+            let mut field = Field { physics: &mut physics, vehicles: &vehicles, vehicle_damage: true, player_damage: true, npc_damage: true, seed: &mut seed, boxes: Default::default() };
             shots.process(&mut field, true, |_| false, &mut out);
             println!("physics: effects of a round and a blast at a block: {out:?}");
             assert!(matches!(out[0], Effect::Push { vehicle: 1, body: 0, .. }));
@@ -627,7 +651,7 @@ mod tests {
                     assert_eq!(shots.impacts.len(), 1);
                     let mut seed = 1;
                     let mut out = Vec::new();
-                    let mut field = Field { physics: &mut physics, vehicles: &vehicles, vehicle_damage: true, player_damage: true, seed: &mut seed, boxes: Default::default() };
+                    let mut field = Field { physics: &mut physics, vehicles: &vehicles, vehicle_damage: true, player_damage: true, npc_damage: true, seed: &mut seed, boxes: Default::default() };
                     shots.process(&mut field, true, |_| false, &mut out);
                     println!("physics: effects of an explosion of event 117 above a block: {out:?}");
                     assert!(out.iter().any(|e| matches!(e, Effect::Damage { vehicle: 1, body: 0, amount, effects: true, .. } if *amount == 15_000.0)));

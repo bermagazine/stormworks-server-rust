@@ -54,8 +54,9 @@ const AGE_MOST: u32 = 0x8CA0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fired {
     /// A projectile every peer makes alike (`sub_14021FDB0`, or the
-    /// launcher's record): no event.
-    Projectile { ammo: u32, kind: u32, position: [f64; 3], velocity: V3, direction: V3, fuse: f32 },
+    /// launcher's record): no event. `scripted`: a mod part's script made
+    /// it, not a gun.
+    Projectile { ammo: u32, kind: u32, position: [f64; 3], velocity: V3, direction: V3, fuse: f32, scripted: bool },
     /// A force for the next step at a world point (`event_set_impulse`):
     /// recoil (`wake`) and the host's ammunition weight.
     Push { body: u32, force: V3, at: [f64; 3], wake: bool },
@@ -753,12 +754,12 @@ impl Weapons {
         self.centres = centres.to_vec();
     }
 
-    /// What the ticks made since this was last asked.
     /// What another part's tick hands the world the way a weapon does.
     pub(crate) fn push_fired(&mut self, fired: Fired) {
         self.fired.push(fired);
     }
 
+    /// What the ticks made since this was last asked.
     pub(crate) fn take_fired(&mut self) -> Vec<Fired> {
         std::mem::take(&mut self.fired)
     }
@@ -1060,7 +1061,7 @@ impl Weapons {
             }
         }
         let position = [0, 1, 2].map(|k| f64::from(body_v[k] / 60.0) * ahead + muzzle[k]);
-        self.fired.push(Fired::Projectile { ammo: class.ammo, kind: kind as u32, position, velocity, direction: dir, fuse });
+        self.fired.push(Fired::Projectile { ammo: class.ammo, kind: kind as u32, position, velocity, direction: dir, fuse, scripted: false });
         let force = [((-velocity[0] * class.recoil) * w.recoil) * 50.0, ((-velocity[1] * class.recoil) * w.recoil) * 50.0, ((-velocity[2] * class.recoil) * w.recoil) * 50.0];
         if force != [0.0; 3] {
             self.fired.push(Fired::Push { body: w.body, force, at: muzzle, wake: true });
@@ -1146,7 +1147,7 @@ impl Weapons {
         let ahead = f64::from(dir[0] * along[0] + along[1] * dir[1] + along[2] * dir[2]);
         let position = [0, 1, 2].map(|k| muzzle[k] + f64::from(body_v[k] / 60.0) * ahead);
         let (ammo, reload) = if w.weapon_class == 3 { (11, 60) } else { (10, 40) };
-        self.fired.push(Fired::Projectile { ammo, kind: w.state.ammo_damage as u32, position, velocity, direction: dir, fuse: 0.0 });
+        self.fired.push(Fired::Projectile { ammo, kind: w.state.ammo_damage as u32, position, velocity, direction: dir, fuse: 0.0, scripted: false });
         w.state.reload_counter = reload;
         let force = [(w.recoil * -velocity[0]) * 50.0, (w.recoil * -velocity[1]) * 50.0, (w.recoil * -velocity[2]) * 50.0];
         if force != [0.0; 3] {
@@ -1487,6 +1488,11 @@ fn set_number(numbers: &mut [f32], at: u32, value: f32) {
 }
 
 impl Weapon {
+    /// What it has loaded (`+1000`, `ammo_type`).
+    pub(super) fn loaded_type(&self) -> i32 {
+        self.state.ammo_type
+    }
+
     fn read_state(&mut self, state: &[u8]) {
         let Some(fields) = classes::state_fields(CLASS_WEAPON) else { return };
         let expected = 4 + fields.iter().map(|field| field.kind.size()).sum::<usize>();

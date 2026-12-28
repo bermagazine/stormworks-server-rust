@@ -9,9 +9,9 @@
 //! active transponders and radar contacts, which the original passes on
 //! within its tick, are seen one tick later. Every radar contact is also an event 148
 //! to every peer ([`Board::take_reports`]), so that the players' copies
-//! of the radar detectors go on as the server's do. Jammer and active sonar sources are
-//! collected from all vehicles' step A and available in the same tick's step B; the
-//! class-57 consumer is still unported. [`Looking`] is that board as one vehicle
+//! of the radar detectors go on as the server's do. What sonars hear and
+//! what their pings come back from is collected before the vehicles' ticks,
+//! when some vehicle has a sonar. [`Looking`] is that board as one vehicle
 //! asks it, with the rays of its sensors cast into the [`Space`].
 //!
 //! The weather is the session's (`crate::weather`), copied onto the board
@@ -19,9 +19,11 @@
 
 use std::cell::{Cell, RefCell};
 
-use sw_core::logic::sensor::{Clock, Field, Hit, LaserSpot, Person, Sensing, Sight, SonarSource, Target};
+use sw_core::logic::audio::{clearness, Said, Voice};
+use sw_core::logic::screens::Wish;
+use sw_core::logic::sensor::{Clock, Field, Hit, LaserSpot, Person, Sensing, Sight, SonarSource, Target, Unloaded};
 use sw_core::world_fire::Chaff;
-use sw_core::logic::signal::{Heard, RadioKey, RadioRecord};
+use sw_core::logic::signal::{self, Heard, RadioKey, RadioRecord};
 use sw_core::space::{BodyId, Space};
 use sw_core::weather::Weather;
 
@@ -52,10 +54,18 @@ pub struct Board {
     /// session has them this tick: what the advanced radars see besides
     /// the bodies.
     pub chaff: Vec<Chaff>,
-    /// Class-16 jammer and class-57 active sonar sources from this tick's
-    /// step A. Class-57 passive
-    /// sonars will read them in step B once ported (manager list `+768`).
+    /// The vehicles that are not loaded (the manager's list `+744`), only
+    /// while something could look for them.
+    pub unloaded: Vec<Unloaded>,
+    /// What makes noise this tick (the manager's list `+768`): the
+    /// explosions since the tick before, then all vehicles' step A.
     pub sonar_sources: Vec<SonarSource>,
+    /// The explosions the next tick's sonars hear.
+    pub blasts: Vec<SonarSource>,
+    /// What a sonar's ping can come back from, by the kind of shape as the
+    /// original goes through its lists: boxes, capsules, compounds, convex
+    /// meshes, cylinders, spheres.
+    pub sonar_bodies: [Vec<SonarBody>; 6],
     /// Every rigid body of a vehicle, its parts' too, and the vehicle's
     /// id: what the owner record of its object (`obj+192`) holds at `+4`.
     pub owners: sw_core::hash::HashMap<BodyId, u32>,
@@ -63,10 +73,6 @@ pub struct Board {
     pub hazards: sw_core::hazards::Hazards,
     /// The world's fish, by id, in the manager's order.
     pub fish: Vec<(u32, [f64; 3])>,
-    /// The oil on the sea, lent by the session for the vehicles' tick, and
-    /// what they let out in it: the place, how much, whose.
-    pub spill: sw_core::oil_spill::OilSpill,
-    spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
     /// The radiation that went out through open doors, and where: the next
     /// tick's contaminated places have it, as what the fuel rods lost
     /// (`Physics::collect_hazards`).
@@ -90,15 +96,56 @@ pub struct Board {
     /// (`sw_core::logic::signal::match_radios`).
     pub(crate) radios: RefCell<Vec<RadioRecord>>,
     pub(crate) heard: Vec<(RadioKey, Heard)>,
+    /// The players' handheld radios, for the next matching.
+    pub(crate) on_foot: Vec<RadioRecord>,
+    /// Who talks, and what the radios sent as they were matched.
+    pub said: Said,
+    next_voices: RefCell<Vec<(RadioKey, Voice)>>,
+    /// The pictures of others that screens showed last tick
+    /// (`physics::pictures`).
+    pub wishes: Vec<Wish>,
+    next_wishes: RefCell<Vec<Wish>>,
     /// The world's rails (`sw_core::rail`), once built.
     pub rails: sw_core::rail::Rails,
+    /// The oil on the sea, lent by the session for the vehicles' tick, and
+    /// what they let out in it: the place, how much, whose. The original's
+    /// vehicles put it in at once; here it goes in after all have ticked.
+    pub spill: sw_core::oil_spill::OilSpill,
+    spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
+    /// What the volcanoes smoke (the manager's list `+720`).
+    pub smoke: Vec<sw_core::volcano::Smoke>,
 }
+
+/// A body a sonar's ping can come back from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SonarBody {
+    /// One whose owner is of kind 1: its vehicle's sonars pass it.
+    Of(u32, BodyId),
+    /// One of any other owner, or a rotor's blades (kind 5).
+    Other(BodyId),
+    /// A character's, an animal's or a creature's, with its mass.
+    Living(BodyId, f32),
+    /// A fish, by its place.
+    Fish(u32, [f64; 3]),
+}
+
+/// The indices of [`Board::sonar_bodies`].
+pub const BOXES: usize = 0;
+pub const CAPSULES: usize = 1;
+pub const COMPOUNDS: usize = 2;
+pub const CYLINDERS: usize = 4;
+pub const SPHERES: usize = 5;
+
+/// A fish's mass (`sub_140478660`), and what tells its key from a body's.
+const FISH_MASS: f32 = 10.0;
+const FISH_KEY: u64 = 1 << 63;
 
 impl Board {
     /// A new tick: what the sensors left last tick is what they see now.
     pub fn turn(&mut self, elapsed: u32) {
         self.clock.elapsed = elapsed.wrapping_add(self.slept);
         self.sonar_sources.clear();
+        self.sonar_sources.append(&mut self.blasts);
         std::mem::swap(&mut self.pinged, self.next_pinged.get_mut());
         self.next_spots.get_mut().clear();
         self.transponders.clear();
@@ -106,6 +153,33 @@ impl Board {
         self.next_pinged.get_mut().clear();
         self.reports.get_mut().clear();
         self.radios.get_mut().clear();
+        std::mem::swap(&mut self.wishes, self.next_wishes.get_mut());
+        self.next_wishes.get_mut().clear();
+    }
+
+    /// What the radios send is on the air, for those that are matched now.
+    pub(crate) fn put_on_air(&mut self) {
+        std::mem::swap(&mut self.said.on_air, self.next_voices.get_mut());
+        self.next_voices.get_mut().clear();
+    }
+
+    /// The radio this one hears.
+    pub fn hears(&self, key: RadioKey) -> Option<RadioKey> {
+        signal::find(&self.heard, key).map(|h| h.from)
+    }
+
+    /// A player's handheld radio among the others: what it is and whose
+    /// voice it sends, for the next matching; what it hears, by the last.
+    pub fn handheld(&mut self, record: RadioRecord, voice: Option<Voice>) -> Option<Voice> {
+        let hears = !record.transmitting;
+        let key = record.key;
+        self.on_foot.push(record);
+        if let Some(voice) = voice {
+            self.next_voices.get_mut().push((key, voice));
+        }
+        let heard = signal::find(&self.heard, key).filter(|_| hears)?;
+        let (_, voice) = self.said.on_air.iter().find(|(from, _)| *from == heard.from)?;
+        Some(Voice { quality: voice.quality * clearness(heard.strength), ..voice.clone() })
     }
 
     /// The rate of the world's clock (`world+766160`).
@@ -133,6 +207,8 @@ impl Board {
         drop(pinged);
         self.reports.borrow_mut().extend(left.reports.into_inner());
         self.radios.borrow_mut().extend(left.radios.into_inner());
+        self.next_voices.borrow_mut().extend(left.voices.into_inner());
+        self.next_wishes.borrow_mut().extend(left.wishes.into_inner());
         self.spilt.borrow_mut().extend(left.spilt.into_inner());
         self.leaked.borrow_mut().extend(left.leaked.into_inner());
     }
@@ -233,6 +309,8 @@ pub struct Left {
     pinged: RefCell<Vec<u32>>,
     reports: RefCell<Vec<u32>>,
     radios: RefCell<Vec<RadioRecord>>,
+    voices: RefCell<Vec<(RadioKey, Voice)>>,
+    wishes: RefCell<Vec<Wish>>,
     spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
     leaked: RefCell<Vec<([f64; 3], f32)>>,
 }
@@ -414,12 +492,76 @@ impl Sensing for Looking<'_> {
         &self.board.people
     }
 
+    fn unloaded(&self) -> &[Unloaded] {
+        &self.board.unloaded
+    }
+
     fn persons(&self) -> &[Person] {
         &self.board.persons
     }
 
     fn sonar_sources(&self) -> &[SonarSource] {
         &self.board.sonar_sources
+    }
+
+    fn sonar_targets(&self, each: &mut dyn FnMut(&Target)) {
+        for body in self.board.sonar_bodies.iter().flatten() {
+            let (id, vehicle, mass) = match *body {
+                SonarBody::Of(vehicle, id) => (id, vehicle, None),
+                SonarBody::Other(id) => (id, 0, None),
+                SonarBody::Living(id, mass) => (id, 0, Some(mass)),
+                SonarBody::Fish(id, centre) => {
+                    let (under, over) = Target::reaching(centre[1], centre[1]);
+                    each(&Target { vehicle: 0, key: FISH_KEY | u64::from(id), centre, mass: FISH_MASS, under, over });
+                    continue;
+                }
+            };
+            let Some(f) = self.space.frame(id) else { continue };
+            let [below, above] = Target::REACH;
+            let (under, over) = self.space.reaches(id, below, above).unwrap_or_else(|| Target::reaching(f.centre[1], f.centre[1]));
+            // The host's own living things are where Bullet has them.
+            let centre = mass.and_then(|_| self.space.npc_body(id)).map_or(f.centre, |b| b.position);
+            each(&Target { vehicle, key: id.key(), centre, mass: mass.unwrap_or(f.mass as f32), under, over });
+        }
+    }
+
+    fn body_low(&self, key: u64) -> Option<f64> {
+        if key & FISH_KEY != 0 {
+            // UNVERIFIED: how far its box reaches below its place is left
+            // out.
+            return self.fish_position(key as u32).map(|at| at[1]);
+        }
+        BodyId::of_key(key).and_then(|id| self.space.bounds(id)).map(|(low, _)| low[1])
+    }
+
+    /// Every hit's owner has to be there and not of kind 0: the ground's
+    /// has none. (A ghost here is a wheel's or a character's, of an owner.)
+    /// Under rapier, the first hit past the vehicle's own bodies.
+    fn sonar_path_clear(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        self.out.rays.borrow_mut().push((from, to));
+        if self.space.is_bullet() {
+            return self.space.ray_all(from, to, 127, 255).iter().all(|hit| !hit.ground);
+        }
+        let d = [0, 1, 2].map(|k| to[k] - from[k]);
+        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(length > 0.0) {
+            return true;
+        }
+        self.space.cast_ray_past(from, d.map(|v| v / length), length, self.own).map_or(true, |hit| hit.body.is_some())
+    }
+
+    fn nearest(&self, from: [f64; 3], to: [f64; 3]) -> Option<f64> {
+        self.out.rays.borrow_mut().push((from, to));
+        let d = [0, 1, 2].map(|k| to[k] - from[k]);
+        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(length > 0.0) {
+            return None;
+        }
+        if self.space.is_bullet() {
+            let hits = self.space.ray_all(from, to, 127, 255);
+            return hits.iter().map(|hit| hit.fraction * length).min_by(f64::total_cmp);
+        }
+        self.space.cast_ray_past(from, d.map(|v| v / length), length, &[]).map(|hit| hit.distance)
     }
 
     fn fish_near(&self, at: [f64; 3], radius: f32) -> Vec<u32> {
@@ -460,6 +602,29 @@ impl Sensing for Looking<'_> {
 
     fn put_radio(&self, record: RadioRecord) {
         self.out.radios.borrow_mut().push(record);
+    }
+
+    fn heard(&self, key: RadioKey) -> Option<Heard> {
+        signal::find(&self.board.heard, key)
+    }
+
+    fn said(&self) -> &Said {
+        &self.board.said
+    }
+
+    fn put_voice(&self, radio: RadioKey, voice: Voice) {
+        self.out.voices.borrow_mut().push((radio, voice));
+    }
+
+    fn put_wish(&self, wish: Wish) {
+        self.out.wishes.borrow_mut().push(wish);
+    }
+
+    fn smoke(&self, at: [f64; 3]) -> f32 {
+        if self.board.smoke.is_empty() {
+            return 0.0;
+        }
+        sw_core::volcano::smoke_at(&self.board.smoke, at)
     }
 }
 
@@ -511,22 +676,29 @@ mod tests {
     /// step-B flag before any step B runs, and cleared at the next tick.
     #[test]
     fn sonar_jammer_sources_live_for_one_tick_from_previous_flags() {
+        // Collected for the one sonar there is, while it is switched on.
         let mut physics = Physics::new(None, []);
         let mut catalog = catalog();
         let jammer = "<c d=\"sonar_jammer\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"2\" y=\"1\" z=\"-3\"/></o></c>";
         let mut vehicles = vec![
             vehicle(&mut catalog, 1, [10.0, 20.0, 30.0], true, jammer),
             vehicle(&mut catalog, 2, [-30.0, 20.0, 50.0], true, jammer),
+            vehicle(&mut catalog, 3, [0.0, 90.0, 0.0], true, "<c d=\"sonar\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp y=\"2\"/></o></c>"),
         ];
         for v in &mut vehicles {
             assert!(physics.add(v));
             let logic = v.logic.as_mut().unwrap();
+            if logic.sonars() {
+                let switch = logic.misc().list[0].places[0] as usize;
+                logic.values_mut().0[switch] = true;
+                continue;
+            }
             let input = gate(logic, 60).bools as usize;
             logic.values_mut().0[input] = true;
         }
         physics.tick_logic(&mut vehicles, 1);
         assert!(physics.board_mut().sonar_sources.is_empty());
-        assert!(vehicles.iter().all(|v| gate(v.logic.as_ref().unwrap(), 60).jamming));
+        assert!(vehicles[..2].iter().all(|v| gate(v.logic.as_ref().unwrap(), 60).jamming));
         physics.tick_logic(&mut vehicles, 2);
         let sources = &physics.board_mut().sonar_sources;
         assert_eq!(sources.len(), 2);
@@ -540,22 +712,52 @@ mod tests {
         vehicles[1].logic.as_mut().unwrap().damage_mut().set(0, 9, 1);
         physics.tick_logic(&mut vehicles, 3);
         assert_eq!(physics.board_mut().sonar_sources.len(), 2);
-        assert!(vehicles.iter().all(|v| !gate(v.logic.as_ref().unwrap(), 60).jamming));
+        assert!(vehicles[..2].iter().all(|v| !gate(v.logic.as_ref().unwrap(), 60).jamming));
         physics.tick_logic(&mut vehicles, 4);
         assert!(physics.board_mut().sonar_sources.is_empty());
+        // One that is off, or pings, does not listen: nothing is collected,
+        // but for the ping, once, the bodies. Its last ping is in the list
+        // the first time it listens again.
+        vehicles[0].logic.as_mut().unwrap().values_mut().0[input] = true;
+        physics.board_mut().fish = vec![(1, [5.0, -3.0, 5.0])];
+        physics.tick_logic(&mut vehicles, 5);
+        for (tick, on, mode, sources, bodies) in [(6, true, false, 1, false), (7, false, false, 0, false), (8, false, true, 0, false), (9, true, true, 0, true), (11, true, false, 2, false)] {
+            let logic = vehicles[2].logic.as_mut().unwrap();
+            logic.set_infinite_batteries(true);
+            let places = logic.misc().list[0].places.clone();
+            logic.values_mut().0[places[0] as usize] = on;
+            logic.values_mut().0[places[1] as usize] = mode;
+            physics.tick_logic(&mut vehicles, tick);
+            let board = physics.board_mut();
+            assert_eq!((board.sonar_sources.len(), board.sonar_bodies.iter().any(|l| !l.is_empty())), (sources, bodies), "tick {tick}");
+            if mode {
+                physics.tick_logic(&mut vehicles, tick + 1);
+                assert!(physics.board_mut().sonar_bodies.iter().all(Vec::is_empty));
+            }
+        }
+        // Nor without a sonar.
+        vehicles.pop();
+        physics.tick_logic(&mut vehicles, 12);
+        assert!(gate(vehicles[0].logic.as_ref().unwrap(), 60).jamming && physics.board_mut().sonar_sources.is_empty());
     }
 
     /// Class 57's step-A ping and class-16 type-60's jam share manager+768,
     /// in component order. Both use their previous step-B latch; unlike the
-    /// jammer, an invalid sonar tick leaves its latch on (`sub_1402D2480`).
+    /// jammer, an invalid sonar tick leaves its latch on (`sub_140326670`).
     #[test]
     fn active_sonar_and_jammer_share_the_acoustic_ring_in_component_order() {
         let mut physics = Physics::new(None, []);
         let mut catalog = catalog();
         let sonar = "<c d=\"sonar\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"2\"/></o></c>";
         let jammer = "<c d=\"sonar_jammer\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"3\"/></o></c>";
-        let mut vehicles = vec![vehicle(&mut catalog, 1, [10.0, 20.0, 30.0], true, &(sonar.to_owned() + jammer))];
-        assert!(physics.add(&mut vehicles[0]));
+        // The second vehicle's listens, else nothing is collected.
+        let mut vehicles = vec![vehicle(&mut catalog, 1, [10.0, 20.0, 30.0], true, &(sonar.to_owned() + jammer)), vehicle(&mut catalog, 2, [0.0, 90.0, 0.0], true, sonar)];
+        for v in &mut vehicles {
+            assert!(physics.add(v));
+        }
+        let logic = vehicles[1].logic.as_mut().unwrap();
+        let switch = logic.misc().list[0].places[0] as usize;
+        logic.values_mut().0[switch] = true;
         let logic = vehicles[0].logic.as_mut().unwrap();
         logic.set_infinite_batteries(true);
         let inputs = logic.misc().list[0].places.clone();
@@ -585,6 +787,69 @@ mod tests {
         assert_eq!(physics.board_mut().sonar_sources.len(), 1);
         physics.tick_logic(&mut vehicles, 6);
         assert!(physics.board_mut().sonar_sources.is_empty());
+    }
+
+    /// What a sonar 20 m down at the world's origin hears of a plate 30 m
+    /// ahead: its ping's echo 24.7 to 37 m on, the third tick
+    /// (`sub_140326670`), and, listening, an explosion there for the one
+    /// tick after it (`sub_1404F2E50`). A plate between them hides nothing.
+    #[test]
+    fn a_sonars_ping_comes_back_from_a_hull_and_it_hears_an_explosion_once() {
+        let mut physics = Physics::new(None, []);
+        let mut catalog = catalog();
+        let mut vehicles = vec![
+            vehicle(&mut catalog, 1, [0.0, -20.0, 0.0], true, "<c d=\"sonar\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp z=\"2\"/></o></c>"),
+            vehicle(&mut catalog, 2, [0.0, -20.0, 30.0], false, ""),
+            vehicle(&mut catalog, 3, [0.0, -20.0, 15.0], true, ""),
+        ];
+        for v in &mut vehicles {
+            assert!(physics.add(v));
+        }
+        let places = vehicles[0].logic.as_ref().unwrap().misc().list[0].places.clone();
+        let contacts = |vehicles: &[Vehicle]| *vehicles[0].logic.as_ref().unwrap().composite(places[2]);
+        for at in 0..2 {
+            vehicles[0].logic.as_mut().unwrap().values_mut().0[places[at] as usize] = true;
+        }
+        let heard: Vec<u32> = (1..=5)
+            .map(|tick| {
+                physics.tick_logic(&mut vehicles, tick);
+                let c = contacts(&vehicles);
+                assert!(c.numbers[..2].iter().all(|n| n.abs() < 0.01), "ahead: {:?}", c.numbers);
+                c.bools
+            })
+            .collect();
+        assert_eq!(heard, [0, 0, 1, 0, 0]);
+        vehicles[0].logic.as_mut().unwrap().values_mut().0[places[1] as usize] = false;
+        physics.tick_logic(&mut vehicles, 6);
+        assert_eq!(contacts(&vehicles).bools, 0, "nothing makes noise");
+        physics.board_mut().blasts.push(sw_core::logic::sensor::SonarSource { at: [30.0, -20.0, 0.5], strength: 66.0 });
+        physics.tick_logic(&mut vehicles, 7);
+        let c = contacts(&vehicles);
+        assert_eq!(c.bools, 1);
+        assert!((c.numbers[0] - 0.25).abs() < 0.0011, "to +x: {:?}", c.numbers);
+        physics.tick_logic(&mut vehicles, 8);
+        assert_eq!(contacts(&vehicles).bools, 0);
+    }
+
+    /// The ground hides what is behind it from a sonar.
+    #[test]
+    fn the_ground_hides_a_noise_from_a_sonar() {
+        let rom = floored("sonar-ground", -30.0);
+        let mut physics = Physics::new(Some(rom.clone()), vec![(0, 0, "data/tiles/yard.xml".to_owned())]);
+        let mut catalog = catalog();
+        let mut vehicles = vec![vehicle(&mut catalog, 1, [0.0, -20.0, 0.0], true, "<c d=\"sonar\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp z=\"2\"/></o></c>")];
+        assert!(physics.add(&mut vehicles[0]));
+        let places = vehicles[0].logic.as_ref().unwrap().misc().list[0].places.clone();
+        vehicles[0].logic.as_mut().unwrap().values_mut().0[places[0] as usize] = true;
+        // The floor's tile is there after the first tick.
+        physics.tick_logic(&mut vehicles, 1);
+        physics.step(&mut vehicles, 1);
+        for (tick, y, bools) in [(2, -25.0, 1), (3, -40.0, 0)] {
+            physics.board_mut().blasts.push(sw_core::logic::sensor::SonarSource { at: [0.0, y, 5.0], strength: 66.0 });
+            physics.tick_logic(&mut vehicles, tick);
+            assert_eq!(vehicles[0].logic.as_ref().unwrap().composite(places[2]).bools, bools, "from {y}");
+        }
+        std::fs::remove_dir_all(&rom).unwrap();
     }
 
     /// A fixed plate with an altimeter and a distance sensor looking down
@@ -1004,6 +1269,47 @@ mod tests {
         assert!((c.numbers[4] - 41.3).abs() < 1.5, "{:?}", &c.numbers[..8]);
         assert!(reports.iter().all(|&v| v == 2) && reports.len() >= 110, "{reports:?}");
         assert!(plain_found >= 110, "{plain_found}");
+        std::fs::remove_dir_all(&rom).unwrap();
+    }
+
+    /// A vehicle that is not loaded (the manager's list `+744`) is told by
+    /// an advanced radar up to the far end of its view, whose corners are
+    /// beyond its reach, when it is large enough for the distance, higher
+    /// than 4 m below the sea and not hidden; nobody's radar detector
+    /// hears of it.
+    #[test]
+    fn an_advanced_radar_sees_vehicles_that_are_not_loaded() {
+        let rom = floored("radar56-far", 10.0);
+        let mut physics = Physics::new(Some(rom.clone()), vec![(0, 0, "data/tiles/yard.xml".to_owned())]);
+        let mut catalog = signal_catalog();
+        let radar = "<c d=\"radar_advanced\"><o r=\"1,0,0,0,1,0,0,0,1\" m_fov_x=\"0.25\" m_fov_y=\"0.25\" m_sweep_mode=\"0\"><vp y=\"1\"/></o></c>";
+        let mut vehicles = vec![vehicle(&mut catalog, 1, [0.0, 20.0, 0.0], true, radar)];
+        vehicles[0].logic.as_mut().unwrap().set_infinite_batteries(true);
+        assert!(physics.add(&mut vehicles[0]));
+        let r = vehicles[0].logic.as_ref().unwrap().signals().iter().find_map(|s| if let Signal::Radar(r) = s { Some(*r) } else { None }).expect("a radar");
+        vehicles[0].logic.as_mut().unwrap().values_mut().0[r.active as usize] = true;
+        let ahead = f64::from(r.reach) * 0.9;
+        let distance = ahead.hypot(ahead * 0.8);
+        assert!(distance > f64::from(r.reach));
+        let far = |at, size| sw_core::logic::sensor::Unloaded { at, size };
+        physics.board_mut().unloaded = vec![
+            far([ahead * 0.8, 20.25, ahead], 1e7),
+            // Behind it, past its view's end, too small, deep in the sea.
+            far([0.0, 20.25, -ahead], 1e7),
+            far([0.0, 20.25, f64::from(r.reach) * 1.01], 1e7),
+            far([0.0, 20.25, ahead], 1.0),
+            far([0.0, -4.5, ahead], 1e8),
+        ];
+        let mut reports = Vec::new();
+        for tick in 1..=120 {
+            physics.tick_logic(&mut vehicles, tick);
+            reports.extend(physics.board_mut().take_reports());
+            physics.step(&mut vehicles, tick);
+        }
+        let c = *vehicles[0].logic.as_ref().unwrap().composite(r.data);
+        assert_eq!(c.bools, 1, "{:?}", &c.numbers[..8]);
+        assert!((c.numbers[0] / distance as f32 - 1.0).abs() < 0.0101, "{:?}", &c.numbers[..8]);
+        assert!(reports.is_empty(), "{reports:?}");
         std::fs::remove_dir_all(&rom).unwrap();
     }
 

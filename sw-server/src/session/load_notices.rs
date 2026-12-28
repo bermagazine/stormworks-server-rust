@@ -48,7 +48,7 @@ fn extent(definition: &Definition) -> [f32; 3] {
 /// `L+672`).
 pub(super) fn load_notices(definition: &Definition) -> Vec<Event> {
     let mut notices = Vec::new();
-    if definition.structure || definition.is_static {
+    if definition.structure {
         return notices;
     }
     let mut warn = |text: &str, kind| notices.push(Event::AddHudNotification { title: b"WARNING".to_vec(), text: text.as_bytes().to_vec(), kind });
@@ -76,6 +76,23 @@ pub(super) fn load_notices(definition: &Definition) -> Vec<Event> {
         warn("A vehicle has loaded with a large file size (>10MB) and may impact performance.", SLOW);
     }
     notices
+}
+
+/// What everybody is told when the stock of a workbench's tile did not have
+/// what a vehicle is filled with at its first spawn (`sub_140538AF0`,
+/// 0x140538AF0 .., strings 2382, 2384, 2383, 2386 and 2490, in this order).
+/// Of jet fuel it says diesel too: its own string, 2385, is not used.
+pub(super) fn fill_notices(short: crate::world::Short) -> Vec<Event> {
+    let said = [
+        (short.fuel, "Missing required diesel to fill tanks to requested level"),
+        (short.coal, "Missing required coal to fill ducts/hopper to requested level"),
+        (short.uranium, "Missing required uranium ingots to fill fuel rods to requested level"),
+        (short.solid, "Missing required solid propellant to fuel solid rockets to requested level"),
+    ];
+    said.into_iter()
+        .filter(|(short, _)| *short)
+        .map(|(_, text)| Event::AddHudNotification { title: b"WARNING".to_vec(), text: text.as_bytes().to_vec(), kind: SLOW })
+        .collect()
 }
 
 #[cfg(test)]
@@ -155,9 +172,28 @@ mod tests {
         d.text_len = 0xE0_0001;
         let file = "A vehicle has loaded with a large file size (>14MB) and may impact performance or fail to load correctly.".to_owned();
         assert_eq!(told(&d).last(), Some(&(file, 10)));
-        // A structure of the map is none of it.
+        // A structure of the map is none of it; one only its addon's
+        // component fixes in place is no structure.
+        d.is_static = true;
+        assert_eq!(told(&d).len(), 4);
         d.structure = true;
         assert_eq!(told(&d), []);
+    }
+
+    /// `sub_140538AF0`, 0x140538AF0 ..: one for each kind, diesel first.
+    #[test]
+    fn a_stock_that_is_short_is_told_by_its_kinds() {
+        use crate::world::Short;
+        let said = |short: Short| {
+            let word = |e: Event| match e {
+                Event::AddHudNotification { title, text, kind: 7 } if title == b"WARNING" => String::from_utf8(text).unwrap().split(' ').nth(2).unwrap().to_owned(),
+                other => panic!("{other:?}"),
+            };
+            fill_notices(short).into_iter().map(word).collect::<Vec<_>>()
+        };
+        assert!(said(Short::default()).is_empty());
+        assert_eq!(said(Short { fuel: true, coal: true, uranium: true, solid: true }), ["diesel", "coal", "uranium", "solid"]);
+        assert_eq!(said(Short { uranium: true, ..Short::default() }), ["uranium"]);
     }
 
     #[test]

@@ -9,9 +9,9 @@
 //! numbers and a normal `n` of whole numbers out of the solid, the solid
 //! side `n . (x - p) <= 0`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::cells::CellGrid;
 use crate::mass::Solid;
 use crate::shape::{self, SHAPES};
 
@@ -249,12 +249,27 @@ fn same_plane(a: &Plane, b: &Plane) -> bool {
 
 struct Body {
     pieces: Vec<Piece>,
-    at: HashMap<[i32; 3], usize>,
+    /// The first piece of each cell: its index, over [`SLOPED`] and [`USED`]
+    /// as the piece has them.
+    at: CellGrid<u32>,
 }
 
+/// What [`Body::at`] tells of a piece without a look at the piece.
+const USED: u32 = 1;
+const SLOPED: u32 = 2;
+
 impl Body {
+    fn put(&mut self, index: usize) {
+        let piece = &self.pieces[index];
+        self.at.insert(piece.cell, (index as u32) << 2 | if piece.sloped { SLOPED } else { 0 });
+    }
+
+    fn piece(&self, found: u32) -> &Piece {
+        &self.pieces[(found >> 2) as usize]
+    }
+
     fn find(&self, cell: [i32; 3]) -> Option<&Piece> {
-        self.at.get(&cell).map(|&i| &self.pieces[i])
+        self.at.get(cell).map(|found| self.piece(found))
     }
 }
 
@@ -284,20 +299,21 @@ fn grow(body: &Body, lo: &mut [i32; 3], hi: &mut [i32; 3], planes: &mut Vec<Plan
             let (mut a, mut b) = (*lo, *hi);
             a[axis] = at;
             b[axis] = at;
-            let layer: Vec<[i32; 3]> = crate::hull::cells_of(a, b).collect();
+            let layer = || crate::hull::cells_of(a, b);
             let mut pending: Vec<Plane> = Vec::new();
             let mut any = false;
             let mut refused = false;
-            'cells: for &cell in &layer {
+            'cells: for cell in layer() {
                 let w = worst(cell, planes);
-                if !planes.is_empty() && w > 0 {
+                if w > 0 {
                     continue;
                 }
-                let Some(q) = body.find(cell).filter(|q| !q.used) else {
+                let Some(found) = body.at.get(cell).filter(|found| found & USED == 0) else {
                     refused = true;
                     break;
                 };
-                if q.sloped {
+                if found & SLOPED != 0 {
+                    let q = body.piece(found);
                     let own = Plane { point: q.point, normal: q.normal };
                     if planes.iter().any(|pl| same_plane(pl, &own)) {
                         any = true;
@@ -323,8 +339,8 @@ fn grow(body: &Body, lo: &mut [i32; 3], hi: &mut [i32; 3], planes: &mut Vec<Plan
                         // under it.
                         for r in crate::hull::cells_of(*lo, *hi) {
                             if cell_side(r, own.point, own.normal) >= 0 {
-                                if let Some(p2) = body.find(r) {
-                                    if !p2.sloped || piece_side(p2, own.point, own.normal) > 0 {
+                                if let Some(found) = body.at.get(r) {
+                                    if found & SLOPED == 0 || piece_side(body.piece(found), own.point, own.normal) > 0 {
                                         refused = true;
                                         break 'cells;
                                     }
@@ -352,7 +368,7 @@ fn grow(body: &Body, lo: &mut [i32; 3], hi: &mut [i32; 3], planes: &mut Vec<Plan
             if !pending.is_empty() {
                 // The layer once more against the new planes: a cell one of
                 // them crosses must hold a slope lying on one of the planes.
-                for &cell in &layer {
+                for cell in layer() {
                     if !planes.is_empty() && worst(cell, planes) > 0 {
                         continue;
                     }
@@ -474,22 +490,28 @@ fn hull_points(region: &Region, start: u32, planes: &[Plane]) -> Option<Vec<[f64
 /// flooder's cells, a cube in place of what a cell held).
 pub fn regions(solid: &[Solid], turns: &[[i32; 9]], cubes_after: &[[i32; 3]]) -> Vec<Region> {
     let slopes = shape::SLOPES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut body = Body { pieces: Vec::with_capacity(solid.len() + cubes_after.len()), at: HashMap::with_capacity(solid.len()) };
+    let mut body = Body { pieces: Vec::with_capacity(solid.len() + cubes_after.len()), at: CellGrid::new(u32::MAX) };
     for s in solid {
         let piece = Piece::of(s, turns, slopes);
-        let index = body.pieces.len();
-        body.at.entry(piece.cell).or_insert(index);
+        let first = !body.at.contains(piece.cell);
         body.pieces.push(piece);
+        if first {
+            body.put(body.pieces.len() - 1);
+        }
     }
     for &cell in cubes_after {
         let cube = Piece::of(&Solid { position: cell, shape: 0 }, &[], false);
-        match body.at.get(&cell) {
-            Some(&i) => body.pieces[i] = cube,
-            None => {
-                body.at.insert(cell, body.pieces.len());
-                body.pieces.push(cube);
+        let index = match body.at.get(cell) {
+            Some(found) => {
+                body.pieces[(found >> 2) as usize] = cube;
+                (found >> 2) as usize
             }
-        }
+            None => {
+                body.pieces.push(cube);
+                body.pieces.len() - 1
+            }
+        };
+        body.put(index);
     }
     let mut out = Vec::new();
     for index in 0..body.pieces.len() {
@@ -503,9 +525,10 @@ pub fn regions(solid: &[Solid], turns: &[[i32; 9]], cubes_after: &[[i32; 3]]) ->
         grow(&body, &mut lo, &mut hi, &mut planes);
         // The pieces of every cell the planes leave something of are taken.
         for cell in crate::hull::cells_of(lo, hi) {
-            if planes.is_empty() || worst(cell, &planes) <= 0 {
-                if let Some(&i) = body.at.get(&cell) {
-                    body.pieces[i].used = true;
+            if worst(cell, &planes) <= 0 {
+                if let Some(found) = body.at.get_mut(cell) {
+                    *found |= USED;
+                    body.pieces[(*found >> 2) as usize].used = true;
                 }
             }
         }

@@ -65,6 +65,10 @@ pub struct Purse {
     turn: u32,
     /// The first script put off in this tick.
     put_off: Option<u32>,
+    /// What the scripts took in this tick, and in the one before, if they
+    /// all ran in it.
+    spent: i64,
+    last: Option<i64>,
 }
 
 impl Purse {
@@ -73,9 +77,31 @@ impl Purse {
 
     /// A new tick of the vehicle.
     pub fn begin(&mut self) {
+        let all_ran = self.seen != 0 && self.turn == 0 && self.put_off.is_none();
+        self.last = Some(std::mem::take(&mut self.spent)).filter(|_| all_ran);
         self.owed = (self.owed - Purse::PAY).max(0);
         self.turn = self.put_off.take().unwrap_or(0);
         self.seen = 0;
+    }
+
+    /// Whether every script will get its turn in this tick whatever the
+    /// order, even if they take twice as long as in the last one: then the
+    /// microprocessors may run side by side, each with a [`Purse::part`].
+    pub fn has_room(&self) -> bool {
+        self.turn == 0 && self.last.is_some_and(|last| self.owed + 2 * last < Purse::BURST)
+    }
+
+    /// What is owed now, for one microprocessor's scripts.
+    pub fn part(&self) -> Purse {
+        Purse { owed: self.owed, ..Purse::default() }
+    }
+
+    /// Takes back the parts of the microprocessors, in their order.
+    pub fn take_back(&mut self, part: &Purse) {
+        self.owed += part.spent;
+        self.spent += part.spent;
+        self.put_off = self.put_off.or(part.put_off.map(|one| self.seen + one));
+        self.seen += part.seen;
     }
 
     /// Whether the next script runs in this tick.
@@ -93,6 +119,18 @@ impl Purse {
 
     fn took(&mut self, time: std::time::Duration) {
         self.owed += time.as_micros() as i64;
+        self.spent += time.as_micros() as i64;
+    }
+
+    /// Runs one script outside a microcontroller, a mod's part's: in its
+    /// turn where there is a purse.
+    pub fn run(purse: Option<&mut Purse>, script: impl FnOnce()) {
+        let Some(purse) = purse else { return script() };
+        if purse.lets() {
+            let (started, waited) = (std::time::Instant::now(), sw_script::turn::waited());
+            script();
+            purse.took(started.elapsed().saturating_sub(sw_script::turn::waited() - waited));
+        }
     }
 
     /// Whether some script waits for a later tick.
@@ -271,6 +309,10 @@ pub struct Chip {
     /// Where the on/off value of each video switchbox of the group itself
     /// is, in the parts' order ([`Chip::video_switch`]).
     video_switches: Vec<u32>,
+    /// The same of the audio switchboxes ([`Chip::audio_switch`]).
+    audio_switches: Vec<u32>,
+    /// Whether its last tick found it damaged and dark.
+    dark: bool,
 }
 
 /// A script block's script before it is loaded ([`Chip::new_without_scripts`]).
@@ -343,14 +385,12 @@ impl Chip {
             .map(|(label, number, text, on)| Property { label: label.to_owned(), number, text: text.to_owned(), on })
             .collect();
         let (components, bridges) = chip.lay(&plan.root, &properties, &mut later);
-        chip.video_switches = plan
-            .root
-            .components
-            .iter()
-            .zip(&components)
-            .filter(|(part, _)| part.kind == plan::VIDEO_SWITCHBOX)
-            .map(|(_, laid)| laid.inputs.iter().find(|(holds, _)| *holds == Value::Bool).map_or(NONE, |(_, place)| *place))
-            .collect();
+        let switches = |kind: u32| {
+            let of_kind = plan.root.components.iter().zip(&components).filter(move |(part, _)| part.kind == kind);
+            of_kind.map(|(_, laid)| laid.inputs.iter().find(|(holds, _)| *holds == Value::Bool).map_or(NONE, |(_, place)| *place)).collect()
+        };
+        chip.video_switches = switches(plan::VIDEO_SWITCHBOX);
+        chip.audio_switches = switches(plan::AUDIO_SWITCHBOX);
 
         // The wiring, of the group itself only. An input takes from the
         // first part of the id it names that has such an output - parts
@@ -797,6 +837,16 @@ impl Chip {
         self.video_switches.get(n as usize).and_then(|place| self.bools.get(*place as usize)).copied().unwrap_or(false)
     }
 
+    /// The same of the n-th audio switchbox.
+    pub fn audio_switch(&self, n: u32) -> bool {
+        self.audio_switches.get(n as usize).and_then(|place| self.bools.get(*place as usize)).copied().unwrap_or(false)
+    }
+
+    /// Whether it was damaged and dark in its last tick.
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
     /// How many parts work each tick, and how many values they have
     /// between them.
     pub fn size(&self) -> (usize, usize) {
@@ -813,6 +863,16 @@ impl Chip {
 
     /// [`Chip::tick`], its scripts within a vehicle's [`Purse`].
     pub fn tick_within(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], purse: Option<&mut Purse>) -> bool {
+        let changed = self.run::<true>(bools, numbers, composites, purse);
+        self.hand_out::<true>(bools, numbers, composites) | changed
+    }
+
+    /// The first half of a tick: everything inside works on what the
+    /// vehicle's slots hold. It only reads them, so a vehicle's
+    /// microprocessors can do it side by side; what comes out goes into the
+    /// slots with [`Chip::hand_out`]. With `TELL`, whether anything inside
+    /// is other than before.
+    pub(crate) fn run<const TELL: bool>(&mut self, bools: &[bool], numbers: &[f32], composites: &[Composite], purse: Option<&mut Purse>) -> bool {
         let mut runs = self.damage == 0;
         if self.damage == 1 {
             // Flickering, in the lamp's pattern.
@@ -823,25 +883,39 @@ impl Chip {
             }
             runs = n <= period + 5;
         }
+        self.dark = !runs;
         if !runs {
-            // Dark: the outputs are nothing, and inside nothing moves.
-            let dark = clear(&self.wires[0], bools) | clear(&self.wires[1], numbers) | clear(&self.wires[2], composites);
-            return dark || self.damage == 1;
+            return self.damage == 1;
         }
         let Chip { parts, bools: b, numbers: f, words: u, composites: c, before, wires, program, scripts, .. } = self;
         let (b, f, u, c) = (b.as_mut_slice(), f.as_mut_slice(), u.as_mut_slice(), c.as_mut_slice());
         let program: &[expr::Op] = program;
-        before.0.copy_from_slice(b);
-        before.1.copy_from_slice(f);
-        before.2.copy_from_slice(u);
-        before.3.copy_from_slice(c);
+        if TELL {
+            before.0.copy_from_slice(b);
+            before.1.copy_from_slice(f);
+            before.2.copy_from_slice(u);
+            before.3.copy_from_slice(c);
+        }
         wires[0].take_in(bools, b);
         wires[1].take_in(numbers, f);
         wires[2].take_in(composites, c);
         work(parts, b, f, u, c, program, scripts, purse);
-        let mut changed = wires[0].give_out(b, bools) | wires[1].give_out(f, numbers) | wires[2].give_out(c, composites);
-        changed |= differs(b, &before.0) || differs(f, &before.1) || differs(u, &before.2) || differs(c, &before.3);
-        changed
+        wires[0].pass_out(b);
+        wires[1].pass_out(f);
+        wires[2].pass_out(c);
+        TELL && (differs(b, &before.0) || differs(f, &before.1) || differs(u, &before.2) || differs(c, &before.3))
+    }
+
+    /// The second half of a tick: what came out of [`Chip::run`] into the
+    /// vehicle's slots - nothing, of a dark one. With `TELL`, whether a
+    /// slot is other than before.
+    pub(crate) fn hand_out<const TELL: bool>(&self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite]) -> bool {
+        if self.dark {
+            return clear(&self.wires[0], bools) | clear(&self.wires[1], numbers) | clear(&self.wires[2], composites);
+        }
+        self.wires[0].give_out::<_, TELL>(&self.bools, bools)
+            | self.wires[1].give_out::<_, TELL>(&self.numbers, numbers)
+            | self.wires[2].give_out::<_, TELL>(&self.composites, composites)
     }
 
     /// How long the microprocessor's state is in a vehicle's state block.
@@ -1291,9 +1365,9 @@ fn work(parts: &[Part], b: &mut [bool], f: &mut [f32], u: &mut [u32], c: &mut [C
                         if !purse.lets() {
                             continue;
                         }
-                        let started = std::time::Instant::now();
+                        let (started, waited) = (std::time::Instant::now(), sw_script::turn::waited());
                         one.tick(in1, out1);
-                        purse.took(started.elapsed());
+                        purse.took(started.elapsed().saturating_sub(sw_script::turn::waited() - waited));
                     }
                 }
                 // The guard (`--lua-guard`, not the original's): one script
@@ -1326,18 +1400,22 @@ impl Wires {
     }
 
     /// What a tick copies after the parts have worked: through the
-    /// output connections, one after the other, and into the vehicle's
-    /// slots. Returns whether a slot is other than before.
-    fn give_out<T: Copy + Same>(&self, values: &mut [T], slots: &mut [T]) -> bool {
+    /// output connections, one after the other.
+    fn pass_out<T: Copy>(&self, values: &mut [T]) {
         for &(from, inner, outer) in &self.pass_out {
             if from != NONE {
                 values[inner as usize] = values[from as usize];
             }
             values[outer as usize] = values[inner as usize];
         }
+    }
+
+    /// And into the vehicle's slots; with `TELL`, whether one is other than
+    /// before.
+    fn give_out<T: Copy + Same, const TELL: bool>(&self, values: &[T], slots: &mut [T]) -> bool {
         let mut changed = false;
         for &(outer, slot) in &self.write {
-            changed |= !slots[slot as usize].same(&values[outer as usize]);
+            changed |= TELL && !slots[slot as usize].same(&values[outer as usize]);
             slots[slot as usize] = values[outer as usize];
         }
         changed

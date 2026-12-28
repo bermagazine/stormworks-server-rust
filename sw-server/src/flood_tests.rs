@@ -519,12 +519,35 @@ fn a_boat_floats_in_a_flooded_hold() {
     let y = sea.middle(1);
     assert!((y + 0.43481).abs() < 0.01, "{y}");
     assert!(water(&sea, 2) > 20.0, "{}", water(&sea, 2));
-    room_of(&mut sea, 0).vol[sw_core::fluid::SEA_WATER] = 562.36;
-    room_of(&mut sea, 0).recount();
-    sea.run(1200);
-    // It rises by steps, asleep between them.
-    let y = sea.middle(1);
-    assert!((y + 0.32620).abs() < 0.05, "{y}");
+    // The hold's litres and the boat's height each 100 ticks, as the
+    // original's hold filled: the boat rises by steps, asleep between them.
+    let filled = [
+        (4567.5, -0.43481),
+        (4755.1, -0.41633),
+        (4947.0, -0.41633),
+        (5115.5, -0.35154),
+        (5281.1, -0.34766),
+        (5450.2, -0.34766),
+        (5623.6, -0.32620),
+        (5749.2, -0.26871),
+        (5907.2, -0.26057),
+        (6044.5, -0.26057),
+        (6174.3, -0.22516),
+        (6305.0, -0.20416),
+        (6424.7, -0.20416),
+    ];
+    let mut from = 4374.1;
+    for (to, height) in filled {
+        for tick in 1..=100 {
+            let litres = from + (to - from) * tick as f32 / 100.0;
+            room_of(&mut sea, 0).vol[sw_core::fluid::SEA_WATER] = litres / 10.0;
+            room_of(&mut sea, 0).recount();
+            sea.run(1);
+        }
+        from = to;
+        let y = sea.middle(1);
+        assert!((y - height).abs() < 0.035, "{to} l: {y}, the original's {height}");
+    }
     // The water gone, it lies on the floor again.
     room_of(&mut sea, 0).vol[sw_core::fluid::SEA_WATER] = 0.0;
     room_of(&mut sea, 0).recount();
@@ -1293,7 +1316,7 @@ fn what_the_openings_of_a_ship_cost() {
     let mut tick = 0;
     let mut measure = |held: &mut Held, open: bool, y: f64, what: &str| {
         sw_core::prof::set_on(true);
-        sw_core::prof::take_spent();
+        sw_core::prof::take();
         let mut whole = std::time::Duration::ZERO;
         for _ in 0..600 {
             tick += 1;
@@ -1308,7 +1331,7 @@ fn what_the_openings_of_a_ship_cost() {
             held.tick([-555.0, y, -60.0], level, &sea);
             whole += began.elapsed();
         }
-        let flooding = sw_core::prof::take_spent()[sw_core::prof::Zone::Flooding as usize].0;
+        let flooding = sw_core::prof::take()[sw_core::prof::Zone::Flooding as usize].1;
         sw_core::prof::set_on(false);
         let water: f64 = litres(&held.logic).iter().map(|held| held[0]).sum();
         eprintln!("physics: flood cost: {what}: {:.1} us a tick of {:.1}; {water:.0} l in it", flooding.as_secs_f64() / 600.0 * 1e6, whole.as_secs_f64() / 600.0 * 1e6);

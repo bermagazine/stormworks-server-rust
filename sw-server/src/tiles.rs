@@ -211,8 +211,9 @@ pub struct Tiles {
     /// The records made since last asked for wanted tiles of the open sea:
     /// world, tile ([`Tiles::take_made`]).
     made: Vec<(usize, i32, i32)>,
-    /// The tiles activated since last asked: their static vehicles are put
-    /// there then ([`Tiles::take_activated`]).
+    /// The tiles activated since last asked, the open sea's too: their
+    /// static vehicles are put there then, and animals of the sea may come
+    /// with each (0x1404D0840; [`Tiles::take_activated`]).
     activated: Vec<(i32, i32)>,
     /// The tiles let go since last asked, with the state they were left in.
     let_go: Vec<((i32, i32), Vec<u8>)>,
@@ -617,7 +618,7 @@ impl Tiles {
     }
 
     /// The heated rooms of the active tiles, for the parts that read the
-    /// temperature.
+    /// temperature and for the people.
     pub fn halls(&self) -> impl Iterator<Item = sw_core::hazards::Hall> + '_ {
         self.halls.iter().map(|(_, hall)| *hall)
     }
@@ -642,7 +643,7 @@ impl Tiles {
             return None;
         }
         let rom = self.rom.as_ref()?;
-        let read = std::fs::read(rom.join(&name)).map_err(|e| e.to_string());
+        let read = std::fs::read(sw_core::mods::file(rom, &name)).map_err(|e| e.to_string());
         match read.and_then(|text| TileScene::parse_in(&String::from_utf8_lossy(&text), x, y, self.season)) {
             Ok(scene) => Some(scene),
             Err(reason) => {

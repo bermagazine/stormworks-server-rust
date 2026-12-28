@@ -129,6 +129,10 @@ pub struct Rigs {
     grips: HashMap<Holder, Grip>,
     /// What the parts put to the server's own queue this tick.
     pub requests: Vec<RodRequest>,
+    /// The swivels with a well head on another vehicle, and that: the
+    /// swivel's vehicle works on a copy of the well head's volumes
+    /// (`Rig::lent`), which goes back in the pass after it.
+    lent: Vec<[Holder; 2]>,
     /// Events for the peers that are not the host (176), and for every
     /// peer (163 sounds: `sub_140162550(.., 150, at, 5.0, 20.0, 1, 1, 1)`).
     pub told: Vec<Event>,
@@ -473,10 +477,32 @@ impl Physics {
                 self.rig_before(&mut vehicles[v], holder, inputs, number, damage);
             }
         }
+        self.lend(vehicles);
+    }
+
+    /// Lends the swivels the volumes of their well heads on other vehicles.
+    fn lend(&self, vehicles: &mut [Vehicle]) {
+        for &[swivel, head] in &self.rigs.lent {
+            let volumes = rig_among(vehicles, head).map(|rig| Box::new(rig.volumes));
+            if let Some(rig) = rig_among(vehicles, swivel) {
+                rig.lent = volumes;
+            }
+        }
+    }
+
+    /// Gives them back as the swivels' vehicles have left them.
+    fn take_back(&mut self, vehicles: &mut [Vehicle]) {
+        for [swivel, head] in std::mem::take(&mut self.rigs.lent) {
+            let back = rig_among(vehicles, swivel).and_then(|rig| rig.lent.take());
+            if let (Some(volumes), Some(rig)) = (back, rig_among(vehicles, head)) {
+                rig.volumes = *volumes;
+            }
+        }
     }
 
     /// The pass after the vehicles' logic: a drill driver turns its rod.
     pub(super) fn rigs_after(&mut self, vehicles: &mut [Vehicle]) {
+        self.take_back(vehicles);
         for vehicle in vehicles.iter_mut() {
             let id = vehicle.id;
             let Some(logic) = vehicle.logic.as_ref() else { continue };
@@ -946,8 +972,8 @@ impl Physics {
 
     /// Type 4, the swivel (`sub_1403623D0` case 4): with a well head on the
     /// same rod (the rod's `+96` / `+104`) its fluids go into and out of the
-    /// well head's first volume ([`sw_core::logic::misc::Parts::tick_oil_fluids`],
-    /// for a well head of the same vehicle), and past 97 % of what its
+    /// well head's first volume ([`sw_core::logic::misc::Parts::tick_oil_fluids`]),
+    /// whichever vehicle that is on, and past 97 % of what its
     /// deposit held at most the deposit blows out through it, one a tick,
     /// in drops thrown down its y (v1.15.33 `sub_1403B6400`).
     fn swivel(&mut self, vehicle: &mut Vehicle, holder: Holder, place: &Place, body: u32) {
@@ -969,6 +995,9 @@ impl Physics {
         let same = head.filter(|h| h.vehicle == holder.vehicle).map(|h| h.part);
         if let Some((_, rig)) = rig_mut(vehicle, holder.part) {
             rig.partner = same;
+        }
+        if let Some(head) = head.filter(|h| h.vehicle != holder.vehicle) {
+            self.rigs.lent.push([holder, head]);
         }
     }
 
@@ -1051,19 +1080,24 @@ impl Physics {
         let mut anchored_now = anchored;
         if on && !anchored {
             // Upright (its up within 30 degrees of the world's), and each of
-            // five rays a metre down from 3 m below it meets something
-            // static that is not its own body.
+            // five rays a metre down from 3 m below it meets the ground,
+            // whatever else is in its way: every hit is looked at for the
+            // collision flag 1 (`sub_1403B6400`, `sub_140105570`), which
+            // the tiles' meshes and the sea floor alone are given
+            // (`sub_140214F50`, `sub_1404CD4D0`). A static vehicle has none
+            // and holds no well head.
             if m[5] > 0.866 {
                 let points = [[-1.0, -3.0, 0.0], [1.0, -3.0, 0.0], [0.0, -3.0, -1.0], [0.0, -3.0, 1.0], [0.0, -3.0, 0.0]];
                 let all = points.iter().all(|d| {
                     let from = point(&m, *d);
                     let to = point(&m, [d[0], d[1] - 1.0, d[2]]);
+                    if self.space.is_bullet() {
+                        return self.space.ray_all(from, to, 127, 255).iter().any(|hit| hit.ground);
+                    }
                     let along = [0, 1, 2].map(|i| to[i] - from[i]);
                     let length = dot(along, along).sqrt();
-                    match self.space.cast_ray(from, along.map(|c| c / length), length, Some(place.piece.id)) {
-                        Some(hit) => hit.body.map_or(true, |b| self.space.is_static(b)),
-                        None => false,
-                    }
+                    let hit = self.space.cast_ray(from, along.map(|c| c / length), length, Some(place.piece.id));
+                    hit.is_some_and(|hit| hit.body.is_none())
                 });
                 if all {
                     let world = self.space.world_anchor();
@@ -1119,6 +1153,10 @@ fn ends(m: &[f64; 16], segments: i32) -> [[f64; 3]; 2] {
 
 fn rig_of(vehicle: &Vehicle, part: u32) -> Option<&sw_core::logic::misc::Rig> {
     vehicle.logic.as_ref()?.misc().rigs().find(|r| r.0 == part).map(|r| r.4)
+}
+
+fn rig_among(vehicles: &mut [Vehicle], holder: Holder) -> Option<&mut sw_core::logic::misc::Rig> {
+    rig_mut(vehicles.iter_mut().find(|v| v.id == holder.vehicle)?, holder.part).map(|(_, rig)| rig)
 }
 
 fn rig_mut(vehicle: &mut Vehicle, part: u32) -> Option<(&mut f32, &mut sw_core::logic::misc::Rig)> {
@@ -1485,6 +1523,38 @@ mod tests {
         assert!(!r.anchored && !r.held && r.anchor == IDENTITY, "{r:?}");
     }
 
+    /// A static vehicle is no ground for a well head (measured on the
+    /// original, v1.15.33: `oil.md` 4), but one that lies between it and
+    /// the ground is not in the rays' way.
+    #[test]
+    fn a_well_head_does_not_anchor_on_a_static_vehicle() {
+        let slab: Vec<(&str, i32, i32, i32)> = (-6..=6).flat_map(|x| (-6..=6).map(move |z| ("01_block", x, 0, z))).collect();
+        for (under, holds) in [(-420.0, false), (-400.0, true)] {
+            // The slab 3.5 m under the well head, the sea floor 0.3 m or
+            // 20.3 m under the slab.
+            let Some(mut head) = vehicle(&[("oil_rig_well_head", 0, 0, 0)], [0.0, -396.2, 0.0], true) else { return };
+            let mut slab = vehicle(&slab, [0.0, -399.7, 0.0], true).unwrap();
+            slab.id = 6;
+            let logic = head.logic.as_mut().unwrap();
+            let at = logic.misc().rigs().next().unwrap().1.places[0] as usize;
+            logic.values_mut().0[at] = true;
+            let mut vehicles = vec![head, slab];
+            let mut physics = Physics::new(None, Vec::new());
+            let h = 20.0;
+            physics.space.add_ground(&[[-h, under, -h], [-h, under, h], [h, under, h], [-h, under, -h], [h, under, h], [h, under, -h]]);
+            assert!(physics.add(&mut vehicles[0]) && physics.add(&mut vehicles[1]));
+            let met = physics.space.cast_ray([0.0, -399.3, 0.0], [0.0, -1.0, 0.0], 1.0, None).unwrap();
+            assert!(met.body.is_some(), "the slab is the first thing under the rays: {met:?}");
+            for tick in 1..=3 {
+                physics.tick_logic(&mut vehicles, tick);
+                physics.step(&mut vehicles, tick);
+            }
+            let rig = vehicles[0].logic.as_ref().unwrap().misc().rigs().next().unwrap().4.clone();
+            // Under rapier a ray stops at the first thing it meets.
+            assert_eq!(rig.anchored, holds && physics.space.is_bullet(), "{rig:?}");
+        }
+    }
+
     /// A drill clamp on a fixed vehicle with a rod through its point along
     /// its `connector_up`: switched on it takes the rod (a slider, 176 kind
     /// 1, its output on) and holds it against gravity; its number drives
@@ -1610,6 +1680,41 @@ mod tests {
         assert!((rig.volumes[0].vol[8] + rig.volumes[0].vol[9] - 50.0).abs() < 1e-3 && rig.volumes[0].vol[9] > 0.0, "{rig:?}");
         let oil = rig.volumes[1].vol[5];
         assert!(oil > 0.0 && (physics.oil.deposits[0].oil + oil - 1000.0).abs() < 1e-2, "{oil} {:?}", physics.oil.deposits);
+    }
+
+    /// A swivel on one vehicle at the upper end of the rod that stands in
+    /// a well head on another: what the swivel's vehicle makes of the well
+    /// head's volumes in its tick is the well head's (`sub_1403B6400` case
+    /// 4 asks the rod only, `+96` / `+104`).
+    #[test]
+    fn a_swivel_works_a_well_head_on_another_vehicle() {
+        let Some(head) = vehicle(&[("oil_rig_well_head", 0, 0, 0)], [0.0, 20.0, 0.0], true) else { return };
+        let mut swivel = vehicle(&[("oil_rig_drill_swivel", 0, 0, 0)], [0.0, 40.0, 0.0], true).unwrap();
+        swivel.id = 6;
+        let mut vehicles = vec![swivel, head];
+        let mut physics = Physics::new(None, Vec::new());
+        assert!(physics.add(&mut vehicles[0]) && physics.add(&mut vehicles[1]));
+        physics.add_rod(1, &IDENTITY, 1, [0.0; 3]);
+        let [on, under] = [6, 5].map(|vehicle| Holder { vehicle, part: 0 });
+        physics.rigs.rods[0].holders = [Some(under), Some(on)];
+        for (holder, kind) in [(on, SWIVEL), (under, WELL_HEAD)] {
+            physics.rigs.grips.insert(holder, Grip { rod: Some(1), kind, ..Grip::default() });
+        }
+        let piece = Piece { id: physics.rigs.rods[0].body, m: IDENTITY, com: [0.0; 3] };
+        let place = Place { mount: Mount::new([0; 3], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3]), piece };
+        physics.swivel(&mut vehicles[0], on, &place, 0);
+        assert_eq!(rig_among(&mut vehicles, on).unwrap().partner, None, "none on its own vehicle");
+        assert_eq!(std::mem::take(&mut physics.rigs.lent), [[on, under]]);
+        // Lent for the tick, and back after it.
+        rig_among(&mut vehicles, under).unwrap().volumes[1].vol[5] = 14.0;
+        physics.rigs.lent = vec![[on, under]];
+        physics.lend(&mut vehicles);
+        let lent = rig_among(&mut vehicles, on).unwrap().lent.as_mut().unwrap();
+        assert_eq!(lent[1].vol[5], 14.0);
+        lent[1].vol[5] = 9.0;
+        physics.take_back(&mut vehicles);
+        assert_eq!(rig_among(&mut vehicles, under).unwrap().volumes[1].vol[5], 9.0);
+        assert!(rig_among(&mut vehicles, on).unwrap().lent.is_none() && physics.rigs.lent.is_empty());
     }
 
     /// A swivel over a well head with its deposit above 97 % of the most:

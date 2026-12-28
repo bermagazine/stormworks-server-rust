@@ -49,9 +49,8 @@
 //!   part of several voxels reaching into a cell of another
 //!   body, a body without components or with a place of its own to
 //!   start from, half a joint without its other half where it belongs;
-//! * a component of any other class - Lua parts of mods (66), whose
-//!   slots are as many as their script says, and the class numbers no
-//!   definition has (15, 23) - or of a kind the catalog does not have;
+//! * a component of any other class - the class numbers no definition has
+//!   (15, 23) - or of a kind the catalog does not have;
 //! * a body whose hull the original itself would not get through - its
 //!   walk goes round for ever, or reads what it has freed - or that has
 //!   faces where the original's grids end, 510 cells from the origin;
@@ -60,6 +59,11 @@
 //!   fluid connection in one place;
 //! * a microprocessor with a part inside that is not known, or with
 //!   something among its groups that is no group.
+//!
+//! A part with a script (66) ends with what the script keeps
+//! (`lua_booleans`, `lua_numbers`, `lua_strings`: `sub_14029ED40`), three
+//! lists as long as the script makes them. Here they are empty; who sends
+//! the block puts them in (`crate::logic::lua_part::LuaPart::write_kept`).
 //!
 //! What a microprocessor has inside and which of its nodes get a slot is
 //! [`crate::chip::plan`]'s to say, which also runs them: a node off the
@@ -134,6 +138,9 @@ const CLASS_STEAM: u32 = 53;
 /// The instrument panel, whose four instruments have state of their own.
 const CLASS_PANEL: u32 = 38;
 const CLASS_ROCKET: u32 = 47;
+/// The parts of mods with a script ([`crate::logic::lua_part`]): their
+/// state has a field for every node, so no table.
+pub const CLASS_LUA: u32 = 66;
 const CLASS_SIGN: u32 = 28;
 /// Classes without connections of any kind: they are not among the parts
 /// the networks are made of.
@@ -318,7 +325,24 @@ impl Layout {
     /// `text` is the vehicle's document and `plan` what
     /// [`Blueprint::parse`] made of the same text.
     pub fn of(text: &str, plan: &Blueprint, catalog: &mut Catalog) -> Result<Layout, String> {
-        let (mut extras, connected, listed) = extras(text)?;
+        Layout::of_kept(text, plan, &[], catalog)
+    }
+
+    /// [`Layout::of`] of a document some components were left out of the
+    /// reading of: `gone`, a list for each body of the text's components
+    /// ([`Blueprint::leave_out`]), or nothing for none.
+    pub fn of_kept(text: &str, plan: &Blueprint, gone: &[Vec<bool>], catalog: &mut Catalog) -> Result<Layout, String> {
+        let (mut extras, connected, mut listed) = extras(text)?;
+        if !gone.is_empty() {
+            if gone.len() != listed.len() || gone.iter().map(Vec::len).sum::<usize>() != extras.len() {
+                return Err("the document has other components than were left out of".into());
+            }
+            for (body, left) in listed.iter_mut().enumerate() {
+                left.0 = gone[..body].iter().flatten().filter(|out| !**out).count();
+            }
+            let mut out = gone.iter().flatten();
+            extras.retain(|_| out.next() == Some(&false));
+        }
         if listed.len() != plan.bodies.len() {
             return Err(format!("the document has {} bodies and the plan {}", listed.len(), plan.bodies.len()));
         }
@@ -354,7 +378,7 @@ impl Layout {
             for (place, component) in body.components.iter().enumerate() {
                 let kind = catalog.get(&component.definition)?;
                 let class = kind.class;
-                if !(DAMAGE_ONLY.contains(&class) || TABLED.contains(&class) || [CLASS_SIGN, CLASS_PANEL, CLASS_MICROPROCESSOR].contains(&class)) {
+                if !(DAMAGE_ONLY.contains(&class) || TABLED.contains(&class) || [CLASS_SIGN, CLASS_PANEL, CLASS_MICROPROCESSOR, CLASS_LUA].contains(&class)) {
                     return Err(format!("{:?} is of class {class}, whose state was never checked", &*component.definition));
                 }
                 if class == 48 && kind.logic_gate_subtype == 8 {
@@ -611,6 +635,37 @@ impl Layout {
                     layout.push("input_electric", Kind::Electric);
                     layout.push("light_is_on", Kind::Bool);
                     layout.push("damage_counter", Kind::U32);
+                } else if class == CLASS_LUA {
+                    // For every node a slot, by kind (`sub_14029ED40`).
+                    let nodes = |out: bool, wanted: u32| kind.nodes.iter().filter(|n| n.is_output == out && n.kind == wanted).count();
+                    let logic = [(false, 0), (false, 1), (false, 5), (true, 0), (true, 1), (true, 5)];
+                    let kinds = [Kind::SlotBool, Kind::SlotFloat, Kind::SlotComposite];
+                    let mut listed = connected[extra.slots.0..extra.slots.0 + extra.slots.1].iter();
+                    for (k, (out, wanted)) in logic.into_iter().enumerate() {
+                        for _ in 0..nodes(out, wanted) {
+                            let slot = layout.push(["ib", "if", "ic", "ob", "of", "oc"][k], kinds[k % 3]);
+                            if listed.next() == Some(&true) {
+                                layout.block[slot] = 1;
+                            }
+                        }
+                    }
+                    let every = |wanted: u32| kind.nodes.iter().filter(|n| n.kind == wanted).count();
+                    for _ in 0..every(2) {
+                        let at = layout.push("slot_torque", Kind::Torque);
+                        put(&mut layout.block, at + 16, 1.0);
+                        put(&mut layout.block, at + 20, 1.0);
+                    }
+                    for _ in 0..every(3) {
+                        layout.push("slot_fluid", Kind::Fluid);
+                    }
+                    for _ in 0..every(4) {
+                        layout.push("slot_electric", Kind::Electric);
+                    }
+                    for _ in 0..4 {
+                        let at = layout.push("fluid_volume", Kind::Volume);
+                        put(&mut layout.block, at + 4, 20.0);
+                    }
+                    layout.push("lua_kept", Kind::Raw(6));
                 } else if TABLED.contains(&class) {
                     let table = classes::state_fields(class).ok_or_else(|| format!("class {class} has no table of its state"))?;
                     // Which of the document's slots each of the table's is,
@@ -1050,7 +1105,7 @@ fn overlaps(bodies: &[Body]) -> Result<(), String> {
             }
             for voxel in &kind.voxels {
                 let cell = component.place(voxel.position);
-                if bodies.iter().enumerate().any(|(other, body)| other != index && body.grid.cells.contains_key(&cell)) {
+                if bodies.iter().enumerate().any(|(other, body)| other != index && body.grid.cells.contains(cell)) {
                     return Err(format!("{:?} reaches into the cell {cell:?} of another body: the original takes it out", &*component.definition));
                 }
             }
@@ -1124,7 +1179,9 @@ pub struct Water {
     /// sorted, with which of them it is: a body whose centre lies in one is
     /// carried (7.5).
     pub compartments: Vec<([i32; 3], u32)>,
-    /// How many components the body has (`body+936`, v1.15.33).
+    /// How many components the body has (the ring `body+1008`'s count
+    /// `+1024`, which `sub_1403BA8B0` raises; `body+936` in v1.15.33): only
+    /// a body with more of them carries another (7.5).
     pub components: usize,
     /// Whole cells of volumes marked by class-24 type-19 physics_flooder;
     /// collision only, with no added mass or water displacement.
@@ -1150,7 +1207,7 @@ pub fn water_shared(runs: Option<&HullRuns>, components: &[ComponentPlan], kinds
         displaced: generated.displaced,
         faces: generated.skin,
         down: generated.down,
-        entries: entries(components, kinds),
+        entries: entries(components, kinds, plates),
         compartments: generated.compartments,
         components: components.len(),
         collision: generated.collision,
@@ -1158,9 +1215,15 @@ pub fn water_shared(runs: Option<&HullRuns>, components: &[ComponentPlan], kinds
 }
 
 /// How many entries the voxel lists of a body's components have, of the
-/// components turned onto the axes ([`Water::entries`]).
-pub fn entries(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>]) -> usize {
-    components.iter().zip(kinds).filter(|(c, _)| volumes::is_turn(&c.rotation)).map(|(_, kind)| kind.voxels.len()).sum()
+/// components turned onto the axes ([`Water::entries`]). A microprocessor
+/// has a list of its own (`vt+288`, `comp+792`), an entry for each cell of
+/// its plate, not the one of its definition (`sub_140395B00`).
+pub fn entries(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], plates: &[[u32; 2]]) -> usize {
+    let of = |(index, kind): (usize, &Arc<ComponentDefinition>)| match (kind.class, plates.get(index)) {
+        (CLASS_MICROPROCESSOR, Some([width, length])) => *width as usize * *length as usize,
+        _ => kind.voxels.len(),
+    };
+    kinds.iter().enumerate().filter(|(index, _)| volumes::is_turn(&components[*index].rotation)).map(of).sum()
 }
 
 /// Which way a type of face (0..58) looks, outward.
@@ -1168,9 +1231,13 @@ pub fn face_normal(t: u8) -> [i32; 3] {
     volumes::face_normal(t)
 }
 
-/// Where a type of face lies from the middle of its cell, in metres.
+/// Where the original takes a type of face to be from the middle of its
+/// cell, in metres: twice as far out as it is. `sub_1402058A0` adds up both
+/// ends of every edge of the face and divides by the number of edges
+/// (0.25 m for a block's side, not 0.125), and the water and the air push
+/// there (`sub_140396FB0`, `sub_14039E7E0`).
 pub fn face_middle(t: u8) -> [f32; 3] {
-    volumes::face_middle(t).map(|v| v * 0.125)
+    volumes::face_middle(t).map(|v| v * 0.125 * 2.0)
 }
 
 /// The area of a type of face, m2 (`sub_1402046E0`, read 2026-11-18 [D]).
@@ -1268,7 +1335,7 @@ pub fn in_compartment(compartments: &[[i32; 3]], cell: [i32; 3]) -> bool {
 /// Which component is in each cell of a body's grid, and whether a solid
 /// voxel of it.
 struct Grid {
-    cells: HashMap<[i32; 3], u32>,
+    cells: crate::cells::CellGrid<u32>,
 }
 
 /// Set for a cell with a solid voxel.
@@ -1290,7 +1357,7 @@ impl Grid {
     /// with one is refused. `plates` has for each component the width
     /// and length it has as a microprocessor.
     fn of(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], plates: &[[u32; 2]]) -> Result<Grid, String> {
-        let mut cells: HashMap<[i32; 3], u32> = HashMap::default();
+        let mut cells = crate::cells::CellGrid::new(u32::MAX);
         for (index, (component, kind)) in components.iter().zip(kinds).enumerate() {
             let name = &*component.definition;
             if component.position.iter().any(|v| v.unsigned_abs() > FAR.0) || component.rotation.iter().any(|v| v.unsigned_abs() > FAR.1) {
@@ -1339,7 +1406,7 @@ impl Grid {
 
     /// The component in a cell.
     fn owner(&self, cell: [i32; 3]) -> Option<usize> {
-        self.cells.get(&cell).map(|owner| (owner & !SOLID) as usize)
+        self.cells.get(cell).map(|owner| (owner & !SOLID) as usize)
     }
 
     /// The component in a cell, for the networks.
@@ -1601,7 +1668,7 @@ mod tests {
         let sides = (0..6).map(|orientation| Surface { position: [0, 0, 0], orientation, rotation: 0, shape: 1, trans_type: 0 }).collect();
         catalog.insert("01_block", ComponentDefinition { class: 0, voxels: one(), buoyancy: sides, buoyancy_surfaces: 6, ..Default::default() });
         catalog.insert("boiler", ComponentDefinition { class: 53, voxels: one(), ..Default::default() });
-        catalog.insert("script", ComponentDefinition { class: 66, voxels: one(), ..Default::default() });
+        catalog.insert("script", ComponentDefinition { class: 15, voxels: one(), ..Default::default() });
         catalog.insert("button", ComponentDefinition { class: 8, voxels: one(), ..Default::default() });
         catalog.insert("light", ComponentDefinition { class: 10, voxels: one(), ..Default::default() });
         catalog.insert("spotlight", ComponentDefinition { class: 10, flags: 0x4_0000, voxels: one(), ..Default::default() });
@@ -1807,7 +1874,7 @@ mod tests {
     #[test]
     fn what_cannot_be_laid_out_for_certain_is_refused() {
         let refused = |text: &str| layout(text).unwrap_err();
-        assert_eq!(refused(&vehicle("<c d=\"script\"/>")), "\"script\" is of class 66, whose state was never checked");
+        assert_eq!(refused(&vehicle("<c d=\"script\"/>")), "\"script\" is of class 15, whose state was never checked");
         assert_eq!(refused(&vehicle("<c d=\"rudder\"/>")), "there is no component definition \"rudder\"");
         // Two parts in one cell: the original drops the second.
         assert_eq!(
@@ -1821,6 +1888,40 @@ mod tests {
         );
         // One at its very edge is in.
         assert_eq!(layout(&vehicle("<c><o><vp x=\"255\" y=\"-255\"/></o></c>")).unwrap().block.len(), 4);
+    }
+
+    /// A component the loader drops is in nothing (`sub_1403BA8B0`): the
+    /// reading without it and its layout are those of a document that
+    /// never had it.
+    #[test]
+    fn what_the_loader_drops_leaves_the_rest_as_if_it_never_was() {
+        let mut catalog = catalog();
+        catalog.insert("beam", ComponentDefinition { class: 0, voxels: vec![cell([0, 0, 0]), cell([1, 0, 0])], ..Default::default() });
+        let document = |dropped: [&str; 3]| {
+            format!(
+                "<vehicle><bodies><body><components><c/>{}<c d=\"button\"><o hold_duration=\"2\" bc=\"102030\"><vp x=\"1\"/></o></c>{}</components></body>\
+                 <body><components>{}<c d=\"light\"><o bc=\"405060\"><vp x=\"9\"/></o></c></components></body></bodies></vehicle>",
+                dropped[0], dropped[1], dropped[2]
+            )
+        };
+        // In the block's cell; out of the grid; and in the second body a
+        // part of two voxels that reaches into the first.
+        let whole = document([
+            "<c d=\"button\"><o hold_duration=\"7\" bc=\"ff0000\"/></c>",
+            "<c d=\"button\"><o hold_duration=\"8\"><vp x=\"256\"/></o></c>",
+            "<c d=\"beam\"><o><vp y=\"0\"/></o></c>",
+        ]);
+        let without = document([""; 3]);
+        let mut plan = Blueprint::parse(&whole).unwrap();
+        assert!(Layout::of(&whole, &plan, &mut catalog).is_err());
+        let gone = crate::mass::dropped(&plan, &mut catalog).unwrap();
+        assert_eq!(gone, [vec![false, true, false, true], vec![true, false]]);
+        plan.leave_out(&gone);
+        let expected = Blueprint::parse(&without).unwrap();
+        assert_eq!(plan, expected);
+        assert_eq!(Layout::of_kept(&whole, &plan, &gone, &mut catalog).unwrap(), Layout::of(&without, &expected, &mut catalog).unwrap());
+        // A list that is not of this document's components.
+        assert!(Layout::of_kept(&without, &plan, &gone, &mut catalog).is_err());
     }
 
     #[test]

@@ -41,6 +41,9 @@ const CELL: f32 = 7.8125;
 /// at most this many buckets (`sub_1401CFC00`).
 const BUCKET_MAX: usize = 256;
 const CELLS_PER_TRIANGLE: usize = 16;
+/// How many buckets make one walk over all triangles cheaper than a walk
+/// round each of them.
+const SORT_FROM: usize = 24;
 /// Gravity in the dispersion and the Phillips law (`O+49152`, thread
 /// +213372: 9.8, not the world's 10).
 const G: f32 = 9.8;
@@ -363,6 +366,10 @@ struct Mesh {
     /// The most a vertex is moved sideways from its place in the grid, in
     /// x and in z, metres.
     moved: [f64; 2],
+    /// Each vertex's cell in x and in z, once the mesh's first bucket is
+    /// filled: six triangles share a vertex.
+    cells: Vec<[f32; 2]>,
+    celled: bool,
     scratch: [Vec<C>; 3],
     /// The positions of the moment before, for the velocities.
     before: Vec<[f64; 3]>,
@@ -383,6 +390,8 @@ impl Default for Mesh {
             filled: vec![false; CELLS * CELLS],
             asked: (0..CELLS * CELLS).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             moved: [0.0; 2],
+            cells: vec![[0.0; 2]; V * V],
+            celled: false,
             scratch: std::array::from_fn(|_| vec![[0.0; 2]; N * N]),
             before: vec![[0.0; 3]; V * V],
             before_time: 0.0,
@@ -544,29 +553,39 @@ impl Mesh {
         }
         self.filled.iter_mut().for_each(|f| *f = false);
         self.asked.iter_mut().for_each(|a| *a.get_mut() = false);
+        self.celled = false;
         self.time = time;
         self.version = version;
         self.built = true;
     }
 
-    /// The cells a triangle goes into, x then z, both ends included
-    /// (`sub_1401CFC00`, the end).
-    fn cells_of(&self, index: usize) -> ((i32, i32), (i32, i32)) {
+    /// The cell each vertex is in.
+    fn find_cells(&mut self) {
         let half = f64::from(SIZE * 0.5);
-        let corners = triangle(index).map(|v| self.positions[v]);
-        let cell = |axis: usize| corners.map(|p| ((half + p[axis]) / f64::from(CELL)).floor() as f32);
-        let range = |c: [f32; 3]| {
-            let low = c[0].min(c[1].min(c[2].min(64.0)));
-            let high = c[0].max(c[1].max(c[2].max(-64.0)));
-            (((low - 0.1) + 0.5).floor() as i32, ((high + 0.1) + 0.5).floor() as i32)
-        };
-        (range(cell(0)), range(cell(2)))
+        for (cell, p) in self.cells.iter_mut().zip(&self.positions) {
+            *cell = [p[0], p[2]].map(|v| ((half + v) / f64::from(CELL)).floor() as f32);
+        }
+        self.celled = true;
     }
 
-    /// Puts triangle `index` into bucket `only` where it goes there, or into
-    /// every bucket it goes into when `only` is `None`: the original's
-    /// order of cells, at most 16 of them, at most 256 triangles a bucket.
-    fn place(&mut self, index: usize, only: Option<usize>) {
+    /// The cells a triangle goes into, x then z, both ends included
+    /// (`sub_1401CFC00`, the end). The original takes `floor((low - 0.1) +
+    /// 0.5)` and `floor((high + 0.1) + 0.5)`: of whole numbers, themselves.
+    fn cells_of(&self, index: usize) -> ((i32, i32), (i32, i32)) {
+        let corners = triangle(index).map(|v| self.cells[v]);
+        let range = |axis: usize| {
+            let c = corners.map(|cell| cell[axis]);
+            let low = c[0].min(c[1].min(c[2].min(64.0)));
+            let high = c[0].max(c[1].max(c[2].max(-64.0)));
+            (low as i32, high as i32)
+        };
+        (range(0), range(1))
+    }
+
+    /// Puts triangle `index` into the buckets of `wanted` it goes into: the
+    /// original's order of cells, at most 16 of them, at most 256 triangles
+    /// a bucket.
+    fn place(&mut self, index: usize, wanted: impl Fn(usize) -> bool) {
         let ((x0, x1), (z0, z1)) = self.cells_of(index);
         let mut taken = 0;
         for cx in x0..=x1 {
@@ -577,7 +596,7 @@ impl Mesh {
                 taken += 1;
                 let (wx, wz) = (cx.rem_euclid(CELLS as i32), cz.rem_euclid(CELLS as i32));
                 let at = wz as usize + CELLS * wx as usize;
-                if only.is_some_and(|only| only != at) {
+                if !wanted(at) {
                     continue;
                 }
                 let bucket = &mut self.buckets[at];
@@ -588,16 +607,28 @@ impl Mesh {
         }
     }
 
-    /// Every triangle into its buckets, as the original does every tick.
-    #[cfg(test)]
-    fn sort(&mut self) {
-        for bucket in &mut self.buckets {
+    /// Every triangle into its buckets, as the original does every tick, but
+    /// only into the `wanted` ones.
+    fn sort(&mut self, wanted: &[bool]) {
+        self.find_cells();
+        for (at, bucket) in self.buckets.iter_mut().enumerate().filter(|(at, _)| wanted[*at]) {
             bucket.clear();
+            self.filled[at] = true;
         }
         for index in 0..2 * N * N {
-            self.place(index, None);
+            self.place(index, |at| wanted[at]);
         }
-        self.filled.iter_mut().for_each(|f| *f = true);
+    }
+
+    /// Fills the buckets that were asked of the mesh before this one.
+    fn fill_as(&mut self, before: &Mesh) {
+        let wanted: Vec<bool> = before.asked.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let count = wanted.iter().filter(|w| **w).count();
+        if count >= SORT_FROM {
+            self.sort(&wanted);
+        } else {
+            (0..CELLS * CELLS).filter(|at| wanted[*at]).for_each(|at| self.fill(at));
+        }
     }
 
     /// One bucket as [`Mesh::sort`] fills it - the same triangles in the
@@ -610,6 +641,9 @@ impl Mesh {
         }
         self.filled[at] = true;
         self.buckets[at].clear();
+        if !self.celled {
+            self.find_cells();
+        }
         let (wx, wz) = ((at / CELLS) as i32, (at % CELLS) as i32);
         // In grid steps (half a cell): how far a vertex can be from its
         // own column or row's cell.
@@ -635,8 +669,8 @@ impl Mesh {
         for &r in &rows {
             for &c in &columns {
                 let first = 2 * (N * r + c);
-                self.place(first, Some(at));
-                self.place(first + 1, Some(at));
+                self.place(first, |to| to == at);
+                self.place(first + 1, |to| to == at);
             }
         }
     }
@@ -664,7 +698,10 @@ impl Mesh {
     /// The ray of [`Mesh::under`] onto the bucket there, which is filled.
     fn look(&self, x: f32, z: f32) -> Option<(f64, [f32; 3])> {
         let at = Mesh::bucket_of(x, z);
-        self.asked[at].store(true, std::sync::atomic::Ordering::Relaxed);
+        // (Written once: its cache line is read by every thread that asks.)
+        if !self.asked[at].load(std::sync::atomic::Ordering::Relaxed) {
+            self.asked[at].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let bucket = &self.buckets[at];
         let (x, z) = (f64::from(x), f64::from(z));
         bucket.iter().find_map(|&(index, sx, sz)| {
@@ -1053,8 +1090,22 @@ impl Ocean {
         self.next_time = tick as f32 / TICKS_PER_SECOND;
     }
 
+    /// The mesh being asked, when it is this moment's: many places can be
+    /// asked while it is held ([`Ocean::water_held`]).
+    fn hold(&self) -> Option<std::sync::RwLockReadGuard<'_, Mesh>> {
+        let mesh = self.mesh.read().unwrap_or_else(|e| e.into_inner());
+        (mesh.built && mesh.time == self.time && mesh.version == self.active_version).then_some(mesh)
+    }
+
     /// The water at a place (`sub_1401D2B30`).
     pub fn water(&self, at: [f64; 3]) -> Water {
+        self.water_held(&mut None, at)
+    }
+
+    /// [`Ocean::water`], with the mesh as it was held for the place asked
+    /// before: the bodies' patches are asked side by side, and a lock for
+    /// each of their 36 places would be passed from core to core.
+    fn water_held<'a>(&'a self, held: &mut Option<std::sync::RwLockReadGuard<'a, Mesh>>, at: [f64; 3]) -> Water {
         let (extra, extra_velocity, shift) = self.special.at(at[0], at[1], at[2], self.tick);
         let x = (f64::from(shift[0]) + at[0]) as f32;
         let z = (f64::from(shift[1]) + at[2]) as f32;
@@ -1067,13 +1118,14 @@ impl Ocean {
             // from what was before it, for one tick.)
             return Water { height: extra, velocity: extra_velocity };
         }
-        let ready = {
-            let mesh = self.mesh.read().unwrap_or_else(|e| e.into_inner());
-            if mesh.built && mesh.time == self.time && mesh.version == self.active_version { mesh.under_filled(x, z) } else { None }
-        };
-        let (y, velocity) = match ready {
+        if held.is_none() {
+            *held = self.hold();
+        }
+        let (y, velocity) = match held.as_ref().and_then(|mesh| mesh.under_filled(x, z)) {
             Some(found) => found,
             None => {
+                // Not held while it is changed.
+                *held = None;
                 let mut mesh = self.mesh.write().unwrap_or_else(|e| e.into_inner());
                 if !mesh.built || mesh.time != self.time || mesh.version != self.active_version {
                     mesh.build(&self.active, self.active_version, self.time, &self.twiddles);
@@ -1118,11 +1170,7 @@ impl Ocean {
             return;
         }
         next.build_after(Some(&now), &self.spectrum, self.version, self.next_time, &self.twiddles);
-        for at in 0..CELLS * CELLS {
-            if now.asked[at].load(std::sync::atomic::Ordering::Relaxed) {
-                next.fill(at);
-            }
-        }
+        next.fill_as(&now);
     }
 
     /// The patch of a body whose box in the world is `low` .. `high`
@@ -1140,11 +1188,12 @@ impl Ocean {
             }
         };
         let ((nx, sx), (nz, sz)) = (count(high[0], x0), count(high[2], z0));
+        let mut held = None;
         let mut patch = Patch { x0, z0, nx, nz, sx, sz, points: [[0.0; 3]; PATCH_POINTS], velocities: [[0.0; 3]; PATCH_POINTS], planes: [[0.0; 6]; PATCH_TRIANGLES], low: 0.0, high: 0.0 };
         for i in 0..=nx {
             for j in 0..=nz {
                 let (x, z) = (f64::from(i as f32 * sx + x0), f64::from(j as f32 * sz + z0));
-                let w = self.water([x, 0.0, z]);
+                let w = self.water_held(&mut held, [x, 0.0, z]);
                 let n = (i * (nz + 1) + j) as usize;
                 patch.points[n] = [x, f64::from(w.height), z];
                 patch.velocities[n] = w.velocity;
@@ -1434,6 +1483,16 @@ mod tests {
         assert!(scaled.scale_at(0.0, 0.0) < 0.21);
     }
 
+    /// Rounding a whole number of cells as the original does gives that
+    /// number ([`Mesh::cells_of`]), as far as f32 has halves; a vertex is
+    /// never more than some cells off the mesh.
+    #[test]
+    fn whole_cells_round_to_themselves() {
+        for cell in (-70_000..70_000).map(|c| c as f32).chain([1e6, 4_194_303.0, -1e6, -4_194_303.0]) {
+            assert_eq!((((cell - 0.1) + 0.5).floor() as i32, ((cell + 0.1) + 0.5).floor() as i32), (cell as i32, cell as i32), "{cell}");
+        }
+    }
+
     /// What building a mesh costs, in its parts (for a release build's
     /// numbers: `remote-test.ps1 -Release`).
     #[test]
@@ -1452,7 +1511,7 @@ mod tests {
         let vertices = started.elapsed();
         let started = std::time::Instant::now();
         for _ in 0..rounds {
-            mesh.sort();
+            mesh.sort(&[true; CELLS * CELLS]);
         }
         let sorting = started.elapsed();
         // Each bucket filled by itself holds what sorting them all puts
@@ -1472,6 +1531,15 @@ mod tests {
         for at in 0..CELLS * CELLS {
             alone.fill(at);
             assert_eq!(alone.buckets[at], all[at], "bucket {at}");
+        }
+        // And sorted only into some, those hold the same and no other is
+        // touched.
+        let wanted: Vec<bool> = (0..CELLS * CELLS).map(|at| at % 7 < 2).collect();
+        let mut some = Mesh { positions: mesh.positions.clone(), ..Mesh::default() };
+        some.sort(&wanted);
+        for at in 0..CELLS * CELLS {
+            assert_eq!(some.filled[at], wanted[at]);
+            assert!(if wanted[at] { some.buckets[at] == all[at] } else { some.buckets[at].is_empty() }, "bucket {at}");
         }
         let started = std::time::Instant::now();
         for _ in 0..rounds {

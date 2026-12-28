@@ -599,7 +599,9 @@ impl<'a> Reader<'a, '_> {
         }
         let name = rest.get(2..2 + len)?;
         let mirror = *rest.get(2 + len)?;
-        if mirror > 7 || !name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        // A mod's part is named by its author's file: dots, spaces and
+        // other letters occur.
+        if mirror > 7 || name.iter().any(u8::is_ascii_control) {
             return None;
         }
         let name = std::str::from_utf8(name).ok()?;
@@ -772,6 +774,19 @@ pub(crate) mod tests {
             "microprocessor" => 37,
             _ => return None,
         })
+    }
+
+    #[test]
+    fn a_mods_part_may_have_any_name() {
+        for name in ["lab.part", "Big pump (v2)", "nuts & \"bolts\"", "\u{43d}\u{430}\u{441}\u{43e}\u{441}"] {
+            let mut w = Writer::default();
+            w.header(1).body(12, &IDENTITY, 2).component("01_block", 0, [0, 0, 0], UPRIGHT).component(name, 0, [1, 0, 0], UPRIGHT);
+            w.bytes(&[0; 6]);
+            let sent = w.end(&[], 77);
+            let mut of = |asked: &str| (asked == name || asked == "01_block").then_some(0);
+            let plan = Blueprint::parse(&to_xml(&sent, &mut of).unwrap().xml).unwrap();
+            assert_eq!(plan.bodies[0].components.iter().map(|c| &*c.definition).collect::<Vec<_>>(), ["01_block", name]);
+        }
     }
 
     #[test]

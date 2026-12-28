@@ -113,7 +113,17 @@ fn a_teleport_makes_a_vehicle_young_and_a_move_does_not() {
             assert!(before > 300);
             let mut game = crate::session::addon::Game { s: &mut s };
             assert!(game.place_vehicle(1, translation([0.0, 130.0, 0.0]), moving, false).is_some());
-            assert_eq!(age(&s), if moving { before } else { 0 });
+            // The teleported one's bodies are let go and made where it is now
+            // by the streamer's next passes.
+            let there = |s: &Sessions| s.world.as_ref().unwrap().spawned().iter().any(|v| v.id == 1 && v.streamed.home.is_none());
+            for _ in 0..200 {
+                if there(&s) {
+                    break;
+                }
+                tick(&mut s, &cfg, 2, 43, &[]);
+            }
+            assert!(there(&s));
+            assert_eq!(age(&s) >= before, moving, "{} after {before}", age(&s));
             let mut told = 0;
             for _ in 0..200 {
                 told += contacts(&tick(&mut s, &cfg, 2, 43, &[]), 1).len();

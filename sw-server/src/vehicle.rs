@@ -30,6 +30,7 @@
 //! themselves (`is_first_spawn`), and the state block is left empty, which
 //! a client takes as "what you make of the definition".
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -251,17 +252,18 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 #[derive(Clone, PartialEq)]
 pub struct Definition {
     /// The document, packed for `s2c_set_vehicle_data`.
-    packed: Vec<u8>,
+    packed: Arc<Vec<u8>>,
     /// With [`CLIENT_NO_SCRIPTS`]: the document clients are sent instead,
     /// its microcontrollers' Lua script texts emptied (made off the tick,
     /// with the reading). The full one stays for saves and the workbench.
-    client_packed: Option<Vec<u8>>,
+    client_packed: Option<Arc<Vec<u8>>>,
     /// With `--scripts-near`: the document players far from the vehicle get
     /// ([`far_document`]): without scripts and without microprocessors.
-    far_packed: Option<Vec<u8>>,
+    far_packed: Option<Arc<Vec<u8>>>,
     /// Length of the document's text.
     pub text_len: usize,
-    /// Fixed in place (`is_static` of the document).
+    /// Fixed in place, by its document's `is_static` or by the addon
+    /// component or tile it is of ([`Definition::cut_fixed`]).
     pub is_static: bool,
     /// The document this vehicle was cut from is fixed in place: the
     /// group's `structure` flag of `add_vehicle` (`G+192 = L0+668`,
@@ -286,7 +288,7 @@ pub struct Definition {
     /// Every component in document order, by body. The original add-on
     /// component searches walk this order and use each component's local
     /// `vp` and supported `custom_name` (`sub_1405B3060`, `sub_1405B3120`).
-    pub component_plans: Vec<Vec<sw_core::blueprint::ComponentPlan>>,
+    pub component_plans: Arc<Vec<Vec<sw_core::blueprint::ComponentPlan>>>,
     /// How many components the bodies have between them.
     pub components: usize,
     /// For each body, the records its components add to event 47 after
@@ -311,9 +313,9 @@ pub struct Definition {
     pub authors: Vec<(String, u64)>,
     /// What a workbench spawn names its record (`V+192`, `sub_1405FF0A0`):
     /// the custom name of the vehicle's first map icon (class 46,
-    /// `metadata_component_type` 1, `sub_1403D3E40`) when it shows one,
-    /// else nothing (the record's empty string).
-    pub icon_name: String,
+    /// `metadata_component_type` 1, `sub_1403D3E40`), empty when it shows
+    /// none; `None` without an icon.
+    pub icon_name: Option<String>,
     /// `L+664` as `server.getVehicleComponents` gives it: the bodies'
     /// final masses after the mass-ratio rule and its extra masses, which
     /// keeps each group's total (`sub_1403CF170`): the raw masses of the
@@ -346,6 +348,10 @@ pub struct Definition {
     /// then says why - and clients are told nothing of what its buttons
     /// and lamps do.
     pub state: Option<sw_core::state::Layout>,
+    /// [`Definition::logic`] and [`Definition::state`] of a definition that
+    /// many vehicles are made of ([`Definition::shared`]): a vehicle copies
+    /// them only when it is loaded ([`Vehicle::wake`]).
+    pub parts: Option<Arc<Parts>>,
     pub stateless: Option<String>,
     /// What the mass-ratio rule makes of the bodies the vehicle's
     /// components own, and of a vehicle of one piece ([`Weights`]).
@@ -353,12 +359,18 @@ pub struct Definition {
     /// The document's logic links of type 8 (ropes): the two rope nodes'
     /// cells each joins (`sw_core::blueprint::Link`).
     pub rope_links: Vec<[[i32; 3]; 2]>,
+    /// The packs of the mods' parts it has (`sw_core::mods`), as clients
+    /// are sent them with its data; empty without one.
+    pub bins: Vec<u8>,
+    /// The same, as they are: a pack a vehicle has stays with the server
+    /// (`sw_core::brought`).
+    pub packs: Vec<Arc<sw_core::mods::Pack>>,
     /// What each body weighs by itself, kg (0 when not weighed): the
     /// heaviest is the reference body of message 18 (`L+660`).
     pub body_masses: Vec<f32>,
-    /// The lowest and highest voxel of each body's grid (`B+936`, what
-    /// `sub_1406FE180` finds in it); `None` for an empty grid, or one not
-    /// weighed.
+    /// The lowest and highest voxel of each body's grid, solid or not
+    /// (`B+936`, what `sub_1406FE180` finds in it; v1.15.33 `B+848`,
+    /// `sub_140754620`); `None` for an empty grid, or one not weighed.
     pub body_boxes: Vec<Option<([i32; 3], [i32; 3])>>,
     /// Its lights (classes 10 and 11, `vt+128`) and its monitors (class 43,
     /// `vt+336`), for the notices of a load (`session/load_notices.rs`).
@@ -367,10 +379,25 @@ pub struct Definition {
     /// The shapes of its pieces in the world, made as it was read
     /// ([`Shapes`]).
     pub shapes: Shapes,
+    /// Of `state` and `logic` as they were read; the spawned vehicle takes
+    /// it over with them.
+    pub state_places: Option<StatePlaces>,
 }
 
-// What `#[derive(Debug)]` writes, without the shapes made ahead: they are
-// made of what is written (and the fingerprints of spawns compare this).
+/// The logic and the state's layout a vehicle makes a copy of for itself
+/// when it is loaded, and where the state has what is written of it.
+pub struct Parts(std::sync::Mutex<(Option<Logic>, Option<sw_core::state::Layout>, Option<StatePlaces>)>);
+
+// They are made of the rest of the definition, as its shapes.
+impl PartialEq for Parts {
+    fn eq(&self, _: &Parts) -> bool {
+        true
+    }
+}
+
+// What `#[derive(Debug)]` writes, without the shapes and places made ahead:
+// they are made of what is written (and the fingerprints of spawns compare
+// this).
 impl std::fmt::Debug for Definition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Definition")
@@ -620,6 +647,16 @@ impl PhysicsRecord {
     }
 }
 
+/// Which components of a document the original's loader drops
+/// ([`sw_core::mass::cleaned`]), the links it moves put into the plan;
+/// none when a component is of a kind the catalog does not have, which
+/// stops the weighing later. `whole`: whether it is all of a spawn's.
+fn left_out(plan: &mut Blueprint, catalog: &mut Catalog, whole: bool) -> Vec<Vec<bool>> {
+    let cleaned = sw_core::mass::cleaned(plan, catalog, whole).unwrap_or_else(|_| sw_core::mass::Cleaned::none(plan));
+    cleaned.relink(plan);
+    cleaned.gone
+}
+
 impl Definition {
     /// Reads a vehicle document: a vehicle file of the game, what the
     /// original sends as a vehicle's definition, or what was made of a
@@ -636,7 +673,11 @@ impl Definition {
     pub fn parse_timed(text: &str, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Definition, String> {
         read_threads();
         let plan = stages.time("blueprint", || Blueprint::parse(text))?;
-        Ok(Definition::of_plan(text, plan, catalog, stages))
+        let mut catalog = catalog;
+        if let Some(catalog) = catalog.as_deref_mut() {
+            sw_core::mass::measure(&plan, catalog)?;
+        }
+        Ok(Definition::of_plan(text, plan, None, catalog, stages))
     }
 
     /// Reads a vehicle document as the original's spawn takes it: cut into
@@ -652,13 +693,45 @@ impl Definition {
     /// [`Definition::cut`], writing down how long each stage took (those
     /// of the vehicles it is cut into added up).
     pub fn cut_timed(text: &str, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
+        Definition::cut_as(text, None, true, catalog, stages)
+    }
+
+    /// The same of a document whose first vehicle is fixed in place or not
+    /// by the addon component it is of (`V+210 = vehicle_is_static`, its
+    /// `L+673`): static when either says so (`sub_140420BF0`: `L+672` or
+    /// `L+673`), it is weighed and joined as such. A structure it is only
+    /// by its document (`L+672`, the group's `G+192`; `sub_1404B4E10`).
+    pub fn cut_fixed(text: &str, fixed: Option<bool>, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
+        Definition::cut_as(text, fixed, true, catalog, stages)
+    }
+
+    /// [`Definition::cut_fixed`] of a saved document, which may be one of
+    /// those a spawn's was cut into: its links to the others stay.
+    pub fn cut_saved(text: &str, fixed: Option<bool>, catalog: Option<&mut Catalog>) -> Result<Vec<Definition>, String> {
+        Definition::cut_as(text, fixed, false, catalog, &mut Stages::default())
+    }
+
+    fn cut_as(text: &str, fixed: Option<bool>, whole: bool, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
         let threads = read_threads();
-        let plan = stages.time("blueprint", || Blueprint::parse(text))?;
-        let Some(catalog) = catalog else { return Ok(vec![Definition::of_plan(text, plan, None, stages)]) };
-        let cut = stages.time("cut", || sw_core::cut::Cut::of(&plan, catalog));
+        let mut plan = stages.time("blueprint", || Blueprint::parse(text))?;
+        let structure = plan.is_static;
+        plan.is_static |= fixed == Some(true);
+        let Some(catalog) = catalog else { return Ok(vec![Definition { structure, ..Definition::of_plan(text, plan, None, None, stages) }]) };
+        sw_core::mass::measure(&plan, catalog)?;
+        // What the loader drops of the whole document joins nothing.
+        let gone = left_out(&mut plan, catalog, whole);
+        let kept = gone.iter().flatten().any(|out| *out).then(|| {
+            let mut kept = plan.clone();
+            kept.leave_out(&gone);
+            kept
+        });
+        let cut = stages.time("cut", || sw_core::cut::Cut::of(kept.as_ref().unwrap_or(&plan), catalog));
         if cut.count <= 1 {
-            return Ok(vec![Definition::of_plan(text, plan, Some(catalog), stages)]);
+            return Ok(vec![Definition { structure, ..Definition::of_plan(text, plan, Some(gone), Some(catalog), stages) }]);
         }
+        let mut gone = gone.into_iter().map(Some).collect::<Vec<_>>();
+        let gone: Vec<Vec<Vec<bool>>> =
+            (0..cut.count).map(|g| cut.bodies(g).into_iter().map(|b| gone[b].take().expect("each body in one group")).collect()).collect();
         // Each document's text, and its reading made of the whole one's:
         // what reading it again would give (`Blueprint::part`); side by
         // side when there is a thread to spare.
@@ -666,10 +739,10 @@ impl Definition {
         stages.0.push(("cut", documents_took));
         stages.0.push(("cut", plans_took));
         let documents = documents?;
-        let structure = plan.is_static;
-        let no_sleep = keeps_active(&plan, Some(&mut *catalog));
-        drop(plan);
+        let no_sleep = keeps_active(kept.as_ref().unwrap_or(&plan), Some(&mut *catalog));
+        drop((plan, kept));
         let mut each = Stages::default();
+        let plans = plans.into_iter().zip(gone).collect();
         let mut definitions = Definition::read_documents(&documents, plans, catalog, &mut each, threads)?;
         for definition in &mut definitions {
             definition.structure = structure;
@@ -689,15 +762,25 @@ impl Definition {
     /// document that has one. A document that holds half of all the text or
     /// more is read first, by itself, with the threads on its stages and
     /// bodies ([`Definition::of_plan`]).
-    fn read_documents(documents: &[String], plans: Vec<Blueprint>, catalog: &mut Catalog, stages: &mut Stages, threads: usize) -> Result<Vec<Definition>, String> {
+    ///
+    /// With each document's plan comes what the loader drops of it
+    /// ([`left_out`]), which only the whole document tells.
+    fn read_documents(
+        documents: &[String],
+        plans: Vec<(Blueprint, Vec<Vec<bool>>)>,
+        catalog: &mut Catalog,
+        stages: &mut Stages,
+        threads: usize,
+    ) -> Result<Vec<Definition>, String> {
         let mut read: Vec<Option<Result<Definition, String>>> = (0..documents.len()).map(|_| None).collect();
-        let plans: Vec<std::sync::Mutex<Option<Blueprint>>> = plans.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
+        let plans: Vec<std::sync::Mutex<Option<(Blueprint, Vec<Vec<bool>>)>>> = plans.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
         let plan = |k: usize| plans[k].lock().ok().and_then(|mut p| p.take()).expect("each document's plan taken once");
         let total: usize = documents.iter().map(String::len).sum();
         let mut left: Vec<usize> = (0..documents.len()).collect();
         if threads > 1 {
             if let Some(big) = (0..documents.len()).find(|&k| 2 * documents[k].len() >= total) {
-                read[big] = Some(Ok(Definition::of_plan(&documents[big], plan(big), Some(catalog), stages)));
+                let (plan, gone) = plan(big);
+                read[big] = Some(Ok(Definition::of_plan(&documents[big], plan, Some(gone), Some(catalog), stages)));
                 left.retain(|&k| k != big);
             }
         }
@@ -707,7 +790,8 @@ impl Definition {
         let done = sw_core::par::map_with(catalog, left.len(), order, Catalog::clone, |catalog, j| {
             let k = left[j];
             let mut own = Stages::default();
-            let definition = Ok::<_, String>(Definition::of_plan(&documents[k], plan(k), Some(catalog), &mut own));
+            let (plan, gone) = plan(k);
+            let definition = Ok::<_, String>(Definition::of_plan(&documents[k], plan, Some(gone), Some(catalog), &mut own));
             (definition, own)
         });
         for (j, (definition, own)) in done.into_iter().enumerate() {
@@ -717,8 +801,25 @@ impl Definition {
         read.into_iter().map(|r| r.expect("every document read")).collect()
     }
 
-    /// [`Definition::parse_timed`] of a document already read.
-    fn of_plan(text: &str, plan: Blueprint, mut catalog: Option<&mut Catalog>, stages: &mut Stages) -> Definition {
+    /// [`Definition::parse_timed`] of a document already read. The
+    /// components the original's loader drops (`gone`, when it was worked
+    /// out already: [`left_out`]) are in no body, no logic and no state
+    /// (`sub_1403BA8B0`); the text keeps them, and each client's loader
+    /// drops them itself.
+    fn of_plan(text: &str, mut plan: Blueprint, gone: Option<Vec<Vec<bool>>>, mut catalog: Option<&mut Catalog>, stages: &mut Stages) -> Definition {
+        let mut voxels = 0;
+        let mut gone = gone.unwrap_or_default();
+        if let Some(catalog) = catalog.as_deref_mut() {
+            voxels = sw_core::mass::voxel_count(&plan.bodies, catalog);
+            if gone.is_empty() {
+                gone = left_out(&mut plan, catalog, false);
+            }
+            if gone.iter().flatten().any(|out| *out) {
+                plan.leave_out(&gone);
+            } else {
+                gone.clear();
+            }
+        }
         let moving_parts = plan
             .bodies
             .iter()
@@ -742,32 +843,31 @@ impl Definition {
             .as_deref_mut()
             .and_then(|catalog| {
                 let icon = component_plans.iter().flatten().find(|c| catalog.get(&c.definition).is_ok_and(|d| d.class == 46 && d.metadata_component_type == 1))?;
-                icon.custom_name.as_deref().map(str::to_owned)
-            })
-            .unwrap_or_default();
+                Some(icon.custom_name.as_deref().unwrap_or_default().to_owned())
+            });
         // With the definitions at hand the text is packed while the logic
         // is read, below.
         let packed = if catalog.is_some() { Vec::new() } else { stages.time("packing", || pack(text.as_bytes())) };
         let client_packed = if catalog.is_some() { None } else { client_document(text) };
         let far_packed = if catalog.is_some() { None } else { far_document_packed(text) };
         let mut definition = Definition {
-            packed,
-            client_packed,
-            far_packed,
+            packed: Arc::new(packed),
+            client_packed: client_packed.map(Arc::new),
+            far_packed: far_packed.map(Arc::new),
             text_len: text.len(),
             is_static: plan.is_static,
             structure: plan.is_static,
             no_sleep,
             bodies: plan.bodies.iter().map(|b| b.local_transform).collect(),
             body_ids: plan.bodies.iter().map(|b| b.unique_id).collect(),
-            component_plans,
+            component_plans: Arc::new(component_plans),
             components: plan.components(),
             physics_records: vec![vec![PhysicsRecord::Unknown]; plan.bodies.len()],
             moving_parts,
             centres: vec![[0.0; 3]; plan.bodies.len()],
             mass: 0.0,
             total_mass: 0.0,
-            voxels: 0,
+            voxels,
             authors: authors_of(text),
             icon_name,
             unweighed: Some("the server has no component definitions".to_owned()),
@@ -775,14 +875,18 @@ impl Definition {
             assembly: None,
             logic: None,
             state: None,
+            parts: None,
             stateless: Some("the server has no component definitions".to_owned()),
             weights: Weights::default(),
+            bins: Vec::new(),
+            packs: Vec::new(),
             rope_links: plan.links.iter().filter(|l| l.kind == sw_core::cut::LINK_ROPE).map(|l| [l.from, l.to]).collect(),
             body_masses: vec![0.0; plan.bodies.len()],
             body_boxes: vec![None; plan.bodies.len()],
             lights: 0,
             monitors: 0,
             shapes: Shapes::default(),
+            state_places: None,
         };
         if let Some(catalog) = catalog {
             for component in plan.bodies.iter().flat_map(|b| &b.components) {
@@ -792,13 +896,16 @@ impl Definition {
                     _ => {}
                 }
             }
-            definition.voxels = sw_core::mass::voxel_count(&plan.bodies, catalog);
             // With the definitions at hand the parts that have an element
             // of their own in the motion event are known by their class,
             // whatever they are called.
             let wheels = plan.bodies.iter().flat_map(|b| &b.components);
             definition.moving_parts = wheels.filter(|c| catalog.get(&c.definition).is_ok_and(|d| d.class == MOVING_PART_CLASS)).count();
             definition.physics_records = PhysicsRecord::of_plan(&plan, catalog);
+            definition.packs = packs_of(&plan, catalog);
+            if !definition.packs.is_empty() {
+                definition.bins = pack(&sw_core::mods::write_list(&definition.packs));
+            }
             // What does not need the others: the logic, the state's layout,
             // and the weighing with what follows from it alone (the hull,
             // the joints' pairs). Each is made of the document and the
@@ -812,7 +919,7 @@ impl Definition {
             // for each body, for whichever asks first (`sw_core::state::HullRuns`).
             catalog.share_hull_runs();
             let weigh = |catalog: &mut Catalog| {
-                let (weighed, took) = timed(|| sw_core::mass::weigh(&plan, catalog));
+                let (weighed, took) = timed(|| sw_core::mass::weigh_kept(&plan, catalog));
                 let mut hull = None;
                 let mut pairs = None;
                 let mut pieces = None;
@@ -845,7 +952,7 @@ impl Definition {
                 || {
                     sw_core::par::join(
                         || {
-                            let layout = timed(|| sw_core::state::Layout::of(text, &plan, &mut for_layout));
+                            let layout = timed(|| sw_core::state::Layout::of_kept(text, &plan, &gone, &mut for_layout));
                             // What clients are sent of it, made of the text
                             // alone, after the layout, which is seldom the
                             // longest.
@@ -858,9 +965,9 @@ impl Definition {
             catalog.end_hull_runs();
             stages.0.push(("packing", packing_took));
             let (packed, client_packed, far_packed) = packed;
-            definition.packed = packed;
-            definition.client_packed = client_packed;
-            definition.far_packed = far_packed;
+            definition.packed = Arc::new(packed);
+            definition.client_packed = client_packed.map(Arc::new);
+            definition.far_packed = far_packed.map(Arc::new);
             // Kept for a vehicle without parts too: every component of
             // every vehicle takes damage (`sw_core::damage`), which the
             // logic holds.
@@ -877,12 +984,15 @@ impl Definition {
                 }
                 Err(reason) => definition.stateless = Some(reason),
             }
+            if let Some(state) = &definition.state {
+                definition.state_places = Some(stages.time("state layout", || StatePlaces::of(state, definition.logic.as_ref())));
+            }
             stages.0.push(("weighing", weigh_took));
             match weighed {
                 Ok(weighed) => {
                     definition.centres = weighed.iter().map(|m| m.centre).collect();
                     definition.body_masses = weighed.iter().map(|m| m.mass).collect();
-                    definition.body_boxes = weighed.iter().map(|m| voxel_box(m.solid.iter().map(|s| s.position))).collect();
+                    definition.body_boxes = weighed.iter().map(|m| voxel_box(m.solid.iter().map(|s| s.position).chain(m.reserved.iter().copied()))).collect();
                     if let Some(logic) = definition.logic.as_mut() {
                         logic.set_centres(&definition.centres);
                     }
@@ -943,6 +1053,21 @@ impl Definition {
     pub fn packed(&self) -> &[u8] {
         &self.packed
     }
+
+    /// The same, for a save to keep: vehicles made of one definition share it.
+    pub fn document(&self) -> Arc<Vec<u8>> {
+        self.packed.clone()
+    }
+
+    /// The same definition for many vehicles to be made of: a copy costs
+    /// little, and the logic and the state are made as one is loaded.
+    pub fn shared(mut self) -> Definition {
+        let (logic, state, places) = (self.logic.take(), self.state.take(), self.state_places.take());
+        if logic.is_some() || state.is_some() {
+            self.parts = Some(Arc::new(Parts(std::sync::Mutex::new((logic, state, places)))));
+        }
+        self
+    }
 }
 
 /// How many bodies the document of a recorded message 12 has; `None` for
@@ -963,6 +1088,20 @@ fn keeps_active(plan: &Blueprint, mut catalog: Option<&mut Catalog>) -> bool {
         Some(catalog) => catalog.get(&c.definition).is_ok_and(|d| d.class == METADATA_CLASS && d.metadata_component_type == 0),
         None => &*c.definition == "no_sleep",
     })
+}
+
+/// The packs of the mods' parts of a vehicle, each once, which clients are
+/// given with its data (`sub_140653720`).
+fn packs_of(plan: &Blueprint, catalog: &mut Catalog) -> Vec<Arc<sw_core::mods::Pack>> {
+    let mut packs: Vec<Arc<sw_core::mods::Pack>> = Vec::new();
+    let mut seen = sw_core::hash::HashSet::default();
+    for component in plan.bodies.iter().flat_map(|b| &b.components) {
+        let Some(pack) = catalog.get(&component.definition).ok().and_then(|d| d.pack.clone()) else { continue };
+        if seen.insert(Arc::as_ptr(&pack)) {
+            packs.push(pack);
+        }
+    }
+    packs
 }
 
 /// The class of the metadata blocks: the map icon and the keep-active
@@ -1252,7 +1391,14 @@ pub struct VehicleState {
     /// Where each component's `damage` is in the block: body, component,
     /// place (`sw_core::logic::Logic::write_damage`).
     damage: Vec<(u32, u32, usize)>,
+    /// What the scripts of mods' parts keep, part by part: where the
+    /// empty lists of each are in the block, and its lists
+    /// (`sw_core::logic::lua_part::LuaPart::write_kept`).
+    lists: Vec<(usize, Vec<u8>)>,
 }
+
+/// Bytes of a part's three lists when they are empty.
+const EMPTY_LISTS: usize = 6;
 
 /// A peer's record of a vehicle (32 bytes in the original): made empty
 /// with `add_vehicle` (`sub_1404E45B0`); the block it was last given
@@ -1267,15 +1413,19 @@ struct Known {
     asked: bool,
 }
 
-impl VehicleState {
-    /// The current client-visible state block, for differential tests.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.block
-    }
+/// Where a vehicle's state has what the server writes and reads of it
+/// ([`VehicleState`]'s fields of these names): made as the vehicle is read,
+/// so that the tick that spawns it does not look for them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StatePlaces {
+    places: Vec<(usize, usize)>,
+    islands: Vec<usize>,
+    holders: sw_core::hash::HashMap<(u32, [i32; 3]), usize>,
+    damage: Vec<(u32, u32, usize)>,
+}
 
-    /// The state of a vehicle just spawned, with what its logic starts as.
-    pub fn new(layout: sw_core::state::Layout, logic: Option<&Logic>) -> VehicleState {
+impl StatePlaces {
+    fn of(layout: &sw_core::state::Layout, logic: Option<&Logic>) -> StatePlaces {
         let places = logic.map_or_else(Vec::new, |logic| {
             let place = |p: &sw_core::logic::Part| {
                 layout.part(p.body, p.component).map_or((usize::MAX, 0), |i| (layout.components[i].at, layout.components[i].len))
@@ -1291,20 +1441,56 @@ impl VehicleState {
         let holders = layout.holders().clone();
         let damage: Vec<(u32, u32, usize)> =
             layout.components.iter().enumerate().filter_map(|(i, p)| Some((p.body, p.component, layout.field(i, "damage")?.0))).collect();
+        StatePlaces { places, islands, holders, damage }
+    }
+}
+
+impl VehicleState {
+    /// The current client-visible state block, for differential tests.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.block
+    }
+
+    /// The state of a vehicle just spawned, with what its logic starts as.
+    pub fn new(layout: sw_core::state::Layout, logic: Option<&Logic>) -> VehicleState {
+        VehicleState::with(layout, None, logic)
+    }
+
+    /// The same, `places` made before of the same layout and logic.
+    pub fn with(layout: sw_core::state::Layout, places: Option<StatePlaces>, logic: Option<&Logic>) -> VehicleState {
+        let StatePlaces { places, islands, holders, damage } = places.unwrap_or_else(|| StatePlaces::of(&layout, logic));
+        let lists = layout.components.iter().filter(|p| p.class == sw_core::state::CLASS_LUA).map(|p| (p.at + p.len - EMPTY_LISTS, vec![0; EMPTY_LISTS])).collect();
         let mut block = layout.block;
         if let Some(logic) = logic {
             logic.write_state(&places, &mut block);
             logic.write_islands(&islands, &mut block);
             logic.write_damage(&damage, &mut block);
         }
-        VehicleState { block, places, told: Vec::new(), last_told: 0, islands, holders, damage }
+        VehicleState { block, places, told: Vec::new(), last_told: 0, islands, holders, damage, lists }
+    }
+
+    /// The block with what the scripts keep put in: what clients are told.
+    fn now(&self) -> Cow<'_, [u8]> {
+        if self.lists.iter().all(|(_, list)| list.len() == EMPTY_LISTS) {
+            return Cow::Borrowed(&self.block);
+        }
+        let mut all = Vec::with_capacity(self.block.len() + self.lists.iter().map(|(_, list)| list.len()).sum::<usize>());
+        let mut from = 0;
+        for (at, list) in &self.lists {
+            all.extend(&self.block[from..*at]);
+            all.extend(list);
+            from = at + EMPTY_LISTS;
+        }
+        all.extend(&self.block[from..]);
+        Cow::Owned(all)
     }
 
     /// A state of `len` zero bytes: for the tests of [`crate::sparse`].
     #[cfg(test)]
     pub(crate) fn for_tests(len: usize) -> VehicleState {
         let block = vec![0u8; len];
-        VehicleState { block, places: Vec::new(), told: Vec::new(), last_told: 0, islands: Vec::new(), holders: Default::default(), damage: Vec::new() }
+        VehicleState { block, places: Vec::new(), told: Vec::new(), last_told: 0, islands: Vec::new(), holders: Default::default(), damage: Vec::new(), lists: Vec::new() }
     }
 
     /// `peer` asked for the state and was given the block as it is.
@@ -1350,7 +1536,7 @@ impl VehicleState {
     /// (message 12): its record holds it from now on, and whether it asked
     /// for the state stays as it was (`sub_140600E10`).
     pub fn give(&mut self, peer: u16) -> Vec<u8> {
-        let block = self.block.clone();
+        let block = self.now().into_owned();
         self.known(peer).baseline.clone_from(&block);
         block
     }
@@ -1360,7 +1546,7 @@ impl VehicleState {
     /// when it was given none - which it is told from now on, and the
     /// scheduler tells it the vehicle from now on.
     pub fn ask(&mut self, peer: u16) -> Vec<u8> {
-        let block = self.block.clone();
+        let block = self.now().into_owned();
         let known = self.known(peer);
         let delta = sw_proto::delta::make(&known.baseline, &block);
         known.baseline = block;
@@ -1391,7 +1577,8 @@ impl VehicleState {
     /// Whether `peer` asked for the state and was last told something other
     /// than the block as it is now.
     pub fn differs_for(&self, peer: u16) -> bool {
-        self.told.iter().any(|k| k.peer == peer && k.asked && k.baseline != self.block)
+        let now = self.now();
+        self.told.iter().any(|k| k.peer == peer && k.asked && k.baseline[..] != now[..])
     }
 
     /// The change that brings `peer` from the block it was last told to
@@ -1399,9 +1586,14 @@ impl VehicleState {
     /// over the whole block; `00 len` when nothing changed). `None` when
     /// it has not asked for the state.
     pub fn change_for(&mut self, peer: u16) -> Option<Vec<u8>> {
-        let known = self.told.iter_mut().find(|k| k.peer == peer && k.asked)?;
-        let delta = sw_proto::delta::make(&known.baseline, &self.block);
-        known.baseline.clone_from(&self.block);
+        let at = self.told.iter().position(|k| k.peer == peer && k.asked)?;
+        let now = self.now();
+        let delta = sw_proto::delta::make(&self.told[at].baseline, &now);
+        if self.lists.is_empty() {
+            self.told[at].baseline.clone_from(&self.block);
+        } else {
+            self.told[at].baseline = now.into_owned();
+        }
         Some(delta)
     }
 
@@ -1478,8 +1670,9 @@ pub struct FromWorkbench {
     /// The vehicle as the client sent it (binary form, packed). The
     /// original gives an editor the vehicle in this same form
     /// (`sub_1405FD800`: written in binary with the definition and state
-    /// flags, as a client writes it), so it goes back as it came.
-    pub packed: Vec<u8>,
+    /// flags, as a client writes it), so it goes back as it came. Every
+    /// vehicle of a spawn has the same.
+    pub packed: Arc<Vec<u8>>,
 }
 
 /// The test circle: 3 m wide, once round in 20 seconds.
@@ -1491,6 +1684,53 @@ const CIRCLE_TICKS: u32 = 1250;
 pub const MOTION_PERIOD_TICKS: u32 = 5;
 
 impl Vehicle {
+    /// A vehicle just spawned of `definition`, whose logic and state it
+    /// takes over.
+    pub(crate) fn new(id: u32, group_id: u32, name: &str, mut definition: Definition, transform: Transform) -> Vehicle {
+        let logic = definition.logic.take();
+        let places = definition.state_places.take();
+        let state = definition.state.take().map(|layout| VehicleState::with(layout, places, logic.as_ref()));
+        Vehicle {
+            logic,
+            state,
+            id,
+            group_id,
+            first_spawn: true,
+            transform,
+            definition,
+            name: name.to_owned(),
+            custom_tooltip: Vec::new(),
+            circles: None,
+            workbench: None,
+            poses: Vec::new(),
+            streamed: Default::default(),
+            record: Record::default(),
+            told: Default::default(),
+            last_poses: None,
+        }
+    }
+
+    /// The logic and the state of a vehicle made of a shared definition
+    /// ([`Definition::shared`]), copied for it as it is first needed: when
+    /// the streamer loads it, or a save gives it back what it held.
+    pub fn wake(&mut self, signs: sw_core::drive::Signs) {
+        let Some(parts) = self.definition.parts.take() else { return };
+        let (layout, places);
+        (self.logic, layout, places) = parts.0.lock().map(|p| p.clone()).unwrap_or_default();
+        if let Some(logic) = &mut self.logic {
+            logic.drive_mut().set_signs(signs);
+            if sw_core::drive::power::FREE_POWER.load(std::sync::atomic::Ordering::Relaxed) {
+                logic.set_infinite_batteries(true);
+            }
+        }
+        self.state = layout.map(|layout| VehicleState::with(layout, places, self.logic.as_ref()));
+    }
+
+    /// Whether it is still only a record: nothing of it was ever used.
+    pub fn asleep(&self) -> bool {
+        self.definition.parts.is_some()
+    }
+
     /// `add_vehicle`. `first` is for the announcement right after the spawn;
     /// somebody who joins later is told without it.
     pub fn added(&self, first: bool) -> Event {
@@ -1521,28 +1761,37 @@ impl Vehicle {
 
     /// `add_map_vehicle`: what puts the vehicle on the players' maps, which
     /// are drawn from these and not from `add_vehicle`
-    /// (`reference/notes/map_vehicles.md`). The name it was spawned by is
-    /// what the map shows for it.
+    /// (`reference/notes/map_vehicles.md`), with the record's own name and
+    /// its first author (v1.15.33 `sub_140538AF0`).
     pub fn on_map(&self) -> Event {
+        let at = self.frame();
         Event::AddMapVehicle {
             vehicle_id: self.id,
-            position: self.transform.pos,
-            rotation: self.transform.rot,
+            position: at.pos,
+            rotation: at.rot,
             // `1 + (V.is_mission != 0)` (`map_vehicles.md` 1.1).
             code: 1 + u8::from(self.record.mission),
             // `V+214`, as `add_vehicle` (`map_vehicles.md` +65).
             is_editable: self.record.editable,
-            map_name: self.name.as_bytes().to_vec(),
-            author: Vec::new(),
+            map_name: self.map_name().as_bytes().to_vec(),
+            author: self.definition.authors.first().map(|a| a.0.clone().into_bytes()).unwrap_or_default(),
         }
+    }
+
+    /// The record's name (`V+192`): a workbench spawn's is its map icon's
+    /// custom name or empty (`sub_140654240` of v1.15.33), the only place
+    /// that writes it: any other vehicle has none.
+    pub fn map_name(&self) -> &str {
+        self.workbench.as_ref().and(self.definition.icon_name.as_deref()).unwrap_or_default()
     }
 
     /// `update_map_vehicle`: where it is now, for the map.
     pub fn map_place(&self) -> Event {
+        let at = self.frame();
         Event::UpdateMapVehicle {
             vehicle_id: self.id,
-            position: self.transform.pos.map(|v| v as f32),
-            rotation: self.transform.rot,
+            position: at.pos.map(|v| v as f32),
+            rotation: at.rot,
         }
     }
 
@@ -1572,9 +1821,9 @@ impl Vehicle {
             // original never sends the two together: the server's load has
             // cleared `is_first_spawn` by then, and has paid.
             player_created: false,
-            definition: self.definition.client_packed.as_ref().unwrap_or(&self.definition.packed).clone(),
-            bins: Vec::new(),
-            state: self.state.as_ref().map_or_else(Vec::new, |s| s.block.clone()),
+            definition: self.definition.client_packed.as_ref().unwrap_or(&self.definition.packed).to_vec(),
+            bins: self.definition.bins.clone(),
+            state: self.state.as_ref().map_or_else(Vec::new, |s| s.now().into_owned()),
         }
     }
 
@@ -1606,9 +1855,9 @@ impl Vehicle {
         };
         let far = !full && near > 0.0 && self.definition.far_packed.is_some();
         if full {
-            data.definition = self.burning_document().unwrap_or_else(|| self.definition.packed.clone());
+            data.definition = self.burning_document().unwrap_or_else(|| self.definition.packed.to_vec());
         } else if far {
-            data.definition = self.definition.far_packed.clone().unwrap_or_default();
+            data.definition = self.definition.far_packed.as_ref().map_or_else(Vec::new, |d| d.to_vec());
         }
         if let Some(state) = &mut self.state {
             data.state = state.give(peer);
@@ -1642,6 +1891,19 @@ impl Vehicle {
         Some(sw_proto::pack::pack(with_fire_records(&text, &records).as_bytes()))
     }
 
+    /// What radars and sonars get of it while it is not loaded.
+    pub fn as_unloaded(&self) -> sw_core::logic::sensor::Unloaded {
+        sw_core::logic::sensor::Unloaded::new(self.pose(0).0, self.record_box())
+    }
+
+    /// The record's box (`V+232`) about its transform ([`Vehicle::frame`]):
+    /// before the first load its addon component's, a point for any other;
+    /// from then on its bodies' (`sub_140538AF0` as it is loaded and
+    /// `sub_1404B77C0` every tick write it).
+    pub fn record_box(&self) -> [f64; 6] {
+        self.streamed.placed.then(|| self.body_box()).flatten().unwrap_or(self.record.bounds)
+    }
+
     /// Its box in the world (`V+232` through `V+16`; `sub_1403D0310` makes
     /// it of the bodies' boxes): the box of its voxels, a voxel 0.25 m
     /// about its point (UNVERIFIED: the per-body box `body+840` was not
@@ -1663,6 +1925,45 @@ impl Vehicle {
             }
         }
         out
+    }
+
+    /// The middle of its box ([`Vehicle::body_box`]), for a vehicle whose
+    /// bodies are there.
+    pub fn middle(&self) -> Option<[f64; 3]> {
+        self.body_box().map(|b| [0, 1, 2].map(|k| (b[k + 3] - b[k]) * 0.5 + b[k]))
+    }
+
+    /// Its box as its first body's rigid body sees it, lowest then highest
+    /// corner (`sub_140424040` of 1.15.33: the bodies' voxel boxes,
+    /// `sub_1403FD950`, each as its body stands to the first).
+    pub fn body_box(&self) -> Option<[f64; 6]> {
+        if self.definition.bodies.is_empty() {
+            return None;
+        }
+        let (first, turn) = self.pose(0);
+        let back = [-turn[0], -turn[1], -turn[2], turn[3]];
+        let mut out = crate::streamer::Aabb::EMPTY;
+        for body in 0..self.definition.bodies.len() {
+            let (at, rot) = self.pose(body);
+            let centre = self.definition.centres[body].map(f64::from);
+            // UNVERIFIED: a body without a voxel (the original's box stays
+            // as it was made) is left out.
+            let Some((lo, hi)) = self.definition.body_boxes.get(body).copied().flatten() else { continue };
+            for corner in 0..8 {
+                let c = [0, 1, 2].map(|k| {
+                    let edge = if corner & (1 << k) == 0 { f64::from(lo[k]) * 0.25 - 0.125 } else { f64::from(hi[k]) * 0.25 + 0.125 };
+                    edge - centre[k]
+                });
+                let turned = rotate(rot, c);
+                let w = rotate(back, [0, 1, 2].map(|k| at[k] + turned[k] - first[k]));
+                for k in 0..3 {
+                    out.min[k] = out.min[k].min(w[k]);
+                    out.max[k] = out.max[k].max(w[k]);
+                }
+            }
+        }
+        let ([a, b, c], [d, e, f]) = (out.min, out.max);
+        (a <= d).then_some([a, b, c, d, e, f])
     }
 
     /// Let go: no peer knows it any more (`sub_140170BC0` for each), and
@@ -1775,6 +2076,28 @@ impl Vehicle {
             logic.write_islands(&state.islands, &mut state.block);
             logic.write_damage(&state.damage, &mut state.block);
         }
+        if let (Some(logic), Some(state)) = (self.logic.as_mut(), self.state.as_mut()) {
+            for ((_, list), (_, _, part)) in state.lists.iter_mut().zip(logic.lua_parts()) {
+                if let Some(kept) = part.write_kept() {
+                    *list = kept;
+                }
+            }
+        }
+    }
+
+    /// What the scripts of its mods' parts have gone wrong with, for the
+    /// players: a chat message for each error, in the part's name
+    /// (`sub_140295050`).
+    pub fn script_errors(&mut self, players: &[u16]) -> Vec<(Vec<u16>, Event)> {
+        let mut told = Vec::new();
+        let plans = &self.definition.component_plans;
+        for (body, component, part) in self.logic.iter_mut().flat_map(|l| l.lua_parts()) {
+            let Some((errors, first)) = part.take_errors(players.len()) else { continue };
+            let name = plans.get(body as usize).and_then(|b| b.get(component as usize)).map(|c| c.definition.as_bytes().to_vec()).unwrap_or_default();
+            let to = if first { players[..1].to_vec() } else { players.to_vec() };
+            told.extend(errors.into_iter().map(|e| (to.clone(), Event::ChatMessage { text: e.into_bytes(), sender: name.clone() })));
+        }
+        told
     }
 
     /// The answer to `get_vehicle_state` for one client (the handler at
@@ -1836,7 +2159,7 @@ impl Vehicle {
             logic.seed_misc(&state.places, &state.block);
         }
         let Some(logic) = self.logic.as_mut() else { return Vec::new() };
-        let _changed = logic.tick_bodies(place, stir);
+        logic.run_bodies(place, stir);
         let levels = logic.take_hopper_levels();
         // What the lobster pots did: the session sends event 194 to each
         // peer and makes the released fish (`session::fish`).
@@ -2053,6 +2376,56 @@ impl Vehicle {
         let in_vehicle = [0, 1, 2].map(|i| centre[0] * x[i] + centre[1] * y[i] + centre[2] * z[i] + origin[i]);
         let turned = rotate(self.transform.rot, in_vehicle);
         ([0, 1, 2].map(|i| self.transform.pos[i] + turned[i]), multiply(self.transform.rot, quaternion(local)))
+    }
+
+    /// The record's transform (`V+16`), which addons and the map are told and
+    /// the streamer measures from: where the vehicle was put, and from its
+    /// first load on where its first body's rigid body is, its centre of
+    /// mass (`V+16 = L+400`, `sub_140538AF0`; seen on 1.15.33). `transform`
+    /// is always the place of the document's origin.
+    pub fn frame(&self) -> Transform {
+        if let Some(home) = self.streamed.home {
+            return home;
+        }
+        if !self.streamed.placed || self.definition.bodies.is_empty() {
+            return self.transform;
+        }
+        let (pos, rot) = self.pose(0);
+        Transform { pos, rot }
+    }
+
+    /// Moves the vehicle as a whole so that its record's transform is `at`
+    /// (the original writes `V+16`; the bodies follow at the next load).
+    pub fn put(&mut self, at: Transform) {
+        self.streamed.home = None;
+        let (was, old) = (self.frame(), self.transform);
+        let back = |r: [f32; 4]| [-r[0], -r[1], -r[2], r[3]];
+        let turn = multiply(at.rot, back(was.rot));
+        let moved = |pos: [f64; 3], rot: [f32; 4]| {
+            let from = rotate(turn, [0, 1, 2].map(|k| pos[k] - was.pos[k]));
+            ([0, 1, 2].map(|k| at.pos[k] + from[k]), multiply(turn, rot))
+        };
+        if self.streamed.placed {
+            self.poses.iter_mut().for_each(|pose| *pose = moved(pose.0, pose.1));
+            let (pos, rot) = moved(old.pos, old.rot);
+            self.transform = Transform { pos, rot };
+        } else {
+            self.poses.clear();
+            self.transform = at;
+        }
+        self.circles = None;
+    }
+
+    /// Where a voxel of the vehicle is (`sub_1405FE630`): on the body that
+    /// has it, turned as the body is; `None` where no body has one, and for
+    /// a vehicle that is not loaded.
+    pub fn voxel_frame(&self, voxel: [i32; 3]) -> Option<Transform> {
+        let damage = self.logic.as_ref()?.damage();
+        let body = (0..self.definition.bodies.len()).find(|b| damage.component_at(*b as u32, voxel).is_some())?;
+        let (centre, rot) = self.pose(body);
+        let from = [0, 1, 2].map(|k| f64::from(voxel[k] as f32 * 0.25 - self.definition.centres[body][k]));
+        let turned = rotate(rot, from);
+        Some(Transform { pos: [0, 1, 2].map(|k| centre[k] + turned[k]), rot })
     }
 
     /// Where the vehicle, its bodies and their parts are, for
@@ -2300,6 +2673,28 @@ pub(crate) mod tests {
         let mut expected = IDENTITY;
         (expected[2], expected[12], expected[14]) = (0.5, 1.0, -2.25);
         assert_eq!(d.bodies, [expected, IDENTITY]);
+    }
+
+    /// The original's loader drops a component one of whose cells is taken
+    /// (`sub_1403BA8B0`): such a vehicle has a state all the same, and no
+    /// part of it counts the component. What only the whole document tells
+    /// - a part reaching into another body - holds for each vehicle it is
+    /// cut into.
+    #[test]
+    fn a_component_in_a_taken_cell_is_in_no_part_of_the_vehicle() {
+        use sw_core::definition::{Catalog, ComponentDefinition, Voxel};
+        let voxel = |x| Voxel { position: [x, 0, 0], flags: 1, shape: 0 };
+        let mut catalog = Catalog::empty();
+        catalog.insert("01_block", ComponentDefinition { class: 0, mass: 1.0, voxels: vec![voxel(0)], ..Default::default() });
+        catalog.insert("beam", ComponentDefinition { class: 0, mass: 50.0, voxels: vec![voxel(0), voxel(1)], ..Default::default() });
+        catalog.insert("button", ComponentDefinition { class: 8, mass: 2.0, voxels: vec![voxel(0)], ..Default::default() });
+        let text = "<vehicle><bodies><body><components><c/><c d=\"button\"/><c d=\"button\"><o><vp x=\"1\"/></o></c></components></body>\
+                    <body><components><c><o><vp x=\"5\"/></o></c><c d=\"beam\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"-1\"/></o></c></components></body></bodies></vehicle>";
+        let one = Definition::parse(text, Some(&mut catalog)).unwrap();
+        assert_eq!((one.components, one.mass, one.stateless.as_deref()), (3, 4.0, None));
+        assert_eq!(one.component_plans.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+        let cut = Definition::cut(text, Some(&mut catalog)).unwrap();
+        assert_eq!(cut.iter().map(|d| (d.components, d.mass, d.state.is_some())).collect::<Vec<_>>(), [(2, 3.0, true), (1, 1.0, true)]);
     }
 
     /// The fire records of a body take the place of what follows its

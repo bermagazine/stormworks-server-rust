@@ -60,10 +60,12 @@ impl Space {
     }
 
     /// The host's tick of a movable (`sub_140405430`), before the step:
-    /// the ocean's push and drag at its point, and its damping set again.
-    /// The water volumes of the tiles (ponds, `sub_14039FDE0`) are not
-    /// looked at: only the sea.
-    pub fn movable_tick(&mut self, body: BodyId, kind: u32, shape: Shape, damping: f32, wet: &mut Wet) {
+    /// the water's push and drag at its point, and its damping set again.
+    /// `within`: the height of the water in the closed compartment of a
+    /// vehicle its point is in, and how fast that goes there
+    /// (`sub_14039FDE0`), asked for with the point; the sea's when it is in
+    /// none.
+    pub fn movable_tick(&mut self, body: BodyId, kind: u32, shape: Shape, damping: f32, wet: &mut Wet, within: impl FnOnce([f64; 3]) -> Option<(f32, [f32; 3])>) {
         // What was pushed on it lasts one step (the library keeps a body's
         // forces until they are taken off; Bullet clears its own after
         // each step).
@@ -82,14 +84,8 @@ impl Space {
         let centre = [t.x, t.y, t.z];
         let k5 = if kind == 167 { 0.050000001f64 } else { 0.0 };
         let point = [centre[0] + k5 * rows[1][0], centre[1] + k5 * rows[1][1], centre[2] + k5 * rows[1][2]];
-        let sea = match self.sea() {
-            Some(ocean) => {
-                let w = ocean.water(point);
-                (w.height, w.velocity)
-            }
-            None => (0.0, [0.0; 3]),
-        };
-        let soak = movable::water(kind, shape.size, shape.mass, damping, rows, centre, velocity, sea, wet);
+        let water = within(point).or_else(|| self.sea().map(|ocean| ocean.water(point)).map(|w| (w.height, w.velocity))).unwrap_or_default();
+        let soak = movable::water(kind, shape.size, shape.mass, damping, rows, centre, velocity, water, wet);
         if let Some((force, at)) = soak.force {
             let at = [centre[0] + at[0], centre[1] + at[1], centre[2] + at[2]];
             self.push(body, force.map(f64::from), at, super::Wake::Always);

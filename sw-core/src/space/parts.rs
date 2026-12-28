@@ -225,6 +225,28 @@ impl Space {
         Some(RopeId(self.ropes.len() as u32 - 1))
     }
 
+    /// A soft rope held at more than its two ends, as a fishing line is
+    /// (`sub_14047C830` of v1.15.33): `held` has the node, the body and the
+    /// point of each hold, the first and the last those of the rope's ends.
+    /// Under Bullet only.
+    pub fn add_soft_line(&mut self, held: &[(u32, BodyId, [f64; 3])], res: u32, mass: f64, length: f64) -> Option<RopeId> {
+        let (first, last) = (held.first()?, held.last()?);
+        let line = [self.world_point(first.1, first.2)?, self.world_point(last.1, last.2)?];
+        if !self.bullet_add_line(self.ropes.len() as u32, held, line, res, mass, length) {
+            return None;
+        }
+        self.ropes.push(Some(SoftRope { ends: [first.1, last.1], anchors: [first.2, last.2], nodes: res + 2, bullet: true, joint: None }));
+        Some(RopeId(self.ropes.len() as u32 - 1))
+    }
+
+    /// How fast one node of a rope goes from now on
+    /// (`event_set_object_rope_node_velocity`). Nothing under rapier.
+    pub fn set_soft_rope_velocity(&mut self, rope: RopeId, node: u32, velocity: [f64; 3]) {
+        if self.ropes.get(rope.0 as usize).is_some_and(|r| r.is_some_and(|r| r.bullet)) {
+            self.bullet_rope_velocity(rope.0, node, velocity);
+        }
+    }
+
     /// Every link of a rope `length / links` long, from the next step
     /// (`event_set_object_rope_rest_length`, `sub_1400F8A80`).
     pub fn set_soft_rope_length(&mut self, rope: RopeId, length: f64) {

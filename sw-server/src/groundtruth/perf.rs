@@ -12,7 +12,8 @@
 //! `SW_BENCH_TICKS` (default 900) ticks per run, `SW_BENCH_REPEAT` (3)
 //! runs, of which each phase's least is told (other programs share the
 //! machine); `SW_BENCH_ONLY` keeps the recordings whose name holds it;
-//! `SW_BENCH_ALONE=0` runs only all of them together.
+//! `SW_BENCH_ALONE=0` runs only all of them together; `SW_BENCH_GUARD=1`
+//! with `--lua-guard`, as a live server runs.
 
 use super::*;
 use std::time::{Duration, Instant};
@@ -113,7 +114,7 @@ fn run(truths: &[&Truth], rom: &Path, beside: &Path, ticks: u32, timed: bool) ->
                             logic.press(*voxel, [0.0; 3], *pressed, false);
                         }
                         Input::Buttons { words, .. } => g.block.buttons = *words,
-                        Input::Away(_) | Input::Weather(_) => {}
+                        Input::Away(_) | Input::Weather(_) | Input::Axes { .. } => {}
                     }
                 }
                 g.next += 1;
@@ -243,6 +244,10 @@ fn tick_cost_by_phase() {
     let number = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (ticks, repeat) = (number("SW_BENCH_TICKS", 900), number("SW_BENCH_REPEAT", 3));
     let only = std::env::var("SW_BENCH_ONLY").unwrap_or_default();
+    if number("SW_BENCH_GUARD", 0) == 1 {
+        sw_script::TIME_LIMIT_MS.store(50, std::sync::atomic::Ordering::Relaxed);
+        sw_core::chip::LUA_GUARD.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let truths: Vec<Truth> = truth_files(&folder)
         .iter()
         .filter_map(|file| parse(&std::fs::read_to_string(file).ok()?).ok())

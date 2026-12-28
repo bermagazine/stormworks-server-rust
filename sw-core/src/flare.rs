@@ -62,6 +62,17 @@ impl Burn {
         Burn { state, parachute, fuse, burn, stays: STAYS }
     }
 
+    /// How much it smokes this tick, before [`Burn::tick`]: what its effect
+    /// has at `+148` (`sub_14026A9D0`), by which it warms the place around
+    /// it.
+    pub fn smoke(&self) -> f32 {
+        match self.state {
+            FUSE => 0.0099999998,
+            BURNS => (self.burn * 0.5).min(1.0),
+            _ => 0.0,
+        }
+    }
+
     /// One tick at the height `y` in the wind `wind`.
     pub fn tick(&mut self, y: f64, wind: [f32; 3]) -> Drift {
         let thick = air(y);

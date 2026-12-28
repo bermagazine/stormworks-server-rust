@@ -14,7 +14,7 @@ use sw_core::worldgen::StaticVehicle;
 use sw_script::addon::TileInventory;
 
 use sw_proto::object::Body;
-use sw_proto::world::{GameSettings, MapTile};
+use sw_proto::world::{AddVehicle, GameSettings, MapTile};
 use sw_proto::{
     EncodeError, Event, Message, Object, Pool, PoolItem, Reader, ServerHandshake, SetVehicleData, Transform,
 };
@@ -24,6 +24,26 @@ use crate::vehicle::{Definition, Vehicle};
 
 /// The first record made by sub_14047FD00 for a tile.
 const INITIAL_TILE_INVENTORY: TileInventory = TileInventory { coal: 100, uranium: 0, diesel: 500.0, jet: 200.0, solid: 0 };
+
+/// What the row of a tile's stock fell short of in a first fill
+/// ([`World::fill_from_tile_stock`]); diesel and jet fuel are one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Short {
+    pub fuel: bool,
+    pub coal: bool,
+    pub uranium: bool,
+    pub solid: bool,
+}
+
+/// Whether a recorded vehicle that is no player's is a tile's own
+/// (`sub_1404D0840` of v1.15.33): static (`V+210`) and not drawn
+/// (`V+211`), as every bed is. An addon's component (`sub_1405F84D0`,
+/// `sub_14052C080`) leaves `V+211` as made, 1, be its document a structure
+/// or not. (The one tile vehicle that is drawn, `fuel_store_1` of
+/// `island_3`, is on no tile the game lays out.)
+fn a_tiles(is_static: bool, drawn: bool) -> bool {
+    is_static && !drawn
+}
 
 fn inventory_from_item(item: &PoolItem) -> Option<((i32, i32), TileInventory)> {
     if item.type_id != 169 {
@@ -105,6 +125,30 @@ pub struct World {
     researched: Vec<String>,
     /// See [`World::forest_fires`].
     forest_fires: Vec<sw_core::forest::ForestFire>,
+    /// See [`World::tile_index`].
+    tile_index: TileIndexOnce,
+}
+
+/// The tiles of a world, for what asks for them by place or by name again
+/// and again: a stock mission's search asks thousands of times in a tick.
+#[derive(Debug, Clone, Default)]
+pub struct TileIndex {
+    /// Place in the grid and file, in the order of the world's events.
+    pub list: Vec<(i32, i32, String)>,
+    /// Where in the list each place is (the first of it).
+    pub at: HashMap<(i32, i32), usize>,
+    /// The places whose tile has a file.
+    pub named: sw_core::hash::HashSet<(i32, i32)>,
+}
+
+/// Made when it is first asked for; no part of what a world is.
+#[derive(Debug, Clone, Default)]
+struct TileIndexOnce(std::sync::OnceLock<TileIndex>);
+
+impl PartialEq for TileIndexOnce {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The vehicles and objects of the recorded world.
@@ -156,7 +200,8 @@ impl World {
         };
         let Pool::Items(items) = &update.events else {
             return Err(format!(
-                "the recorded world has an event of a type that is not ported among its {} events",
+                "the recorded world has an event of a type that is not ported ({}) among its {} events",
+                update.events.unread_type().map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
                 update.events.len()
             ));
         };
@@ -298,6 +343,7 @@ impl World {
             tile_vehicles: HashMap::default(),
             researched: Vec::new(),
             forest_fires: Vec::new(),
+            tile_index: Default::default(),
         })
     }
 
@@ -340,6 +386,7 @@ impl World {
             tile_vehicles,
             researched: Vec::new(),
             forest_fires: Vec::new(),
+            tile_index: Default::default(),
         }
     }
 
@@ -478,31 +525,42 @@ impl World {
     pub fn spawn_group(&mut self, name: &str, definitions: Vec<Definition>, transform: Transform) -> Vec<u32> {
         self.group_counter += 1;
         let mut ids = Vec::with_capacity(definitions.len());
-        for mut definition in definitions {
+        for definition in definitions {
             self.vehicle_counter += 1;
-            let logic = definition.logic.take();
-            let state = definition.state.take().map(|layout| crate::vehicle::VehicleState::new(layout, logic.as_ref()));
-            self.spawned.push(Vehicle {
-                logic,
-                state,
-                id: self.vehicle_counter,
-                group_id: self.group_counter,
-                first_spawn: true,
-                transform,
-                definition,
-                name: name.to_owned(),
-                custom_tooltip: Vec::new(),
-                circles: None,
-                workbench: None,
-                poses: Vec::new(),
-                streamed: Default::default(),
-                record: crate::vehicle::Record::default(),
-                told: Default::default(),
-                last_poses: None,
-            });
+            self.spawned.push(Vehicle::new(self.vehicle_counter, self.group_counter, name, definition, transform));
             ids.push(self.vehicle_counter);
         }
         ids
+    }
+
+    /// Puts a record back under the id and the group it has, not loaded: a
+    /// save's or the recorded world's. The counters go on past both.
+    pub(crate) fn put_record(&mut self, vehicle: Vehicle) {
+        self.vehicle_counter = self.vehicle_counter.max(vehicle.id);
+        self.group_counter = self.group_counter.max(vehicle.group_id);
+        let place = self.unloaded.partition_point(|v| v.id < vehicle.id);
+        self.unloaded.insert(place, vehicle);
+    }
+
+    /// The last vehicle id, the last group id and the next object id given
+    /// out (the original's save has the counters too).
+    pub(crate) fn counters(&self) -> (u32, u32, i32) {
+        (self.vehicle_counter, self.group_counter, self.next_object_id)
+    }
+
+    /// The same as a save had them: never back.
+    pub(crate) fn set_counters(&mut self, (vehicle, group, object): (u32, u32, i32)) {
+        self.vehicle_counter = self.vehicle_counter.max(vehicle);
+        self.group_counter = self.group_counter.max(group);
+        self.next_object_id = self.next_object_id.max(object);
+    }
+
+    /// The objects of the world are these, as a save had them, and none of
+    /// those it was made or recorded with.
+    pub(crate) fn set_objects(&mut self, objects: Vec<Object>) {
+        self.objects = objects;
+        self.contents.events.retain(|item| !matches!(item.type_id, 77 | 80));
+        self.contents.objects = 0;
     }
 
     /// The spawned vehicles of the group `vehicle_id` is in, in the order
@@ -557,6 +615,121 @@ impl World {
         let vehicle = self.unloaded.remove(at);
         self.spawned.push(vehicle);
         self.spawned.last_mut()
+    }
+
+    /// The recorded world's vehicles that are only what clients are told of
+    /// them, each as it was added.
+    fn recorded_vehicles(&self) -> impl Iterator<Item = AddVehicle> + '_ {
+        self.contents.events.iter().filter(|item| item.type_id == 43).filter_map(|item| match Event::decode_body(43, &mut Reader::new(&item.body)) {
+            Some(Event::AddVehicle(added)) => Some(added),
+            _ => None,
+        })
+    }
+
+    /// Their ids.
+    pub fn ghosts(&self) -> Vec<u32> {
+        self.recorded_vehicles().map(|v| v.vehicle_id).collect()
+    }
+
+    /// Of the recorded vehicles that are only told of, those not among
+    /// `kept` go (a save has what became of them).
+    pub(crate) fn keep_ghosts(&mut self, kept: &[u32]) {
+        self.forget_recorded(|id| !kept.contains(&id));
+    }
+
+    /// Takes the recorded vehicles that `gone` names out of what clients
+    /// are told of, the map's list included.
+    fn forget_recorded(&mut self, gone: impl Fn(u32) -> bool) {
+        let id_of = |item: &PoolItem| item.body.get(..4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+        let vehicles = &mut self.contents.vehicles;
+        self.contents.events.retain(|item| {
+            let ours = item.type_id == 43 && matches!(Event::decode_body(43, &mut Reader::new(&item.body)), Some(Event::AddVehicle(v)) if gone(v.vehicle_id));
+            *vehicles -= usize::from(ours);
+            !ours
+        });
+        self.contents.motions.retain(|m| !gone(m.vehicle_id));
+        self.contents.vehicle_data.retain(|id, _| !gone(*id));
+        self.contents.vehicle_states.retain(|id, _| !gone(*id));
+        self.slots.retain(|slot| !matches!(slot, Slot::Recorded(item) if item.type_id == 55 && id_of(item).is_some_and(&gone)));
+    }
+
+    /// Makes the recorded world's vehicles vehicles of this server: records
+    /// under their recorded ids, where they stood, which the streamer loads
+    /// and addons and players use like any other. One whose document the
+    /// recording does not have (its client never asked), or that does not
+    /// read as one vehicle with a weight, stays what clients are told of
+    /// it. They start with the state of their document, not the recorded
+    /// one. How many there are now, and what is worth a line in the log.
+    pub fn adopt_recorded(&mut self, catalog: &mut sw_core::definition::Catalog) -> (usize, Vec<String>) {
+        let mut notes = Vec::new();
+        let mut adopted = Vec::new();
+        for added in self.recorded_vehicles().collect::<Vec<_>>() {
+            let Some(data) = self.contents.vehicle_data.get(&added.vehicle_id).filter(|d| d.bins.is_empty()) else { continue };
+            let Some(text) = sw_proto::pack::unpack(&data.definition).and_then(|t| String::from_utf8(t).ok()) else { continue };
+            let mut read = match Definition::cut_fixed(&text, Some(added.is_static), Some(&mut *catalog), &mut Default::default()) {
+                Ok(read) => read,
+                Err(reason) => {
+                    notes.push(format!("the recorded vehicle {} stays as told: {reason}", added.vehicle_id));
+                    continue;
+                }
+            };
+            if read.len() != 1 || read[0].unweighed.is_some() {
+                notes.push(format!("the recorded vehicle {} stays as told: it is {} vehicle(s) here", added.vehicle_id, read.len()));
+                continue;
+            }
+            let mut definition = read.remove(0).shared();
+            definition.structure = added.structure;
+            // The map code tells a mission's (2) from another's (1); one
+            // off the map is an addon's component's when it is nobody else's.
+            let mission = match added.map_code {
+                0 => !data.player_created && !a_tiles(added.is_static, added.is_render_vehicle),
+                code => code == 2,
+            };
+            let mut vehicle = Vehicle::new(added.vehicle_id, added.group_id, "recorded", definition, Transform::default());
+            vehicle.record = crate::vehicle::Record {
+                on_map: added.map_code != 0,
+                player_created: data.player_created,
+                editable: added.is_editable,
+                invulnerable: added.is_invulnerable,
+                mission,
+                render: added.is_render_vehicle,
+                ..Default::default()
+            };
+            vehicle.custom_tooltip = added.custom_tooltip;
+            vehicle.first_spawn = false;
+            // `add_vehicle` has the place of its first body, which it was
+            // loaded with.
+            vehicle.streamed.placed = true;
+            vehicle.streamed.recorded = true;
+            vehicle.put(added.transform);
+            adopted.push(vehicle);
+        }
+        let ids: sw_core::hash::HashSet<u32> = adopted.iter().map(|v| v.id).collect();
+        self.forget_recorded(|id| ids.contains(&id));
+        adopted.into_iter().for_each(|v| self.put_record(v));
+        (ids.len(), notes)
+    }
+
+    /// Takes out what addons had made in the recorded world, for addons
+    /// that make it anew: the vehicles that are neither a player's nor a
+    /// tile's own ([`a_tiles`]), and the objects marked a mission's. How
+    /// many of each went.
+    pub(crate) fn drop_addon_made(&mut self) -> (usize, usize) {
+        let player = |added: &AddVehicle| match self.contents.vehicle_data.get(&added.vehicle_id) {
+            Some(data) => data.player_created,
+            None => !added.edit_grid_id.is_empty(),
+        };
+        let told: Vec<u32> = self.recorded_vehicles().filter(|v| !a_tiles(v.is_static, v.is_render_vehicle) && !player(v)).map(|v| v.vehicle_id).collect();
+        self.forget_recorded(|id| told.contains(&id));
+        let before = self.unloaded.len() + self.spawned.len();
+        for vehicles in [&mut self.unloaded, &mut self.spawned] {
+            vehicles.retain(|v| !v.streamed.recorded || v.record.player_created || a_tiles(v.definition.is_static, v.record.render));
+        }
+        let objects: Vec<u32> = self.recorded_objects().into_iter().filter(|(o, _)| o.is_mission).map(|(o, _)| o.id as u32).collect();
+        for id in &objects {
+            self.take_object(*id, |_| true);
+        }
+        (told.len() + before - self.unloaded.len() - self.spawned.len(), objects.len())
     }
 
     /// Notes that a spawned vehicle came from a workbench.
@@ -622,33 +795,32 @@ impl World {
     /// hopper and duct, fuel rod, diesel or jet-fuel spawner and type-8
     /// tank and solid rocket takes what it would take without the gate, but
     /// no more than the row of `tile` holds (`sub_14047FD00`, which makes
-    /// the row on its first lookup), and the row is drawn down. Returns
-    /// whether any part was short, and event 169 for the row when it
-    /// changed.
-    pub fn fill_from_tile_stock(&mut self, vehicle_id: u32, tile: (i32, i32)) -> (bool, Option<PoolItem>) {
+    /// the row on its first lookup), and the row is drawn down, which
+    /// nobody is told (event 169 is only sent at the spawn request, by
+    /// `server.setTileInventory` and to who joins: `sub_1401AF1B0` of
+    /// v1.15.33 has no other caller). Returns what fell short.
+    pub fn fill_from_tile_stock(&mut self, vehicle_id: u32, tile: (i32, i32)) -> Short {
+        let mut short = Short::default();
         if !self.record(vehicle_id).is_some_and(|vehicle| vehicle.logic.is_some()) {
-            return (false, None);
+            return short;
         }
-        let before = self.tile_inventory(tile);
-        let mut row = before;
+        let mut row = self.tile_inventory(tile);
         let vehicle = self.record_mut(vehicle_id).expect("looked up above");
         let (logic, state) = (&mut vehicle.logic, &mut vehicle.state);
         let block = state.as_mut().map(|state| state.block_mut());
-        let mut short = false;
         if let Some(logic) = logic.as_mut() {
-            short |= logic.fill_resources_from(&mut row.coal, &mut row.uranium);
+            [short.coal, short.uranium] = logic.fill_resources_from(&mut row.coal, &mut row.uranium);
             let mut fuel = [row.diesel, row.jet];
-            short |= logic.drive_mut().fluids.initialize_air(block, Some(&mut fuel));
+            short.fuel = logic.drive_mut().fluids.initialize_air(block, Some(&mut fuel));
             [row.diesel, row.jet] = fuel;
             for island in &mut logic.drive_mut().islands {
                 let (left, missing) = island.fill_from_store(row.solid);
                 row.solid = left;
-                short |= missing;
+                short.solid |= missing;
             }
         }
         self.tile_inventory.insert(tile, row);
-        let item = (row != before).then(|| Self::tile_inventory_item(tile, row));
-        (short, item)
+        short
     }
 
     /// Gets a tile's row, lazily making the original's initial stock.
@@ -661,8 +833,9 @@ impl World {
         self.tile_inventory.insert(tile, inventory);
     }
 
-    /// Adds recovered vehicle contents and returns event 169's row.
-    pub fn return_tile_inventory(&mut self, tile: (i32, i32), delta: TileInventory) -> PoolItem {
+    /// Adds recovered vehicle contents; nobody is told, as of a fill
+    /// ([`World::fill_from_tile_stock`]).
+    pub fn return_tile_inventory(&mut self, tile: (i32, i32), delta: TileInventory) {
         let mut inventory = self.tile_inventory(tile);
         inventory.coal = inventory.coal.wrapping_add(delta.coal);
         inventory.uranium = inventory.uranium.wrapping_add(delta.uranium);
@@ -670,7 +843,6 @@ impl World {
         inventory.jet += delta.jet;
         inventory.solid = inventory.solid.wrapping_add(delta.solid);
         self.set_tile_inventory(tile, inventory);
-        Self::tile_inventory_item(tile, inventory)
     }
 
     /// Event 169 (`update_workbench_inventory`): key, coal, uranium,
@@ -733,9 +905,28 @@ impl World {
             .collect()
     }
 
-    /// The tiles of the recorded world: place in the grid and file. Asked
-    /// for at many a script's call: only the tiles' events are read.
+    /// The tiles of the world: place in the grid and file. Their events are
+    /// read once: a world's tiles are there from its beginning, only whose
+    /// they are changes.
+    pub fn tile_index(&self) -> &TileIndex {
+        self.tile_index.0.get_or_init(|| {
+            let mut index = TileIndex { list: self.read_tiles(), ..TileIndex::default() };
+            for (k, (x, z, name)) in index.list.iter().enumerate() {
+                index.at.entry((*x, *z)).or_insert(k);
+                if !name.is_empty() {
+                    index.named.insert((*x, *z));
+                }
+            }
+            index
+        })
+    }
+
+    /// The list of [`World::tile_index`].
     pub fn tiles(&self) -> Vec<(i32, i32, String)> {
+        self.tile_index().list.clone()
+    }
+
+    fn read_tiles(&self) -> Vec<(i32, i32, String)> {
         self.slots
             .iter()
             .filter_map(|slot| match slot {
@@ -1094,13 +1285,16 @@ impl World {
     /// island records sent in event 67. These are the same records kept at
     /// world+136 by sub_1404FA090; tile XMLs are not used to rebuild them.
     pub fn sea_floor_height_at(&self, x: f64, z: f64) -> Option<f32> {
+        Some(sw_core::ground::sea_floor::height_at(&self.sea_floor_islands()?, x, z))
+    }
+
+    /// The tiles that are islands, each with its floor.
+    pub fn sea_floor_islands(&self) -> Option<Vec<sw_core::ground::sea_floor::Island>> {
         let body = self.recorded(67)?;
         let Event::InitialiseIslandPositions { islands } = Event::decode_body(67, &mut Reader::new(body))? else {
             return None;
         };
-        let islands: Vec<sw_core::ground::sea_floor::Island> =
-            islands.into_iter().map(|island| (island.x, island.y, island.float_10)).collect();
-        Some(sw_core::ground::sea_floor::height_at(&islands, x, z))
+        Some(islands.into_iter().map(|island| (island.x, island.y, island.float_10)).collect())
     }
 
     /// The research under way as joining clients are told it (event 125,
@@ -1356,6 +1550,7 @@ pub(crate) mod tests {
     /// For tests elsewhere: puts an event into the recorded world.
     pub(crate) fn add_recorded(world: &mut World, item: PoolItem) {
         world.slots.push(Slot::Recorded(item));
+        world.tile_index = Default::default();
     }
 
     #[test]
@@ -1549,6 +1744,54 @@ pub(crate) mod tests {
         assert!(world.vehicle_state(8, 1000, 1).is_empty());
     }
 
+    /// The recorded vehicles whose documents the recording has become this
+    /// server's own; what addons had made goes when they make it anew.
+    #[test]
+    fn recorded_vehicles_become_vehicles_of_this_server() {
+        let mut world = sample();
+        let mut catalog = crate::session::tests::driving();
+        let text = crate::session::tests::built(&[("01_block", 0, "", [0, 0, 0], "")], &[]);
+        // A tile's, a player's, an addon's, another tile's; one without its
+        // document; an addon's that is a structure (a lift), off the map.
+        let told = [(7, false, true, false), (8, true, false, true), (9, false, false, true), (10, false, true, false), (11, false, false, true), (12, false, true, true)];
+        for (id, player_created, fixed, drawn) in told {
+            let added = AddVehicle {
+                transform: Transform { pos: [f64::from(id), 0.0, 0.0], ..Transform::default() },
+                vehicle_id: id,
+                group_id: id + 20,
+                is_static: fixed,
+                structure: fixed,
+                is_render_vehicle: drawn,
+                map_code: [1, 2, 0][usize::from(id == 9) + 2 * usize::from(id == 12)],
+                ..AddVehicle::default()
+            };
+            world.contents.events.push(Event::AddVehicle(added).to_item().unwrap());
+            world.contents.vehicles += 1;
+            if id != 11 {
+                let data = SetVehicleData { vehicle_id: id, definition: sw_proto::pack::pack(text.as_bytes()), player_created, ..SetVehicleData::default() };
+                world.contents.vehicle_data.insert(id, data);
+            }
+        }
+        assert_eq!(world.adopt_recorded(&mut catalog), (5, Vec::new()));
+        assert_eq!(world.ghosts(), [11]);
+        let there = |world: &World| world.records().map(|v| (v.id, v.group_id, v.record.player_created, v.definition.structure)).collect::<Vec<_>>();
+        assert_eq!(there(&world), [(7, 27, false, true), (8, 28, true, false), (9, 29, false, false), (10, 30, false, true), (12, 32, false, true)]);
+        assert_eq!(world.records().map(|v| v.record.mission).collect::<Vec<_>>(), [false, false, true, false, true]);
+        assert_eq!(world.unloaded()[2].frame().pos, [9.0, 0.0, 0.0]);
+        assert!(world.unloaded()[0].record.on_map);
+
+        // The addons start anew: what was theirs goes, their object too.
+        for (id, is_mission) in [(50, true), (51, false)] {
+            let object = Object { is_mission, ..Object::new(id, Body::Other(9), sw_proto::object::translation([0.0; 3])) };
+            world.contents.events.push(Event::AddObject { object_id: id as u32, data: object.encode().unwrap() }.to_item().unwrap());
+            world.contents.objects += 1;
+        }
+        assert_eq!(world.drop_addon_made(), (3, 1), "the lift would stand twice");
+        assert_eq!(there(&world).iter().map(|v| v.0).collect::<Vec<_>>(), [7, 8, 10]);
+        assert_eq!(world.recorded_objects().iter().map(|(o, _)| o.id).collect::<Vec<_>>(), [51]);
+        assert!(world.ghosts().is_empty());
+    }
+
     #[test]
     fn vehicles_the_server_spawns_are_numbered_on_from_the_recorded_ones() {
         use crate::vehicle::tests::SMALL;
@@ -1727,7 +1970,8 @@ pub(crate) mod tests {
         let mut world = sample();
         let tile = (-3, 4);
         let delta = TileInventory { coal: 2, uranium: 3, diesel: 1.25, jet: 2.5, solid: 4 };
-        let update = world.return_tile_inventory(tile, delta);
+        world.return_tile_inventory(tile, delta);
+        let update = World::tile_inventory_item(tile, world.tile_inventory(tile));
         let key = u64::from(tile.0 as u32) | (u64::from(tile.1 as u32) << 32);
         assert_eq!(update.type_id, 169);
         assert_eq!(update.body.len(), 28);

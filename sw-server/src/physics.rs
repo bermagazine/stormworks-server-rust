@@ -39,12 +39,18 @@ use sw_core::space::{BodyId, GroundPiece, JointId, Space};
 use sw_core::logic::sensor::SonarSource;
 use sw_proto::Event;
 
-use crate::sensing::{Board, Looking};
+use crate::sensing::{Board, Looking, SonarBody, BOXES, CAPSULES, COMPOUNDS};
 
+pub(crate) mod angling;
+mod animals;
 pub(crate) mod bombs;
+mod by_id;
 mod carrying;
 mod characters;
+mod creatures;
 mod movables;
+mod rooms;
+pub(crate) use animals::Struck;
 pub(crate) use characters::{extinguisher, Place as CharacterPlace};
 pub(crate) use movables::{has_movable, read_movable_blob};
 pub(crate) use characters::Live as CharacterLive;
@@ -58,9 +64,12 @@ mod late;
 mod crossing;
 mod damage;
 mod docks;
+mod driver;
+mod fishes;
 mod magall;
 mod pads;
 mod parts;
+mod pictures;
 mod welds;
 mod rails;
 mod ropes;
@@ -74,6 +83,7 @@ pub mod oil_rig;
 pub(crate) use damage::{pair_contacts, Met, VehicleHit};
 pub use vacuum::LoosePiece;
 mod weapons;
+pub(crate) mod volcano;
 #[cfg(test)]
 pub(crate) mod struck;
 #[cfg(test)]
@@ -254,6 +264,18 @@ pub struct Physics {
     characters: characters::Characters,
     /// The host's loose objects' bodies (`movables`).
     movables: movables::Movables,
+    /// The animals of the sea near a player.
+    pub(crate) animals: by_id::ById<animals::Beast>,
+    /// The land animals near a player.
+    pub(crate) creatures: by_id::ById<creatures::Walker>,
+    /// The bones of the creatures' models read so far, by file.
+    creature_bones: std::collections::HashMap<&'static str, Option<std::sync::Arc<sw_core::skeleton::Skeleton>>>,
+    /// What was heard this tick of the characters: where, and how far.
+    pub(crate) heard: Vec<([f64; 3], f32)>,
+    /// The bodies of the world's fish, by the fish's id.
+    pub(crate) fishes: HashMap<u32, BodyId>,
+    /// The lines of the fishing rods in hands ([`angling`]).
+    lines: Vec<angling::Line>,
     /// The trees in the world (`trees`).
     trees: trees::Trees,
     /// What the characters' hands hold (`carrying`).
@@ -264,42 +286,53 @@ pub struct Physics {
 }
 
 /// The original's automatic `physics_timestep` (`physics_overview.md` 1.4,
-/// the end of the tick): Bullet's rate, 180, 120 or 60 sub-steps a second,
-/// looked at again every 900 ticks by how long the ticks waited for the
-/// physics on average. The value it starts with was not read; 180 is what
-/// the step task's own field is made with (`bullet_solver.md` B.1).
+/// the end of the tick, `sub_1405BF0C0`): Bullet's rate, 180, 120 or 60
+/// sub-steps a second, looked at again every 900 ticks by how long the last
+/// 120 ticks waited for the physics on average. It starts with 180 and is
+/// first looked at after 1800 ticks (`+3232`, `+3236` of the scene, made by
+/// `sub_1405BE590`).
 #[derive(Debug, Clone, Copy)]
 struct Pace {
     rate: u32,
-    /// Milliseconds waited since the rate was last looked at, and in how
-    /// many ticks.
-    waited: f64,
-    ticks: u32,
+    /// Milliseconds the last ticks waited (`+3208`), and the place of the
+    /// next.
+    waits: [f64; PACE_WAITS],
+    next: usize,
+    /// Ticks until the rate is looked at again (`+3236`).
+    left: u32,
     /// A fixed `physics_timestep` from the config (60, 120 or 180): the
     /// rate is never looked at again (`physics_overview.md` 1.4).
     fixed: bool,
 }
 
-/// How many ticks the mean wait is taken over, the mean (ms) above which
-/// the rate goes down a step and the one below which it goes up.
+/// How many ticks until the rate is first looked at, and from one look to
+/// the next; how many waits the mean is taken over; the mean (ms) above
+/// which the rate goes down a step and the one below which it goes up.
+const PACE_FIRST: u32 = 1800;
 const PACE_TICKS: u32 = 900;
+const PACE_WAITS: usize = 120;
 const PACE_SLOW: f64 = 1.0;
 const PACE_QUICK: f64 = 0.5;
 
 impl Pace {
+    fn new(rate: u32, fixed: bool) -> Pace {
+        Pace { rate, waits: [0.0; PACE_WAITS], next: 0, left: PACE_FIRST, fixed }
+    }
+
     /// One more tick, which waited `waited` ms; the new rate when it
     /// changes.
     fn tick(&mut self, waited: f64) -> Option<(u32, f64)> {
         if self.fixed {
             return None;
         }
-        self.waited += waited;
-        self.ticks += 1;
-        if self.ticks < PACE_TICKS {
+        self.waits[self.next] = waited;
+        self.next = (self.next + 1) % PACE_WAITS;
+        self.left -= 1;
+        if self.left > 0 {
             return None;
         }
-        let mean = self.waited / f64::from(self.ticks);
-        (self.waited, self.ticks) = (0.0, 0);
+        self.left = PACE_TICKS;
+        let mean = self.waits.iter().sum::<f64>() / PACE_WAITS as f64;
         let rate = match self.rate {
             180 if mean > PACE_SLOW => 120,
             120 if mean > PACE_SLOW => 60,
@@ -322,26 +355,30 @@ mod pace_tests {
     /// A fixed `physics_timestep` keeps its rate whatever the ticks wait.
     #[test]
     fn a_fixed_rate_never_changes() {
-        let mut pace = Pace { rate: 120, waited: 0.0, ticks: 0, fixed: true };
-        for _ in 0..(3 * PACE_TICKS) {
+        let mut pace = Pace::new(120, true);
+        for _ in 0..(3 * PACE_FIRST) {
             assert!(pace.tick(5.0).is_none());
         }
         assert_eq!(pace.rate, 120);
     }
 
-    /// The rate steps down while the ticks wait, one step each 900 ticks,
-    /// and up again when they do not; between the two bounds it stays.
+    /// The rate steps down while the ticks wait, first after 1800 ticks,
+    /// then one step each 900, and up again when they do not; between the
+    /// two bounds it stays. Only the last 120 ticks count.
     #[test]
     fn the_rate_follows_the_wait_as_the_originals_automatic_one() {
-        let mut pace = Pace { rate: 180, waited: 0.0, ticks: 0, fixed: false };
+        let mut pace = Pace::new(180, false);
         let mut run = |pace: &mut Pace, waited: f64| (0..PACE_TICKS).filter_map(|_| pace.tick(waited)).map(|(rate, _)| rate).collect::<Vec<_>>();
-        assert_eq!(run(&mut pace, 0.0), Vec::<u32>::new());
+        assert_eq!(run(&mut pace, 3.0), Vec::<u32>::new());
         assert_eq!(run(&mut pace, 3.0), vec![120]);
         assert_eq!(run(&mut pace, 3.0), vec![60]);
         assert_eq!(run(&mut pace, 3.0), Vec::<u32>::new());
         assert_eq!(run(&mut pace, 0.7), Vec::<u32>::new());
         assert_eq!(run(&mut pace, 0.1), vec![120]);
         assert_eq!(run(&mut pace, 0.1), vec![180]);
+        for n in 0..PACE_TICKS {
+            assert!(pace.tick(if n < PACE_TICKS - PACE_WAITS as u32 { 50.0 } else { 0.7 }).is_none());
+        }
     }
 }
 
@@ -351,13 +388,13 @@ impl std::fmt::Debug for Physics {
     }
 }
 
-/// Class-16 and class-57 step A (`sub_1402D74D0`, `sub_1402D22E0`):
-/// multiply the component's
-/// voxel place by 0.25 (already in `voxel`), subtract the piece's local
-/// origin as f32, then transform it through the piece's double pose.
+/// A component's step A (`sub_1403264D0` and its like): multiply the
+/// component's voxel place by 0.25 (already in `voxel`), subtract the
+/// piece's local origin as f32, then transform it through the piece's
+/// double pose.
 /// Keep the source's distinct term order for x versus y and z.
-fn acoustic_source(voxel: [f32; 3], origin: [f64; 3], centre: [f64; 3], rotation: [f64; 4], strength: f32) -> SonarSource {
-    let v = [0, 1, 2].map(|i| f64::from(voxel[i] - origin[i] as f32));
+fn acoustic_source(voxel: [f64; 3], origin: [f64; 3], centre: [f64; 3], rotation: [f64; 4], strength: f32) -> SonarSource {
+    let v = [0, 1, 2].map(|i| voxel[i] - f64::from(origin[i] as f32));
     let [x, y, z, w] = rotation;
     let xx = 1.0 - 2.0 * (y * y + z * z);
     let xy = 2.0 * (x * y + z * w);
@@ -532,7 +569,7 @@ impl Physics {
             logic_pairs: Default::default(),
             rigs: oil_rig::Rigs::default(),
             oil: sw_core::oil::Oil::default(),
-            pace: Pace { rate: sw_core::space::backend::bullet_rate(), waited: 0.0, ticks: 0, fixed: false },
+            pace: Pace::new(sw_core::space::backend::bullet_rate(), false),
             ground_pieces: HashMap::default(),
             new_ground: Vec::new(),
             ahead: None,
@@ -541,6 +578,12 @@ impl Physics {
             ropes: ropes::Ropes::default(),
             characters: characters::Characters::default(),
             movables: movables::Movables::default(),
+            animals: by_id::ById::default(),
+            creatures: by_id::ById::default(),
+            creature_bones: Default::default(),
+            heard: Vec::new(),
+            fishes: HashMap::default(),
+            lines: Vec::new(),
             trees: trees::Trees::default(),
             carrying: carrying::Carrying::default(),
             launched: None,
@@ -602,12 +645,12 @@ impl Physics {
     /// time, which is what the original's ticks wait for their physics
     /// task (it runs beside the tick there, within it here). Under Bullet
     /// the sub-steps follow as the original's automatic rate does: fewer
-    /// when the ticks wait more than a millisecond on average over 900 of
-    /// them, more again under half of one.
+    /// when the ticks wait more than a millisecond on average, more again
+    /// under half of one ([`Pace`]).
     /// A fixed `physics_timestep` (60, 120 or 180 sub-steps a second) from
     /// the config: Bullet takes it, and the automatic rate is off.
     pub fn fix_rate(&mut self, rate: u32) {
-        self.pace = Pace { rate, waited: 0.0, ticks: 0, fixed: true };
+        self.pace = Pace::new(rate, true);
         if self.space.stepped_by() == sw_core::space::Backend::Bullet {
             self.space.set_bullet_rate(rate);
         }
@@ -696,10 +739,19 @@ impl Physics {
         self.space.sea().map_or(sw_core::waves::WAVE_SCALE, |sea| sea.scale_at(at[0], at[2]))
     }
 
+    /// The game's data, when there is one.
+    pub fn rom(&self) -> Option<&std::path::Path> {
+        self.rom.as_deref()
+    }
+
     /// What the sensors are told of the world beyond the physics: the
     /// clock and where the players are, to be set before each tick.
     pub fn board_mut(&mut self) -> &mut Board {
         &mut self.board
+    }
+
+    pub fn board(&self) -> &Board {
+        &self.board
     }
 
     /// Gives the world the sea of a world with this seed, its waves first
@@ -1132,6 +1184,55 @@ impl Physics {
         sea_patch(&self.space, low, high)
     }
 
+    /// What this tick's sonars hear and what their pings come back from:
+    /// each only when a sonar of some vehicle is going to ask for it.
+    fn collect_for_sonars(&mut self, vehicles: &[Vehicle]) {
+        for list in &mut self.board.sonar_bodies {
+            list.clear();
+        }
+        let wants = vehicles.iter().filter_map(|v| v.logic.as_ref()).map(|l| l.sonars_want());
+        let (listens, pings) = wants.fold((false, false), |all, one| (all.0 || one.0, all.1 || one.1));
+        if listens {
+            self.collect_acoustic_sources(vehicles);
+        }
+        if pings {
+            self.collect_for_pings();
+        }
+    }
+
+    fn collect_for_pings(&mut self) {
+        let lists = &mut self.board.sonar_bodies;
+        // The vehicles' own bodies are compounds (`sub_140106DD0`), in the
+        // vehicles' order.
+        for body in &self.bodies {
+            lists[COMPOUNDS].extend(body.pieces.iter().filter(|p| !p.fixed).map(|p| SonarBody::Of(body.vehicle, p.id)));
+            body.parts.sonar_bodies(body.vehicle, lists);
+            lists[BOXES].extend(body.bogies.bodies().map(|id| SonarBody::Of(body.vehicle, id)));
+        }
+        self.movables.sonar_bodies(lists);
+        self.characters.sonar_bodies(lists);
+        for a in self.animals.iter() {
+            a.sonar_bodies(lists);
+        }
+        for c in self.creatures.iter() {
+            c.sonar_bodies(lists);
+        }
+        // (A crab is a box in the original, which only matters to which of
+        // two echoes from one way takes the other.)
+        lists[CAPSULES].extend(self.board.fish.iter().map(|&(id, at)| SonarBody::Fish(id, at)));
+    }
+
+    /// Everything a ping can come back from.
+    #[cfg(test)]
+    pub(crate) fn pinged(&mut self) -> Vec<sw_core::logic::sensor::Target> {
+        self.board.sonar_bodies.iter_mut().for_each(Vec::clear);
+        self.collect_for_pings();
+        let looking = Looking { space: &self.space, board: &self.board, own: &[], piece_of: &[], vehicle: 0, wind_seen: Default::default(), out: Default::default() };
+        let mut found = Vec::new();
+        sw_core::logic::sensor::Sensing::sonar_targets(&looking, &mut |t| found.push(*t));
+        found
+    }
+
     /// All vehicles' step A runs before any step B. The manager's list was
     /// cleared by `Board::turn`; jammer and sonar flags are those left by
     /// their previous step B (`sub_1403CE920`).
@@ -1141,11 +1242,14 @@ impl Physics {
             let Some(at) = self.body_of(next, vehicle.id) else { continue };
             next = at + 1;
             let Some(logic) = vehicle.logic.as_ref() else { continue };
-            for (body, voxel, strength) in logic.acoustic_sources() {
-                let Some(piece_index) = self.bodies[at].piece_of.get(body as usize) else { continue };
+            for noise in logic.acoustic_sources() {
+                let Some(piece_index) = self.bodies[at].piece_of.get(noise.body as usize) else { continue };
                 let Some(piece) = self.bodies[at].pieces.get(*piece_index) else { continue };
                 if let Some((centre, rotation)) = self.space.pose64(piece.id) {
-                    self.board.sonar_sources.push(acoustic_source(voxel, piece.centre, centre, rotation, strength));
+                    // UNVERIFIED for a crank group on a piece of several
+                    // bodies held stiffly: the centre is the piece's.
+                    let origin = if noise.off_centre { [0.0; 3] } else { piece.centre };
+                    self.board.sonar_sources.push(acoustic_source(noise.at, origin, centre, rotation, noise.strength));
                 }
             }
         }
@@ -1173,8 +1277,11 @@ impl Physics {
             self.sense_magalls(at, vehicle);
         }
         self.board.turn(tick);
-        self.collect_acoustic_sources(vehicles);
-        self.collect_hazards(vehicles);
+        if !self.board.wishes.is_empty() {
+            self.pass_wishes(vehicles);
+        }
+        self.collect_for_sonars(vehicles);
+        self.collect_hazards(vehicles, tick);
         // The oil rigs' parts and the world's drill rods, before the parts'
         // own ticks (`oil_rig`).
         self.rigs_before(vehicles);
@@ -1225,8 +1332,11 @@ impl Physics {
         }
         // The ropes' tick, after every vehicle's logic (`sub_140433E50`
         // from the world's tick `sub_1404F34E0`).
+        let ropes = sw_core::prof::zone(sw_core::prof::Zone::Ropes);
         let weather = &self.board.weather;
-        self.ropes.tick(vehicles, &mut self.space, &|at| weather.wind_at(at));
+        let rooms = if self.ropes.any() { self.rooms(vehicles) } else { Default::default() };
+        self.ropes.tick(vehicles, &mut self.space, &rooms, &|at| weather.wind_at(at));
+        drop(ropes);
         // The stores connections share between vehicles are paid back.
         self.settle_connections(vehicles);
         // The electric links of ropes between two vehicles, as the ropes
@@ -1258,7 +1368,8 @@ impl Physics {
         // A vehicle the world moves: not one that is fixed, nor one
         // that flies the test circle.
         let body = at.filter(|at| self.bodies[*at].moves() && vehicle.circles.is_none());
-        let look = logic.drive().is_bodily() && tick.wrapping_add(vehicle.id) % LOOK_PERIOD_TICKS == 0;
+        let look = logic.drive().is_bodily() && tick.wrapping_add(vehicle.id) % LOOK_PERIOD_TICKS == 0
+            || self.oil_reaches(vehicle, logic);
         let stir = body.is_some_and(|at| self.bodies[at].moving || look);
         let due = logic.drive_due(stir);
         let Some(full) = body.filter(|_| due) else {
@@ -1279,14 +1390,32 @@ impl Physics {
             // including fixed bodies and moving bodies at rest
             // (`sub_1403AE9C0`, before the component loop).
             // A weapon fires from where its body is, at rest too, and a
-            // nozzle sprays from there.
-            let sensed = at.filter(|_| vehicle.circles.is_none() && (logic.senses() || logic.has_weapons() || logic.drive().fluids.sprays() || !logic.drive().fluids.compartments.is_empty()));
+            // nozzle sprays from there. A fixed one's pipes open where they
+            // are.
+            let sensed = at.filter(|_| {
+                let fluids = &logic.drive().fluids;
+                vehicle.circles.is_none()
+                    && (logic.senses() || logic.has_weapons() || fluids.sprays() || !fluids.compartments.is_empty() || body.is_none() && fluids.opens_outside())
+            });
             let frames = sensed.map(|at| self.body_frames(at));
             return Some(Plan { at, full: None, frames, stir });
         };
         self.bodies[full].held = false;
         let frames = Some(self.body_frames(full));
         Some(Plan { at, full: Some(full), frames, stir })
+    }
+
+    /// Whether oil on the sea may come to the open pipes of a vehicle, which
+    /// it does at rest too.
+    pub(crate) fn oil_reaches(&self, vehicle: &Vehicle, logic: &sw_core::logic::Logic) -> bool {
+        if self.board.spill.is_empty() || !logic.drive().fluids.opens_outside() {
+            return false;
+        }
+        // Its box, and as much again for what swings on its joints.
+        let bounds = vehicle.world_bounds();
+        let reach = (0..3).map(|k| bounds.max[k] - bounds.min[k]).fold(0.0, f64::max);
+        let (low, high) = (bounds.min.map(|v| v - reach), bounds.max.map(|v| v + reach));
+        self.space.sea().is_some_and(|sea| low[1] <= sea.highest()) && self.board.spill.may_reach(low, high)
     }
 
     /// One vehicle's logic tick, which reads the world and changes only the
@@ -1398,7 +1527,8 @@ impl Physics {
         }
         let index: sw_core::hash::HashMap<u32, usize> = vehicles.iter().enumerate().map(|(i, v)| (v.id, i)).collect();
         let infinite = |id: u32| index.get(&id).and_then(|&i| vehicles[i].logic.as_ref()).is_some_and(|l| l.drive().power.infinite);
-        for (a, b) in self.connections.joined_pairs(infinite) {
+        let launching = |(id, connector): (u32, u32)| index.get(&id).and_then(|&i| vehicles[i].logic.as_ref()).is_some_and(|l| l.connector_launches(connector));
+        for (a, b) in self.connections.joined_pairs(infinite, launching) {
             if let (Some(&a), Some(&b)) = (index.get(&a), index.get(&b)) {
                 let (ra, rb) = (root(&mut up, a), root(&mut up, b));
                 // The first vehicle stays the group's name.
@@ -1489,7 +1619,8 @@ impl Physics {
         }
         let count = end - start;
         let mut results: Vec<Option<(Vec<(Vec<u16>, Event)>, crate::sensing::Left)>> = Vec::new();
-        if runs.len() <= 1 {
+        let helped = vehicles[start..end].iter().any(|v| v.logic.as_ref().is_some_and(|l| l.wants_help()));
+        if runs.len() <= 1 && !helped {
             // One run: as ever, on this thread.
             for (k, plan) in plans.iter().enumerate() {
                 let vehicle = &mut vehicles[start + k];
@@ -1505,41 +1636,32 @@ impl Physics {
             let connections = std::sync::Mutex::new(std::mem::take(&mut self.connections));
             let slots: Vec<std::sync::Mutex<Option<&mut Vehicle>>> = vehicles[start..end].iter_mut().map(|v| std::sync::Mutex::new(Some(v))).collect();
             let done: Vec<std::sync::Mutex<Option<(Vec<(Vec<u16>, Event)>, crate::sensing::Left)>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
-            let taken = std::sync::atomic::AtomicUsize::new(0);
             let world = Shared(&*self);
-            let work = || {
+            // What the zones on the other threads took, for this one's.
+            let spent: std::sync::Mutex<Vec<sw_core::prof::Spent>> = std::sync::Mutex::new(Vec::new());
+            let here = std::thread::current().id();
+            sw_core::workers::crew(threads, runs.len(), &|r| {
                 let world = &world;
-                loop {
-                    let r = taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some(&(_, from, to)) = runs.get(r) else { break };
-                    for i in from..to {
-                        let k = i - start;
-                        // Every vehicle takes its turn, one without logic
-                        // too: the turns go on only past those done.
-                        turns.run_as(k, || {
-                            let (Some(plan), Some(vehicle)) = (&plans[k], slots[k].lock().unwrap_or_else(|e| e.into_inner()).take()) else { return };
-                            let _side = sw_core::prof::zone(sw_core::prof::Zone::LogicSide);
-                            connections.lock().unwrap_or_else(|e| e.into_inner()).before_tick(vehicle);
-                            let result = world.0.vehicle_tick(vehicle, tick, plan);
-                            connections.lock().unwrap_or_else(|e| e.into_inner()).after_tick(vehicle);
-                            *done[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-                        });
-                    }
+                let (_, from, to) = runs[r];
+                for i in from..to {
+                    let k = i - start;
+                    // Every vehicle takes its turn, one without logic
+                    // too: the turns go on only past those done.
+                    turns.run_as(k, || {
+                        let (Some(plan), Some(vehicle)) = (&plans[k], slots[k].lock().unwrap_or_else(|e| e.into_inner()).take()) else { return };
+                        let _side = sw_core::prof::zone(sw_core::prof::Zone::LogicSide);
+                        connections.lock().unwrap_or_else(|e| e.into_inner()).before_tick(vehicle);
+                        let result = world.0.vehicle_tick(vehicle, tick, plan);
+                        connections.lock().unwrap_or_else(|e| e.into_inner()).after_tick(vehicle);
+                        *done[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                    });
                 }
-            };
-            let spent: Vec<Vec<(std::time::Duration, u64)>> = std::thread::scope(|scope| {
-                let helpers: Vec<_> = (1..threads.min(runs.len()))
-                    .map(|_| {
-                        scope.spawn(|| {
-                            work();
-                            sw_core::prof::take_spent()
-                        })
-                    })
-                    .collect();
-                work();
-                helpers.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+            }, &|| {
+                if sw_core::prof::on() && std::thread::current().id() != here {
+                    spent.lock().unwrap_or_else(|e| e.into_inner()).push(sw_core::prof::take_spent());
+                }
             });
-            for s in &spent {
+            for s in spent.into_inner().unwrap_or_else(|e| e.into_inner()).iter() {
                 sw_core::prof::add_spent(s);
             }
             drop(slots);
@@ -1659,6 +1781,7 @@ impl Physics {
     /// (not the blades, kind 5). Bodies at rest are in the lists as any
     /// other.
     fn collect_targets(&mut self) {
+        use sw_core::logic::sensor::Target;
         let targets = &mut self.board.targets;
         targets.clear();
         for body in &self.bodies {
@@ -1669,8 +1792,9 @@ impl Physics {
                 if !(f.mass > 0.0) {
                     continue;
                 }
-                let (low, high) = self.space.bounds(id).map_or((f.centre[1], f.centre[1]), |(low, high)| (low[1], high[1]));
-                targets.push(sw_core::logic::sensor::Target { vehicle, key: id.key(), centre: f.centre, mass: f.mass as f32, low, high });
+                let [below, above] = Target::REACH;
+                let (under, over) = self.space.reaches(id, below, above).unwrap_or_else(|| Target::reaching(f.centre[1], f.centre[1]));
+                targets.push(Target { vehicle, key: id.key(), centre: f.centre, mass: f.mass as f32, under, over });
             }
         }
         self.collect_people_targets();
@@ -1747,14 +1871,17 @@ impl Physics {
                     .collect(),
                 None => Vec::new(),
             };
-            for place in &places {
+            // Characters that are no player's and animals stand on the
+            // ground too, whether a vehicle is there or not.
+            let others: Vec<[f64; 3]> = self.npc_places().chain(self.animal_places()).chain(self.creature_places()).collect();
+            for place in places.iter().chain(&others) {
                 self.want_ground(*place);
             }
             self.ground_for_movables();
             // The ground they will want soon, read ahead: near the edges,
             // and where they are going.
             if self.rom.is_some() {
-                for place in places.into_iter().chain(soon) {
+                for place in places.into_iter().chain(soon).chain(others) {
                     self.ground_ahead(place);
                 }
             }
@@ -1811,6 +1938,7 @@ impl Physics {
         }
         let _after = sw_core::prof::zone(sw_core::prof::Zone::StepAfter);
         self.update_rods();
+        self.characters_follow();
         let due = tick % MOTION_PERIOD_TICKS == 0;
         let mut next = 0;
         for vehicle in vehicles {
@@ -2117,8 +2245,8 @@ impl Physics {
 
     /// Event 186 for the ropes of vehicles that are put somewhere else
     /// ([`ropes::Ropes::part`]).
-    pub(crate) fn part_ropes(&mut self, group: &[u32], moved: &[u32], inside: bool) -> Vec<Event> {
-        self.ropes.part(group, moved, inside, &mut self.space)
+    pub(crate) fn part_ropes(&mut self, group: &[u32], moved: &[u32]) -> Vec<Event> {
+        self.ropes.part(group, moved, &mut self.space)
     }
 
     /// Event 185 for each rope with an end on a vehicle the event-46
@@ -2131,6 +2259,12 @@ impl Physics {
     #[cfg(test)]
     pub(crate) fn ropes_described(&self) -> Vec<String> {
         self.ropes.describe(&self.space)
+    }
+
+    /// Every rope as numbers ([`ropes::Ropes::numbers`]). For prints.
+    #[cfg(test)]
+    pub(crate) fn ropes_told(&self) -> Vec<String> {
+        self.ropes.numbers(&self.space)
     }
 
     /// The ropes with an end on a vehicle: hooks, length, mass. For prints.
@@ -2291,7 +2425,7 @@ impl Physics {
 
     /// Whether the ground around `place` is in the space, put there now
     /// when it is made; else asked for, first in line.
-    fn ground_ready(&mut self, place: [f64; 3]) -> bool {
+    pub(crate) fn ground_ready(&mut self, place: [f64; 3]) -> bool {
         let Err(missing) = self.ground_made(place) else { return true };
         for (x, y) in missing {
             self.tile_ahead(x, y, true);
@@ -2403,7 +2537,7 @@ fn read_islands(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, orde
         .filter_map(|&(x, y)| {
             let name = tiles.get(&(x, y))?;
             let depth = *read.entry(name).or_insert_with(|| {
-                let text = std::fs::read(rom.join(name)).ok()?;
+                let text = std::fs::read(sw_core::mods::file(rom, name)).ok()?;
                 ground::sea_floor::island_depth(&String::from_utf8_lossy(&text))
             });
             Some((x, y, depth?))
@@ -2423,7 +2557,7 @@ fn read_islands(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, orde
 fn read_rails(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, order: &[(i32, i32)]) -> (sw_core::rail::Rails, usize) {
     let mut texts: HashMap<&str, Option<String>> = HashMap::default();
     for name in order.iter().filter_map(|at| tiles.get(at)) {
-        texts.entry(name).or_insert_with(|| std::fs::read_to_string(rom.join(name)).ok());
+        texts.entry(name).or_insert_with(|| std::fs::read_to_string(sw_core::mods::file(rom, name)).ok());
     }
     let of = |(x, z): (i32, i32)| Some((x, z, texts[tiles.get(&(x, z))?.as_str()].as_deref()?));
     (sw_core::rail::Rails::of_tiles(order.iter().filter_map(|&at| of(at))), texts.values().flatten().count())
@@ -2497,6 +2631,10 @@ impl Surroundings for Around<'_> {
 
     fn water(&self, x: f64, z: f64) -> f64 {
         self.space.water_height(x, z)
+    }
+
+    fn dry(&self, at: [f64; 3]) -> bool {
+        self.space.dry(at)
     }
 
     fn sea(&self, low: [f64; 3], high: [f64; 3]) -> Option<sw_core::waves::Patch> {
@@ -4422,6 +4560,33 @@ pub(crate) mod tests {
         std::fs::write(rom.join("meshes/floor.phys"), mesh).unwrap();
         std::fs::write(rom.join("data/tiles/yard.xml"), "<definition><physics_meshes><physics_mesh file_name=\"meshes/floor.phys\"/></physics_meshes></definition>").unwrap();
         rom
+    }
+
+    /// The ray of a mod's script (v1.15.33 `sub_1402A2750`, by 0x1401053D0
+    /// with the group 127, the mask 255 and the back faces left out): the
+    /// ground is met from above and not from below, a wheel's ghost and the
+    /// script's own vehicle are met as well.
+    #[test]
+    fn a_scripts_ray_meets_what_the_originals_does() {
+        use sw_core::logic::sensor::Sensing;
+        if !sw_core::space::backend::BULLET_BUILT {
+            return;
+        }
+        let mut physics = sw_core::space::with_backend(sw_core::space::Backend::Bullet, || Physics::new(None, Vec::new()));
+        physics.add_flat_ground([0.0, 0.0], 50.0, 10.0);
+        let mut vehicle = Vehicle { transform: Transform { pos: [0.0, 100.0, 0.0], ..Transform::default() }, ..weighed_small(1) };
+        assert!(physics.add(&mut vehicle));
+        assert!(physics.put_ghost(1, [30.0, 40.0, 0.0], 1.0));
+        let met = |from: [f64; 3], to: [f64; 3]| {
+            let own = &physics.bodies[0];
+            let looking = Looking { space: &physics.space, board: &physics.board, own: &own.ids, piece_of: &own.piece_of, vehicle: 1, wind_seen: Default::default(), out: Default::default() };
+            looking.nearest(from, to)
+        };
+        assert_eq!(met([20.0, 30.0, 0.0], [20.0, 0.0, 0.0]).map(f64::round), Some(20.0));
+        assert_eq!(met([20.0, 0.0, 0.0], [20.0, 30.0, 0.0]), None);
+        assert_eq!(met([30.0, 60.0, 0.0], [30.0, 0.0, 0.0]).map(f64::round), Some(19.0));
+        assert!(met([0.0, 150.0, 0.0], [0.0, 50.0, 0.0]).is_some_and(|d| (40.0..60.0).contains(&d)));
+        assert_eq!(met([20.0; 3], [20.0; 3]), None);
     }
 
     /// The game's tractor (`SW_GAME_ROM`, under Bullet) falling: its wheels

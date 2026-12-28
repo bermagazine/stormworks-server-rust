@@ -286,7 +286,7 @@ fn tile_mesh_places(rom: &Path, tile: &str) -> Result<Vec<MeshPlace>, String> {
     if !plain(tile) {
         return Err(format!("{tile:?} is not the name of a tile file"));
     }
-    let path = rom.join(tile);
+    let path = crate::mods::file(rom, tile);
     let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     tile_meshes(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -298,7 +298,7 @@ fn place_meshes(rom: &Path, meshes: &[MeshPlace], x: i32, y: i32, attached: bool
     for mesh in meshes.iter().filter(|m| m.attached == attached) {
         let read = match plain(&mesh.file) {
             false => Err("not a file name".to_owned()),
-            true => std::fs::read(rom.join(&mesh.file)).map_err(|e| e.to_string()).and_then(|d| phys_sub_meshes(&d)),
+            true => std::fs::read(crate::mods::file(rom, &mesh.file)).map_err(|e| e.to_string()).and_then(|d| phys_sub_meshes(&d)),
         };
         let sub_meshes: Vec<Vec<[f64; 3]>> = match read {
             Ok(subs) => subs.iter().map(|s| s.iter().map(|c| c.map(f64::from)).collect()).collect(),
@@ -547,8 +547,19 @@ pub mod sea_floor {
     /// each: four patches of two by two cells, each cell cut the way the
     /// original cuts it (`sub_1401D9070`).
     pub fn triangles(islands: &[Island], tile_x: i32, tile_y: i32) -> Vec<[f64; 3]> {
+        triangles_of(&heights(islands, tile_x, tile_y), tile_x, tile_y)
+    }
+
+    /// The five by five grid points of a tile, by row (z) and column (x):
+    /// each worked out once, over all the world's islands.
+    fn heights(islands: &[Island], tile_x: i32, tile_y: i32) -> [[f32; 5]; 5] {
+        let at = |row: usize, col: usize| height(islands, 4 * tile_x - 2 + col as i32, 4 * tile_y - 2 + row as i32);
+        std::array::from_fn(|row| std::array::from_fn(|col| at(row, col)))
+    }
+
+    fn triangles_of(heights: &[[f32; 5]; 5], tile_x: i32, tile_y: i32) -> Vec<[f64; 3]> {
         let (gx0, gz0) = (4 * tile_x - 2, 4 * tile_y - 2);
-        let corner = |gx: i32, gz: i32| [f64::from(gx) * GRID, f64::from(height(islands, gx, gz)), f64::from(gz) * GRID];
+        let corner = |gx: i32, gz: i32| [f64::from(gx) * GRID, f64::from(heights[(gz - gz0) as usize][(gx - gx0) as usize]), f64::from(gz) * GRID];
         let mut out = Vec::with_capacity(4 * 4 * 2 * 3);
         for cell_z in 0..4 {
             for cell_x in 0..4 {
@@ -573,7 +584,8 @@ pub mod sea_floor {
     /// heights already have the 150 taken off, and the rounding of the
     /// original's two steps is not repeated).
     pub fn patches(islands: &[Island], tile_x: i32, tile_y: i32) -> Vec<(Vec<[f64; 3]>, [f64; 3])> {
-        let all = triangles(islands, tile_x, tile_y);
+        let points = heights(islands, tile_x, tile_y);
+        let all = triangles_of(&points, tile_x, tile_y);
         let (gx0, gz0) = (4 * tile_x - 2, 4 * tile_y - 2);
         (0..4)
             .map(|k| {
@@ -586,8 +598,8 @@ pub mod sea_floor {
                     }
                 }
                 let (a2, a3) = (gx0 + 2 * px, gz0 + 2 * pz);
-                let heights: Vec<f32> = (0..3).flat_map(|row| (0..3).map(move |col| (col, row))).map(|(col, row)| height(islands, a2 + col, a3 + row)).collect();
-                let (low, high) = heights.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+                let of_patch = points[2 * pz as usize..].iter().take(3).flat_map(|row| &row[2 * px as usize..2 * px as usize + 3]);
+                let (low, high) = of_patch.fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
                 let middle = (low + high) * 0.5;
                 (corners, [f64::from(a2 + 1) * GRID, f64::from(middle), f64::from(a3 + 1) * GRID])
             })
@@ -606,6 +618,25 @@ mod tests {
         let between_grid_points = sea_floor::height_at(&islands, 125.0, 8125.0);
         assert!((between_grid_points + 9.7331).abs() < 2e-3, "{between_grid_points}");
         assert_eq!(sea_floor::height_at(&[], 20_000.0, 20_000.0), -300.0);
+    }
+
+    #[test]
+    fn the_four_patches_of_the_sea_floor_are_its_triangles_at_their_middles() {
+        use sea_floor::{height, patches, triangles};
+        let islands = [(0, 0, -6.0), (0, 8, -6.0), (1, 9, -40.0)];
+        for (x, y) in [(0, 8), (1, 8), (-3, 7)] {
+            let all = triangles(&islands, x, y);
+            for (k, (corners, origin)) in patches(&islands, x, y).into_iter().enumerate() {
+                let (px, pz) = (k as i32 % 2, k as i32 / 2);
+                let points = |gx: i32, gz: i32| height(&islands, 4 * x - 2 + 2 * px + gx, 4 * y - 2 + 2 * pz + gz);
+                let heights: Vec<f32> = (0..9).map(|n| points(n % 3, n / 3)).collect();
+                let (low, high) = (heights.iter().copied().fold(f32::MAX, f32::min), heights.iter().copied().fold(f32::MIN, f32::max));
+                assert_eq!(origin[1], f64::from((low + high) * 0.5), "patch {k} of ({x}, {y})");
+                assert_eq!(corners.len(), 24);
+                assert!(corners.iter().all(|c| all.contains(c)));
+                assert!(corners.iter().all(|c| (c[0] - origin[0]).abs() <= 250.0 && (c[2] - origin[2]).abs() <= 250.0));
+            }
+        }
     }
 
     #[test]

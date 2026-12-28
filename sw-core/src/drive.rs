@@ -31,6 +31,7 @@
 //! constant or function here, said to be unverified, to be turned round
 //! when the game shows otherwise.
 
+pub mod ai;
 pub mod attributes;
 pub mod crank;
 pub mod disc;
@@ -155,6 +156,11 @@ pub trait Surroundings {
     fn ray(&self, from: [f64; 3], direction: V3, length: f32) -> Option<wheel::Contact>;
     /// How high the water stands at a place.
     fn water(&self, x: f64, z: f64) -> f64;
+    /// Whether no water comes within a metre under a place, whatever
+    /// [`Surroundings::water`] is there; `false` when that is not known.
+    fn dry(&self, _at: [f64; 3]) -> bool {
+        false
+    }
     /// The patch of the sea over a body's box in the world, which its doors
     /// go by ([`crate::logic::flooding`]); `None` for one out of its reach.
     fn sea(&self, _low: [f64; 3], _high: [f64; 3]) -> Option<crate::waves::Patch> {
@@ -302,6 +308,13 @@ impl BodyFrame {
         } else {
             self.mass_centre
         }
+    }
+
+    /// How high the centre of mass is (the original's `a5+128`): by this
+    /// the air is thin for the rockets, rotors and jets of the body,
+    /// wherever on it they are.
+    pub fn mass_height(&self) -> f64 {
+        self.centre[1] + f64::from(self.mass_point()[1])
     }
 
     /// A direction of the body, in the world.

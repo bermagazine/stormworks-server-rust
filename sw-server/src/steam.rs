@@ -70,7 +70,7 @@ impl Steam {
         server.set_game_description(platform::PRODUCT);
         server.set_max_players(cfg.max_players);
         server.set_dedicated_server(true);
-        server.set_game_tags(&platform::game_tags(cfg, 0, false));
+        server.set_game_tags(&platform::game_tags(cfg, 0));
         server.log_on_anonymous();
 
         // `mm_network_object_host::on_callback_session_request` accepts
@@ -164,7 +164,7 @@ impl Steam {
         self.frames += 1;
         // The TPS the server list shows.
         if self.frames % platform::TAGS_EVERY == 0 {
-            self.server.set_game_tags(&platform::game_tags(cfg, self.passes.last_second(), false));
+            self.server.set_game_tags(&platform::game_tags(cfg, self.passes.last_second()));
         }
         std::mem::take(&mut *self.revoked.lock().unwrap())
     }

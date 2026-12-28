@@ -1,9 +1,9 @@
 //! What the original does once every vehicle's components have ticked:
 //! the laser point sensors look at the laser spots of the same tick (step
 //! C, v1.15.33 0x140330300), so do the laser seekers (`seekers`), and the
-//! radios' records are matched
-//! (0x1404AD7C0). A tick without either costs a look at two flags of each
-//! vehicle.
+//! radios' records are matched (0x1404AD7C0), the players' handheld ones
+//! among them. A tick without any of them costs a look at two flags of
+//! each vehicle.
 
 use sw_core::logic::signal::match_radios;
 
@@ -21,7 +21,8 @@ impl Physics {
         self.seekers_tick(vehicles);
         // After the links from the parts of step C, as the original.
         self.board.heard.clear();
-        if radios {
+        self.board.put_on_air();
+        if radios || !self.board.on_foot.is_empty() {
             let records = self.board.radios.get_mut();
             let mut rest = &mut records[..];
             for vehicle in vehicles.iter() {
@@ -34,6 +35,8 @@ impl Physics {
                     }
                 }
             }
+            // The handheld ones are as the players' last tick left them.
+            records.append(&mut self.board.on_foot);
             match_radios(records, &mut self.board.heard);
             for vehicle in vehicles.iter_mut() {
                 if let Some(logic) = vehicle.logic.as_mut().filter(|l| l.has_radios()) {

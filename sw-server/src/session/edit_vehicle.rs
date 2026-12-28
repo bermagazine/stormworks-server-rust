@@ -72,8 +72,8 @@ impl Sessions {
         };
         let (area, place) = (from.area.clone(), from.place);
         let bounds = vehicle.definition.voxel_bounds();
-        let record_at = vehicle.transform.pos;
-        let mut packed = from.packed.clone();
+        let record_at = vehicle.frame().pos;
+        let mut packed = from.packed.to_vec();
         let Some((bench_size, bench_at, bench_beside, bench_number)) = self
             .tiles
             .as_mut()

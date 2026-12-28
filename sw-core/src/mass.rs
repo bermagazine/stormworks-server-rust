@@ -18,7 +18,8 @@
 //! (-50.56320, 28.84976, 0.57936) - and this module has the tractor's
 //! centre of mass at (0.00195, 0.90373, 1.09974) from that origin.
 
-use crate::blueprint::{Blueprint, BodyPlan, ComponentPlan};
+use crate::blueprint::{Blueprint, BodyPlan, ComponentPlan, Link};
+use crate::cells::CellGrid;
 use crate::definition::{self, Catalog, CLASS_MICROPROCESSOR};
 use crate::shape;
 
@@ -137,6 +138,17 @@ const GAS_TANK: u32 = 20;
 /// their order, the error that of the first body with one.
 pub fn weigh(plan: &Blueprint, catalog: &mut Catalog) -> Result<Vec<BodyMass>, String> {
     let dropped = dropped(plan, catalog)?;
+    weigh_without(plan, &dropped, catalog)
+}
+
+/// [`weigh`] of a plan the components the loader drops are already left
+/// out of ([`Blueprint::leave_out`]).
+pub fn weigh_kept(plan: &Blueprint, catalog: &mut Catalog) -> Result<Vec<BodyMass>, String> {
+    let none: Vec<Vec<bool>> = plan.bodies.iter().map(|b| vec![false; b.components.len()]).collect();
+    weigh_without(plan, &none, catalog)
+}
+
+fn weigh_without(plan: &Blueprint, dropped: &[Vec<bool>], catalog: &mut Catalog) -> Result<Vec<BodyMass>, String> {
     let n = plan.bodies.len();
     let each = crate::par::map_with(
         catalog,
@@ -179,7 +191,7 @@ fn weigh_body(plan: &Blueprint, index: usize, gone: &[bool], catalog: &mut Catal
     // components the loader keeps ([`dropped`]).
     let water = crate::state::water_shared(catalog.hull_runs().as_deref(), &kept, &kinds, &plates).unwrap_or_else(|e| {
         failed = Some((kept.len(), e));
-        crate::state::Water { entries: crate::state::entries(&kept, &kinds), components: kept.len(), ..crate::state::Water::default() }
+        crate::state::Water { entries: crate::state::entries(&kept, &kinds, &plates), components: kept.len(), ..crate::state::Water::default() }
     });
     let mut water = water;
     weighed.displaced = Some(std::mem::take(&mut water.displaced));
@@ -285,13 +297,15 @@ pub struct WheelShape {
 
 /// The cells of its body's voxel octree a component takes: one for each
 /// voxel of its definition, solid or not, at `vp + R v` (`sub_1403BEDE0`;
-/// a microprocessor its plate).
-fn octree_cells(component: &ComponentPlan, kind: &crate::definition::ComponentDefinition) -> Vec<[i32; 3]> {
+/// a microprocessor its plate), into `cells`.
+fn octree_cells(component: &ComponentPlan, kind: &crate::definition::ComponentDefinition, cells: &mut Vec<[i32; 3]>) {
+    cells.clear();
     if kind.class == CLASS_MICROPROCESSOR {
         let [width, length] = component.chip.unwrap_or([1, 1]).map(|n| n.clamp(1, CHIP_LIMIT) as i32);
-        return (0..width).flat_map(|x| (0..length).map(move |z| [x, 0, z])).map(|cell| component.place(cell)).collect();
+        cells.extend((0..width).flat_map(|x| (0..length).map(move |z| [x, 0, z])).map(|cell| component.place(cell)));
+    } else {
+        cells.extend(kind.voxels.iter().map(|v| component.place(v.position)));
     }
-    kind.voxels.iter().map(|v| component.place(v.position)).collect()
 }
 
 /// Which components of each body the original's loader takes out before
@@ -306,11 +320,12 @@ fn octree_cells(component: &ComponentPlan, kind: &crate::definition::ComponentDe
 /// * then, body by body, a component of two voxels or more that has a
 ///   voxel in a cell another body holds is taken out (`sub_1403D9F90`,
 ///   `sub_1403BAA10`; the bodies share one grid as long as none starts
-///   with a place of its own).
+///   with a place of its own);
+/// * last, a half of a joint or a winch without its other half goes.
 ///
 /// A component of a kind the catalog does not have stops it.
 pub fn dropped(plan: &Blueprint, catalog: &mut Catalog) -> Result<Vec<Vec<bool>>, String> {
-    dropped_in(&plan.bodies, catalog)
+    Ok(cleaned(plan, catalog, true)?.gone)
 }
 
 /// What `server.getVehicleComponents` calls `voxels` (1.15.27
@@ -328,82 +343,395 @@ pub fn dropped(plan: &Blueprint, catalog: &mut Catalog) -> Result<Vec<Vec<bool>>
 /// entered and counted. A kind the catalog does not have is passed over,
 /// as the XML reader skips it.
 pub fn voxel_count(bodies: &[BodyPlan], catalog: &mut Catalog) -> u32 {
-    let mut count = 0u32;
-    for body in bodies {
-        let mut octree = crate::hash::HashSet::default();
+    let counts = each_body(bodies, catalog, |catalog, body| {
+        let mut count = 0u32;
+        let mut octree = CellGrid::new(false);
+        let mut own = Vec::new();
         for component in &body.components {
             let Ok(kind) = catalog.get(&component.definition) else { continue };
-            let own = octree_cells(component, &kind);
-            if kind.voxels.len() >= 2 && kind.class != CLASS_MICROPROCESSOR && own.iter().skip(1).any(|c| octree.contains(c)) {
+            octree_cells(component, &kind, &mut own);
+            if kind.voxels.len() >= 2 && kind.class != CLASS_MICROPROCESSOR && own.iter().skip(1).any(|c| octree.contains(*c)) {
                 continue;
             }
             let mut entered = 0;
             let mut failed = false;
             for cell in &own {
-                if octree.contains(cell) || cell.iter().any(|v| v.wrapping_add(255) as u32 > 510) {
+                if octree.contains(*cell) || cell.iter().any(|v| v.wrapping_add(255) as u32 > 510) {
                     failed = true;
                     break;
                 }
-                octree.insert(*cell);
+                octree.insert(*cell, true);
                 entered += 1;
                 count = count.wrapping_add(1);
             }
             if failed {
                 // Taken out again, still counted.
                 for cell in &own[..entered] {
-                    octree.remove(cell);
+                    octree.remove(*cell);
                 }
             }
         }
-    }
-    count
+        count
+    });
+    counts.into_iter().fold(0, u32::wrapping_add)
 }
 
-/// [`dropped`] for these bodies of a vehicle.
-pub fn dropped_in(bodies: &[BodyPlan], catalog: &mut Catalog) -> Result<Vec<Vec<bool>>, String> {
-    let mut gone: Vec<Vec<bool>> = Vec::with_capacity(bodies.len());
-    let mut octrees: Vec<std::collections::HashMap<[i32; 3], usize>> = Vec::with_capacity(bodies.len());
-    let mut cells_of: Vec<Vec<Vec<[i32; 3]>>> = Vec::with_capacity(bodies.len());
-    let mut big: Vec<Vec<bool>> = Vec::with_capacity(bodies.len());
-    for body in bodies {
-        let mut octree = std::collections::HashMap::new();
-        let mut out = Vec::with_capacity(body.components.len());
-        let mut cells = Vec::with_capacity(body.components.len());
-        let mut several = Vec::with_capacity(body.components.len());
-        for (index, component) in body.components.iter().enumerate() {
-            let kind = catalog.get(&component.definition)?;
-            let own = octree_cells(component, &kind);
-            let mut seen = std::collections::HashSet::with_capacity(own.len());
-            let fits = own.iter().all(|c| !octree.contains_key(c) && seen.insert(*c));
-            if fits {
-                octree.extend(own.iter().map(|c| (*c, index)));
+/// `work` for each body, the largest first when they are worked out side
+/// by side, in the bodies' order.
+fn each_body<T: Send>(bodies: &[BodyPlan], catalog: &mut Catalog, work: impl Fn(&mut Catalog, &BodyPlan) -> T + Sync) -> Vec<T> {
+    let n = bodies.len();
+    crate::par::map_with(catalog, n, || crate::par::largest_first(n, |b| bodies[b].components.len()), Catalog::clone, |catalog, b| work(catalog, &bodies[b]))
+}
+
+/// How much there may be of a vehicle, in [`ComponentDefinition::places`]
+/// of its components and the cells of its microprocessors: a bound of this
+/// server's. A player's ship of 65 738 blocks has a twentieth of it.
+///
+/// [`ComponentDefinition::places`]: crate::definition::ComponentDefinition::places
+const PLACES_MOST: usize = 32_000_000;
+/// The bytes of mods' packs that go with one vehicle: a client's message of
+/// them holds no more unpacked.
+const PACKS_MOST: usize = 16 << 20;
+
+/// Refuses a vehicle that is too large to be read. A vehicle names a large
+/// kind in a few bytes, a hundred thousand times; everything made of it
+/// grows with the kind too.
+pub fn measure(plan: &Blueprint, catalog: &mut Catalog) -> Result<(), String> {
+    let (mut places, mut packs, mut seen) = (0usize, 0usize, crate::hash::HashSet::default());
+    for component in plan.bodies.iter().flat_map(|body| &body.components) {
+        let Ok(kind) = catalog.get(&component.definition) else { continue };
+        if let Some(pack) = kind.pack.as_ref().filter(|pack| seen.insert(std::sync::Arc::as_ptr(pack))) {
+            packs += pack.data.len();
+            if packs > PACKS_MOST {
+                return Err(format!("its parts of mods take up more than {PACKS_MOST} bytes"));
             }
-            out.push(!fits);
-            several.push(kind.voxels.len() >= 2 && kind.class != CLASS_MICROPROCESSOR);
-            cells.push(own);
         }
-        gone.push(out);
-        octrees.push(octree);
-        cells_of.push(cells);
-        big.push(several);
+        let chip = component.chip.filter(|_| kind.class == CLASS_MICROPROCESSOR).unwrap_or([0, 0]);
+        places = places.saturating_add(kind.places()).saturating_add(chip.map(|n| n.min(CHIP_LIMIT) as usize).iter().product());
+        if places > PLACES_MOST {
+            return Err(format!("its components take up more than {PLACES_MOST} cells and faces"));
+        }
     }
-    if bodies.len() > 1 {
-        for a in 0..bodies.len() {
-            for c in 0..bodies[a].components.len() {
-                if gone[a][c] || !big[a][c] {
-                    continue;
+    Ok(())
+}
+
+/// [`dropped`] for these bodies of a vehicle, without what the loader does
+/// once it has them all ([`cleaned`]).
+pub fn dropped_in(bodies: &[BodyPlan], catalog: &mut Catalog) -> Result<Vec<Vec<bool>>, String> {
+    let mut taken = Taken::first(bodies, catalog)?;
+    for body in 0..bodies.len() {
+        taken.across(body);
+    }
+    Ok(taken.gone)
+}
+
+/// What the loader makes of a document before anything is built of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cleaned {
+    /// The components it takes out, body by body.
+    pub gone: Vec<Vec<bool>>,
+    /// The links it changes, by their places in the document.
+    pub links: Vec<(usize, Link)>,
+}
+
+impl Cleaned {
+    /// Nothing taken out and no link changed.
+    pub fn none(plan: &Blueprint) -> Cleaned {
+        Cleaned { gone: plan.bodies.iter().map(|b| vec![false; b.components.len()]).collect(), links: Vec::new() }
+    }
+
+    /// Puts the changed links into the plan they are of. The components
+    /// stay ([`Blueprint::leave_out`]).
+    pub fn relink(&self, plan: &mut Blueprint) {
+        for &(place, link) in &self.links {
+            plan.links[place] = link;
+        }
+    }
+}
+
+/// An end of a link the loader deleted: a cell nothing can be in.
+const NOWHERE: [i32; 3] = [i32::MAX; 3];
+/// How much may be gone through for the links and the halves of joints,
+/// bodies and nodes: a bound of this server's, less than a second. The
+/// game's vehicles need some thousands.
+const STEPS_MOST: usize = 1 << 28;
+
+/// The loader's cleaning of a whole document (`sub_14042DC00`, then
+/// `sub_140427830`, of v1.15.33). Body by body the components that reach
+/// into another body go ([`dropped`]), and after each body the links are
+/// gone through: one with no component at an end is deleted; one with a
+/// component at both and a node at only one end has its other end moved to
+/// that component's first node of the same type and the other direction,
+/// and is deleted when there is none. At the end each half of a joint or a
+/// winch without its other half goes. A deleted link keeps its place in the
+/// list and leads nowhere.
+///
+/// The original takes the links between the vehicles a document is cut into
+/// out of it before that; here they stay in the document of one of them. So
+/// unless `whole` says that the document is all of a spawn, a link with
+/// something at one end only is left as it is.
+pub fn cleaned(plan: &Blueprint, catalog: &mut Catalog, whole: bool) -> Result<Cleaned, String> {
+    let mut taken = Taken::first(&plan.bodies, catalog)?;
+    let mut links = plan.links.clone();
+    for body in 0..plan.bodies.len() {
+        // The same bodies give the same links.
+        if taken.across(body) || body == 0 {
+            for link in links.iter_mut().filter(|l| l.from != NOWHERE) {
+                *link = taken.mended(plan, link, whole).unwrap_or(Link { kind: link.kind, from: NOWHERE, to: NOWHERE });
+                taken.bounded()?;
+            }
+        }
+    }
+    taken.lone_halves(&plan.bodies)?;
+    let changed = links.into_iter().enumerate().filter(|(i, link)| *link != plan.links[*i]).collect();
+    Ok(Cleaned { gone: taken.gone, links: changed })
+}
+
+/// The bodies as the loader has them: what each cell of each octree holds.
+struct Taken<'a> {
+    bodies: &'a [BodyPlan],
+    kinds: Vec<Vec<std::sync::Arc<definition::ComponentDefinition>>>,
+    gone: Vec<Vec<bool>>,
+    octrees: Vec<CellGrid<u32>>,
+    /// The box around each octree's cells.
+    bounds: Vec<[[i32; 3]; 2]>,
+    /// With several bodies, each body's components that fit by themselves:
+    /// which, whether it could go for another body's, and where its cells
+    /// are in the body's of `cells`.
+    fitting: Vec<Vec<(usize, bool, std::ops::Range<usize>)>>,
+    cells: Vec<Vec<[i32; 3]>>,
+    /// How many bodies hold each cell, with several.
+    holders: CellGrid<u32>,
+    /// Bodies and nodes gone through ([`STEPS_MOST`]).
+    steps: std::cell::Cell<usize>,
+}
+
+impl<'a> Taken<'a> {
+    /// Each body by itself.
+    fn first(bodies: &'a [BodyPlan], catalog: &mut Catalog) -> Result<Taken<'a>, String> {
+        let (n, several) = (bodies.len(), bodies.len() > 1);
+        let too_many = || format!("the vehicle takes up more than {CELL_LIMIT} voxels");
+        let each = each_body(bodies, catalog, |catalog, body| {
+            let mut octree = CellGrid::new(u32::MAX);
+            let mut bounds = [[i32::MAX; 3], [i32::MIN; 3]];
+            let count = body.components.len();
+            let (mut out, mut kinds) = (Vec::with_capacity(count), Vec::with_capacity(count));
+            let (mut own, mut fitting, mut cells) = (Vec::new(), Vec::new(), Vec::new());
+            let mut looked_at = 0;
+            for (index, component) in body.components.iter().enumerate() {
+                let kind = catalog.get(&component.definition)?;
+                octree_cells(component, &kind, &mut own);
+                looked_at += own.len();
+                if looked_at > CELL_LIMIT {
+                    return Err(too_many());
                 }
-                let elsewhere = cells_of[a][c].iter().any(|cell| (0..bodies.len()).any(|b| b != a && octrees[b].contains_key(cell)));
-                if elsewhere {
-                    gone[a][c] = true;
-                    for cell in &cells_of[a][c] {
-                        octrees[a].remove(cell);
+                // The octree holds -255..255 (`sub_1403BAF30`).
+                let inside = |c: &[i32; 3]| c.iter().all(|v| (-255..=255).contains(v));
+                let mut entered = 0;
+                while entered < own.len() && inside(&own[entered]) && !octree.contains(own[entered]) {
+                    octree.insert(own[entered], index as u32);
+                    entered += 1;
+                }
+                let fits = entered == own.len();
+                if fits {
+                    for c in &own {
+                        for k in 0..3 {
+                            bounds[0][k] = bounds[0][k].min(c[k]);
+                            bounds[1][k] = bounds[1][k].max(c[k]);
+                        }
+                    }
+                    if several {
+                        let from = cells.len();
+                        cells.extend_from_slice(&own);
+                        fitting.push((index, kind.voxels.len() >= 2 && kind.class != CLASS_MICROPROCESSOR, from..cells.len()));
+                    }
+                } else {
+                    // The one it stopped at is another's, or its own twice.
+                    for cell in &own[..entered] {
+                        octree.remove(*cell);
+                    }
+                }
+                out.push(!fits);
+                kinds.push(kind);
+            }
+            Ok((kinds, out, octree, bounds, fitting, cells, looked_at))
+        });
+        let mut taken = Taken {
+            bodies,
+            kinds: Vec::with_capacity(n),
+            gone: Vec::with_capacity(n),
+            octrees: Vec::with_capacity(n),
+            bounds: Vec::with_capacity(n),
+            fitting: Vec::with_capacity(n),
+            cells: Vec::with_capacity(n),
+            holders: CellGrid::new(0),
+            steps: Default::default(),
+        };
+        let mut all = 0;
+        for body in each {
+            let (kinds, out, octree, bounds, fitting, cells, looked_at) = body?;
+            all += looked_at;
+            taken.kinds.push(kinds);
+            taken.gone.push(out);
+            taken.octrees.push(octree);
+            taken.bounds.push(bounds);
+            taken.fitting.push(fitting);
+            taken.cells.push(cells);
+        }
+        if all > CELL_LIMIT {
+            return Err(too_many());
+        }
+        for cell in taken.cells.iter().flatten() {
+            match taken.holders.get_mut(*cell) {
+                Some(n) => *n += 1,
+                None => {
+                    taken.holders.insert(*cell, 1);
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    fn stepped(&self, by: usize) {
+        self.steps.set(self.steps.get().saturating_add(by));
+    }
+
+    fn bounded(&self) -> Result<(), String> {
+        if self.steps.get() > STEPS_MOST {
+            return Err("its links take too long to go through".to_owned());
+        }
+        Ok(())
+    }
+
+    fn holds(&self, body: usize, cell: &[i32; 3]) -> Option<usize> {
+        let [low, high] = &self.bounds[body];
+        if (0..3).any(|k| cell[k] < low[k] || cell[k] > high[k]) {
+            return None;
+        }
+        self.octrees[body].get(*cell).map(|c| c as usize)
+    }
+
+    /// The component in a cell: the first body's that has one there.
+    fn at(&self, cell: [i32; 3]) -> Option<(usize, usize)> {
+        self.stepped(self.octrees.len());
+        (0..self.octrees.len()).find_map(|b| Some((b, self.holds(b, &cell)?)))
+    }
+
+    /// Takes out the components of a body that reach into another one - one
+    /// of two voxels or more goes when another body holds one of its cells
+    /// too -, and says whether there were any.
+    fn across(&mut self, body: usize) -> bool {
+        let (octree, holders) = (&mut self.octrees[body], &mut self.holders);
+        let mut any = false;
+        for (index, _, own) in self.fitting[body].iter().filter(|(_, big, _)| *big) {
+            let own = &self.cells[body][own.clone()];
+            if !own.iter().any(|cell| holders.get(*cell).is_some_and(|n| n > 1)) {
+                continue;
+            }
+            self.gone[body][*index] = true;
+            any = true;
+            for cell in own {
+                octree.remove(*cell);
+                match holders.get_mut(*cell) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => {
+                        holders.remove(*cell);
                     }
                 }
             }
         }
+        any
     }
-    Ok(gone)
+
+    /// A component's nodes in their order (a microprocessor's are its own):
+    /// where each is in the grid, its type and whether it gives.
+    fn nodes(&self, plan: &Blueprint, (b, c): (usize, usize)) -> Vec<([i32; 3], u32, bool)> {
+        let component = &self.bodies[b].components[c];
+        let kind = &self.kinds[b][c];
+        self.stepped(kind.nodes.len());
+        if kind.class != CLASS_MICROPROCESSOR {
+            return kind.nodes.iter().map(|n| (component.place(n.position), n.kind, n.is_output)).collect();
+        }
+        let Some(chip) = plan.chip(b, c) else { return Vec::new() };
+        // Mirrored as its own definition says.
+        let own = ComponentPlan { mirror: chip.transform_index, ..component.clone() };
+        self.stepped(chip.nodes.len());
+        chip.nodes.iter().filter(|n| chip.is_valid(n)).map(|n| (own.place(n.position), n.kind, n.mode == 0)).collect()
+    }
+
+    /// Whether a component has a node in a cell.
+    fn has_node(&self, plan: &Blueprint, (b, c): (usize, usize), cell: [i32; 3]) -> bool {
+        let component = &self.bodies[b].components[c];
+        let kind = &self.kinds[b][c];
+        if kind.class != CLASS_MICROPROCESSOR {
+            self.stepped(kind.nodes.len());
+            return kind.nodes.iter().any(|n| component.place(n.position) == cell);
+        }
+        let own = |chip: &crate::chip::plan::ChipPlan| ComponentPlan { mirror: chip.transform_index, ..component.clone() };
+        plan.chip(b, c).is_some_and(|chip| {
+            let own = own(chip);
+            self.stepped(chip.nodes.len());
+            chip.nodes.iter().any(|n| own.place(n.position) == cell && chip.is_valid(n))
+        })
+    }
+
+    /// A link as the loader leaves it, `None` for one it deletes.
+    fn mended(&self, plan: &Blueprint, link: &Link, whole: bool) -> Option<Link> {
+        let (from, to) = match (self.at(link.from), self.at(link.to)) {
+            (Some(from), Some(to)) => (from, to),
+            (None, None) => return None,
+            _ => return (!whole).then_some(*link),
+        };
+        // The component with a node there and its cell, and the other.
+        let (with, cell, without, is_from) = match (self.has_node(plan, from, link.from), self.has_node(plan, to, link.to)) {
+            (true, true) => return Some(*link),
+            (false, false) => return None,
+            (true, false) => (from, link.from, to, false),
+            (false, true) => (to, link.to, from, true),
+        };
+        let found = self.nodes(plan, with).into_iter().find(|n| n.0 == cell)?;
+        // Of the types without a direction (torque, fluid, electricity) the
+        // first there is, of rope the first that takes.
+        let (_, kind, gives) = found;
+        let gives = kind != 8 && !gives;
+        let first = self.nodes(plan, without).into_iter().find(|n| n.1 == kind && (matches!(kind, 2..=4) || n.2 == gives))?;
+        if kind > 8 || (with == without && first == found) {
+            return None;
+        }
+        Some(if is_from { Link { from: first.0, ..*link } } else { Link { to: first.0, ..*link } })
+    }
+
+    /// Takes out the halves of joints and winches that have no other half
+    /// (`sub_140427830`): each "a" half looks once for what is in the cell
+    /// it names; then those go that found no half, and the "b" halves none
+    /// of them found.
+    fn lone_halves(&mut self, bodies: &[BodyPlan]) -> Result<(), String> {
+        use crate::joint::{is_half, FLAG_A};
+        let mut halves = Vec::new();
+        for (b, kinds) in self.kinds.iter().enumerate() {
+            halves.extend(kinds.iter().enumerate().filter(|(c, k)| is_half(k) && !self.gone[b][*c]).map(|(c, k)| ((b, c), k.flags & FLAG_A != 0)));
+        }
+        if halves.is_empty() {
+            return Ok(());
+        }
+        let mut found = crate::hash::HashSet::default();
+        let mut paired = Vec::with_capacity(halves.len());
+        for &((b, c), first) in &halves {
+            let other = first
+                .then(|| self.at(bodies[b].components[c].place(self.kinds[b][c].voxel_location_child)))
+                .flatten()
+                .filter(|&(b, c)| is_half(&self.kinds[b][c]));
+            self.bounded()?;
+            paired.push(other.is_some());
+            found.extend(other);
+        }
+        for (&((b, c), first), paired) in halves.iter().zip(&paired) {
+            if !(if first { *paired } else { found.contains(&(b, c)) }) {
+                self.gone[b][c] = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl BodyMass {
@@ -556,6 +884,21 @@ mod tests {
     use crate::definition::tests::definition;
     use crate::definition::ComponentDefinition;
 
+    /// A large kind, many times: refused before anything is made of it.
+    #[test]
+    fn a_vehicle_out_of_all_measure_is_refused() {
+        let mut catalog = Catalog::empty();
+        let voxels = vec![crate::definition::Voxel { position: [0; 3], flags: 1, shape: 0 }; 5745];
+        catalog.insert("large", ComponentDefinition { voxels, ..Default::default() });
+        let plan = |count: usize| {
+            let components: String = (0..count).map(|_| "<c d=\"large\"/>").collect();
+            Blueprint::parse(&format!("<vehicle><bodies><body><components>{components}</components></body></bodies></vehicle>")).unwrap()
+        };
+        assert_eq!(measure(&plan(2000), &mut catalog), Ok(()));
+        assert!(measure(&plan(100_000), &mut catalog).unwrap_err().contains("more than 32000000 cells"));
+        assert!(dropped(&plan(3000), &mut catalog).unwrap_err().contains("voxels"));
+    }
+
     fn catalog() -> Catalog {
         let mut catalog = Catalog::empty();
         catalog.insert("01_block", definition(0, 1.0, &[([0, 0, 0], 1)]));
@@ -612,6 +955,226 @@ mod tests {
         assert_eq!(BodyMass::of(&body(vec![chip.clone()]), &mut catalog()).unwrap().mass, 1.0);
         chip.chip = Some([2, 4000]);
         assert_eq!(BodyMass::of(&body(vec![chip]), &mut catalog()).unwrap_err(), "a microprocessor is 2 by 4000 voxels");
+    }
+
+    /// The loader's last steps (`sub_14042DC00`'s second half and
+    /// `sub_140427830` of v1.15.33).
+    #[test]
+    fn the_loader_mends_links_and_takes_lone_halves_out() {
+        use crate::definition::LogicNode;
+        const I: [i32; 9] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+        let node = |is_output, kind, position| LogicNode { is_output, kind, position };
+        let mut catalog = catalog();
+        let long = [([0, 0, 0], 1), ([1, 0, 0], 1), ([2, 0, 0], 1)];
+        let with = |nodes: Vec<LogicNode>| ComponentDefinition { nodes, ..definition(16, 1.0, &long) };
+        catalog.insert("gives", with(vec![node(false, 1, [0, 0, 0]), node(true, 1, [1, 0, 0]), node(true, 0, [2, 0, 0])]));
+        catalog.insert("takes", with(vec![node(true, 0, [0, 0, 0]), node(false, 0, [1, 0, 0]), node(false, 1, [2, 0, 0])]));
+        catalog.insert("wire", with(vec![node(true, 4, [1, 0, 0])]));
+        catalog.insert("both", with(vec![node(true, 1, [1, 0, 0]), node(false, 1, [0, 0, 0])]));
+        let half = |flags| ComponentDefinition { flags, voxel_location_child: [0, 1, 0], ..definition(crate::joint::CLASS_JOINT, 1.0, &[([0, 0, 0], 1)]) };
+        catalog.insert("a", half(crate::joint::FLAG_A));
+        catalog.insert("b", half(crate::joint::FLAG_B));
+        let plan = |bodies: Vec<BodyPlan>, links: &[(u32, [i32; 3], [i32; 3])]| {
+            let mut plan = Blueprint::parse("<vehicle><bodies><body unique_id=\"1\"><components><c><o/></c></components></body></bodies></vehicle>").unwrap();
+            plan.bodies = bodies;
+            plan.links = links.iter().map(|&(kind, from, to)| Link { kind, from, to }).collect();
+            plan
+        };
+        // "gives" at y 0, "takes" at y 5, wires at y 7 and 9, a block at y 3.
+        let bodies = vec![body(vec![part("gives", 0, [0, 0, 0], I), part("takes", 0, [0, 5, 0], I), part("wire", 0, [0, 7, 0], I), part("01_block", 0, [0, 3, 0], I)]), body(vec![part("wire", 0, [0, 9, 0], I)])];
+        let links = [
+            (0, [2, 0, 0], [1, 5, 0]), // both ends right
+            (0, [2, 0, 0], [5, 5, 0]), // nothing there
+            (1, [1, 0, 0], [2, 3, 0]), // nothing there either
+            (1, [1, 0, 0], [0, 3, 0]), // a block has no nodes
+            (0, [1, 7, 0], [2, 9, 0]), // the wire's one node, though it gives
+            (4, [0, 7, 0], [2, 9, 0]), // neither end on a node
+        ];
+        let p = plan(bodies, &links);
+        let lost = |kind| Link { kind, from: NOWHERE, to: NOWHERE };
+        let c = cleaned(&p, &mut catalog, true).unwrap();
+        assert_eq!(c.links, [(1, lost(0)), (2, lost(1)), (3, lost(1)), (4, Link { kind: 0, from: [1, 7, 0], to: [1, 9, 0] }), (5, lost(4))]);
+        // The other ends of the second and third may be in another vehicle
+        // of the spawn.
+        let piece = cleaned(&p, &mut catalog, false).unwrap();
+        assert_eq!(piece.links, c.links[2..]);
+        // Mirrored in x the parts run the other way: each lost end goes to
+        // the first node of the type and the other direction. On one part
+        // the end may not come to the node it starts from.
+        let p = plan(vec![body(vec![part("gives", 1, [0, 0, 0], I), part("takes", 1, [0, 5, 0], I)])], &[(1, [-1, 0, 0], [0, 5, 0]), (0, [-1, 0, 0], [-1, 5, 0]), (4, [0, 0, 0], [-1, 5, 0])]);
+        let c = cleaned(&p, &mut catalog, true).unwrap();
+        // The second and third have a node at both ends and stay, whatever
+        // the nodes are.
+        assert_eq!(c.links, []);
+        let q = plan(vec![body(vec![part("wire", 0, [0, 0, 0], I), part("takes", 0, [0, 5, 0], I)])], &[(4, [1, 0, 0], [2, 0, 0]), (4, [1, 0, 0], [2, 5, 0]), (4, [0, 0, 0], [2, 5, 0])]);
+        // Onto itself: deleted; nodes at both ends: stays; the wire at 0
+        // has no node, and is asked for a number out, which it has not.
+        assert_eq!(cleaned(&q, &mut catalog, true).unwrap().links, [(0, lost(4)), (2, lost(4))]);
+        // The other direction of the same type, on a part mirrored in x.
+        let r = plan(vec![body(vec![part("both", 1, [0, 0, 0], I), part("gives", 0, [0, 5, 0], I), part("takes", 0, [0, 7, 0], I)])], &[(1, [1, 5, 0], [-2, 0, 0]), (1, [-2, 0, 0], [2, 7, 0])]);
+        let c = cleaned(&r, &mut catalog, true).unwrap();
+        assert_eq!(c.links, [(0, Link { kind: 1, from: [1, 5, 0], to: [0, 0, 0] }), (1, Link { kind: 1, from: [-1, 0, 0], to: [2, 7, 0] })]);
+        let mut again = r.clone();
+        c.relink(&mut again);
+        assert_eq!((again.links[0].to, again.links[1].from), ([0, 0, 0], [-1, 0, 0]));
+
+        // Halves: a pair, an "a" that names nothing, one that names a
+        // block, a "b" nobody names; in a second body one whose other half
+        // was dropped for lying in a taken cell.
+        let bodies = vec![
+            body(vec![part("a", 0, [0, 0, 0], I), part("a", 0, [2, 0, 0], I), part("a", 0, [4, 0, 0], I), part("01_block", 0, [4, 1, 0], I), part("b", 0, [6, 0, 0], I)]),
+            body(vec![part("b", 0, [0, 1, 0], I), part("01_block", 0, [8, 1, 0], I), part("b", 0, [8, 1, 0], I), part("a", 0, [8, 0, 0], I)]),
+        ];
+        let p = plan(bodies, &[]);
+        assert_eq!(dropped(&p, &mut catalog).unwrap(), [vec![false, true, true, false, true], vec![false, false, true, true]]);
+        let mut kept = p.clone();
+        kept.leave_out(&dropped(&p, &mut catalog).unwrap());
+        assert_eq!(crate::joint::pairs(&kept, &mut catalog).len(), 1);
+    }
+
+    /// Each link asks every body what is in its two cells: a document of
+    /// very many of both is not gone through to the end.
+    #[test]
+    fn very_many_links_between_very_many_bodies_are_not_gone_through() {
+        let mut catalog = catalog();
+        let mut plan = Blueprint::parse("<vehicle><bodies><body unique_id=\"1\"><components><c><o/></c></components></body></bodies></vehicle>").unwrap();
+        plan.bodies = (0..8000).map(|i| body(vec![part("01_block", 0, [i % 200, i / 200, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1])])).collect();
+        plan.links = vec![Link { kind: 0, from: [0, 100, 0], to: [0, 0, 0] }; 100_000];
+        let started = std::time::Instant::now();
+        assert!(cleaned(&plan, &mut catalog, true).unwrap_err().contains("too long"));
+        assert!(started.elapsed().as_secs() < 20);
+        plan.links.truncate(100);
+        assert_eq!(cleaned(&plan, &mut catalog, true).unwrap().links.len(), 100);
+    }
+
+    /// The game's own vehicles (`SW_GAME_ROM`) have both halves of every
+    /// joint but two of a debris crane, whose first halves lie in taken
+    /// cells, and all links on nodes but a few.
+    #[test]
+    fn the_games_vehicles_lose_no_half_and_few_links() {
+        let Ok(rom) = std::env::var("SW_GAME_ROM") else {
+            eprintln!("SW_GAME_ROM is not set: nothing checked");
+            return;
+        };
+        let rom = std::path::PathBuf::from(rom);
+        let mut catalog = Catalog::new(rom.join("data/definitions"));
+        let (mut folders, mut files) = (vec![rom.join("data")], Vec::new());
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "xml") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        let (mut vehicles, mut halves, mut links, mut moved, mut lost) = (0, 0, 0, Vec::new(), Vec::new());
+        let mut spent = [std::time::Duration::ZERO; 2];
+        for file in files {
+            let Ok(text) = std::fs::read(&file) else { continue };
+            let text = String::from_utf8_lossy(&text);
+            if !text.contains("<bodies") {
+                continue;
+            }
+            let Ok(plan) = Blueprint::parse(&text) else { continue };
+            let Ok(first) = dropped_in(&plan.bodies, &mut catalog) else { continue };
+            let started = std::time::Instant::now();
+            dropped_in(&plan.bodies, &mut catalog).unwrap();
+            spent[0] += started.elapsed();
+            let started = std::time::Instant::now();
+            let cleaned = cleaned(&plan, &mut catalog, true).unwrap();
+            spent[1] += started.elapsed();
+            vehicles += 1;
+            links += plan.links.len();
+            for (b, body) in plan.bodies.iter().enumerate() {
+                for (c, component) in body.components.iter().enumerate() {
+                    let half = crate::joint::is_half(&catalog.get(&component.definition).unwrap());
+                    halves += usize::from(half);
+                    assert!(first[b][c] == cleaned.gone[b][c] || half);
+                    if cleaned.gone[b][c] && !first[b][c] {
+                        lost.push(format!("{} {}", file.file_stem().unwrap().to_string_lossy(), component.definition));
+                    }
+                }
+            }
+            moved.extend(cleaned.links.into_iter().map(|(i, link)| (file.file_stem().unwrap().to_owned(), plan.links[i], link)));
+        }
+        println!("{vehicles} vehicle(s), {halves} half(s) of joints, {links} link(s); {moved:?}; without and with the links: {spent:.2?}");
+        assert_eq!(lost, ["ultimate_crane multibody_piston_suspension_b"; 2]);
+        assert!(vehicles > 300 && moved.len() < 20, "{moved:?}");
+    }
+
+    /// A microprocessor's voxel list is its own, an entry for each cell of
+    /// its plate: they count in the damping's test (`B+1948`), and a small
+    /// vehicle full of chips is braked twice as much in the air.
+    #[test]
+    fn a_microprocessor_counts_every_cell_of_its_plate() {
+        let mut chip = part("microprocessor", 0, [0, 0, 0], DEFAULT_ROTATION);
+        chip.chip = Some([2, 5]);
+        let block = part("01_block", 0, [0, 4, 0], DEFAULT_ROTATION);
+        let mut catalog = catalog();
+        let kinds: Vec<_> = [&chip, &block].iter().map(|c| catalog.get(&c.definition).unwrap()).collect();
+        assert_eq!(crate::state::entries(&[chip, block], &kinds, &[[2, 5], [0, 0]]), 11);
+    }
+
+    /// Counting the bodies that hold each cell drops what looking the cell
+    /// up in every other body does.
+    #[test]
+    fn dropped_as_by_looking_in_every_other_body() {
+        fn looked_up(bodies: &[BodyPlan], catalog: &mut Catalog) -> Vec<Vec<bool>> {
+            let own = |b: usize, c: usize, catalog: &mut Catalog| {
+                let (part, mut cells) = (&bodies[b].components[c], Vec::new());
+                octree_cells(part, &catalog.get(&part.definition).unwrap(), &mut cells);
+                cells
+            };
+            let mut octrees = vec![std::collections::HashSet::new(); bodies.len()];
+            let mut gone: Vec<Vec<bool>> = bodies.iter().map(|b| vec![false; b.components.len()]).collect();
+            for b in 0..bodies.len() {
+                for c in 0..gone[b].len() {
+                    let cells = own(b, c, catalog);
+                    let once: std::collections::HashSet<_> = cells.iter().copied().collect();
+                    gone[b][c] = once.len() < cells.len() || cells.iter().any(|cell| octrees[b].contains(cell) || cell.iter().any(|v| v.abs() > 255));
+                    if !gone[b][c] {
+                        octrees[b].extend(cells);
+                    }
+                }
+            }
+            for b in 0..bodies.len() {
+                for c in 0..gone[b].len() {
+                    let cells = own(b, c, catalog);
+                    if !gone[b][c] && cells.len() > 1 && cells.iter().any(|cell| (0..bodies.len()).any(|other| other != b && octrees[other].contains(cell))) {
+                        gone[b][c] = true;
+                        octrees[b].retain(|cell| !cells.contains(cell));
+                    }
+                }
+            }
+            gone
+        }
+        let mut seed = 7u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        let (mut kept, mut dropped) = (0, 0);
+        for _ in 0..60 {
+            let bodies: Vec<BodyPlan> = (0..4)
+                .map(|_| {
+                    let parts = (0..40).map(|_| {
+                        let edge = if next(20) == 0 { 250 } else { 0 };
+                        let at = [next(8) as i32 + edge, next(6) as i32, next(8) as i32];
+                        // Flattened, some cells of a wheel fall together.
+                        let turn = if next(10) == 0 { [1, 0, 0, 0, 0, 0, 0, 0, 1] } else { DEFAULT_ROTATION };
+                        part(if next(2) == 0 { "wheel" } else { "01_block" }, next(8) as u8, at, turn)
+                    });
+                    body(parts.collect())
+                })
+                .collect();
+            let gone = dropped_in(&bodies, &mut catalog()).unwrap();
+            assert_eq!(gone, looked_up(&bodies, &mut catalog()));
+            dropped += gone.iter().flatten().filter(|out| **out).count();
+            kept += gone.iter().flatten().filter(|out| !**out).count();
+        }
+        assert!(kept > 500 && dropped > 500, "{kept} {dropped}");
     }
 
     #[test]

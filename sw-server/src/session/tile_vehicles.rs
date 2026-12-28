@@ -20,13 +20,15 @@ impl Sessions {
         let (Some(world), Some(rom)) = (&self.world, rom) else { return };
         let (mut notes, mut absent) = (Vec::new(), Vec::new());
         for name in world.tile_vehicle_names() {
-            let path = rom.join("data").join("debris").join(format!("{name}.xml"));
+            let path = sw_core::mods::file(rom, &format!("data/debris/{name}.xml"));
             let Ok(text) = std::fs::read(&path) else {
                 absent.push(name);
                 continue;
             };
-            match Definition::cut(&String::from_utf8_lossy(&text), self.catalog.as_mut()) {
-                Ok(definitions) => drop(self.tile_definitions.insert(name, definitions)),
+            // Its first vehicle is static whatever its document says
+            // (`V+210 = 1`).
+            match Definition::cut_fixed(&String::from_utf8_lossy(&text), Some(true), self.catalog.as_mut(), &mut Default::default()) {
+                Ok(definitions) => drop(self.tile_definitions.insert(name, definitions.into_iter().map(Definition::shared).collect())),
                 Err(reason) => notes.push(format!("tiles: the vehicle {name:?} is left out: {reason}")),
             }
         }
@@ -44,16 +46,27 @@ impl Sessions {
     pub(super) fn put_tile_vehicles(&mut self, x: i32, y: i32) {
         let Some(world) = &self.world else { return };
         let mut missing: Vec<sw_core::worldgen::StaticVehicle> = Vec::new();
+        let mut extra: Vec<u32> = Vec::new();
         for v in world.tile_vehicles(x, y) {
             if sw_core::ground::out_of_season_in(v.seasonal_flags.as_deref(), self.event_flags) || !self.tile_definitions.contains_key(&v.name) {
                 continue;
             }
-            // 0x1404D0A60 ..: the distance of the records' places, `< 1.0`.
+            // 0x1404D0A60 ..: the distance of the places of the records with
+            // `V+210`, `< 1.0`. Once loaded that is the centre of mass: one
+            // that lies further from the place it was put at is not found,
+            // and is put again with the tile (a tile let go keeps nothing of
+            // the area's vehicle, `area+544`; `sub_1404D63D0`). Of several
+            // only the first is left (`V+0 = 1`).
             let near = |at: [f64; 3]| (0..3).map(|k| (v.at[12 + k] - at[k]).powi(2)).sum::<f64>() < 1.0;
-            let stands = world.records().filter(|r| r.definition.structure).any(|r| near(r.transform.pos));
-            if !stands && !missing.iter().any(|m| near([m.at[12], m.at[13], m.at[14]])) {
+            let mut stand: Vec<u32> = world.records().filter(|r| r.definition.is_static && !extra.contains(&r.id) && near(r.frame().pos)).map(|r| r.id).collect();
+            stand.sort_unstable();
+            extra.extend(stand.iter().skip(1));
+            if stand.is_empty() && !missing.iter().any(|m| near([m.at[12], m.at[13], m.at[14]])) {
                 missing.push(v.clone());
             }
+        }
+        for id in extra {
+            self.despawn_vehicle(id);
         }
         if missing.is_empty() {
             return;
@@ -63,7 +76,9 @@ impl Sessions {
             let record =
                 crate::vehicle::Record { on_map: false, player_created: false, editable: false, render: !v.invisible, ..crate::vehicle::Record::default() };
             let definitions = self.tile_definitions[&v.name].clone();
-            let records = vec![record; definitions.len()];
+            // The others of its document keep the constructor's.
+            let mut records = vec![crate::vehicle::Record { on_map: false, ..Default::default() }; definitions.len()];
+            records[0] = record;
             count += self.put_vehicles(&v.name, definitions, addon::transform_of(&v.at), &records, false).map_or(0, |ids| ids.len());
         }
         self.info(format!("tiles: ({x}, {y}) has {count} static vehicle(s) put on it"));

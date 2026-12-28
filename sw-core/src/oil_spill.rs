@@ -17,8 +17,10 @@ const BLOCK_SIDE: u32 = 32;
 /// Oil a cell keeps to itself.
 const STAYS: f32 = 200.0;
 /// What of a cell's oil goes into each cell about it, by
-/// `(dx + 1) * 3 + dz + 1`: a little everywhere, 0.02 with the drift to +x.
-const SPREAD: [f32; 9] = [0.0003125, 0.000625, 0.0003125, 0.000625, 0.99625 - 0.02, 0.000625, 0.0003125, 0.000625 + 0.02, 0.0003125];
+/// `(dx + 1) * 3 + dz + 1` (`xmmword_140A098F0`): a little everywhere, 0.02
+/// with the drift to +x.
+const SPREAD: [f32; 9] =
+    [0.0003125, 0.000625, 0.0003125, 0.000625, f32::from_bits(0x3F7F_0A3E) - 0.02, 0.000625, 0.0003125, 0.000625 + 0.02, 0.0003125];
 
 /// A change to tell addons of.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +76,16 @@ impl OilSpill {
         grids[self.grid_of(x, z)][x + SIDE * z] + 0.0
     }
 
+    /// Whether a place between these two, seen from above, may have oil.
+    pub fn may_reach(&self, low: [f64; 3], high: [f64; 3]) -> bool {
+        let Some(grids) = &self.grids else { return false };
+        // The same way as `cell`, kept to the grid: a box over its edge
+        // asks for more than it needs, never for less.
+        let of = |v: f64| ((v.clamp(-128_000.0, 128_000.0) / 1000.0) as f32 + 128.0).floor() as usize;
+        let cells = |k: usize| of(low[k])..=of(high[k]).max(of(low[k]));
+        cells(2).any(|z| cells(0).any(|x| grids.iter().any(|g| g[x % SIDE + SIDE * (z % SIDE)] > 0.0)))
+    }
+
     /// `sub_140278E70`: the oil of a place, as told; addons hear of it when
     /// it is more than none.
     pub fn set(&mut self, at: [f64; 3], amount: f32) {
@@ -117,6 +129,10 @@ impl OilSpill {
             self.textures.rotate_left(1);
             if let Some(grids) = &mut self.grids {
                 grids[self.data[1] as usize].fill(0.0);
+                // Not the original's: a sea clean again needs no grids.
+                if grids[self.data[0] as usize].iter().all(|v| *v == 0.0) {
+                    self.grids = None;
+                }
             }
         }
         if let Some(grids) = &mut self.grids {
@@ -217,6 +233,14 @@ mod tests {
         spill.set(at, -5.0);
         assert_eq!(spill.at(at), 0.0);
         assert_eq!(spill.tick(), []);
+        // Whom it may come to.
+        spill.set(at, 50.0);
+        let near = |x: f64, z: f64| spill.may_reach([x - 10.0, -5.0, z - 10.0], [x + 10.0, 5.0, z + 10.0]);
+        assert!(near(1500.0, -2500.0) && near(1001.0, -2999.0) && near(995.0, -2500.0) && near(2005.0, -1995.0));
+        assert!(!near(985.0, -2500.0) && !near(1500.0, -1985.0) && !near(-128_000.0, 127_999.0) && !near(1e9, f64::NAN));
+        assert!(!OilSpill::default().may_reach([-1e9; 3], [1e9; 3]) && spill.may_reach([-1e9; 3], [1e9; 3]));
+        spill.set(at, 0.0);
+        spill.tick();
         // Outside the grid and high above it there is no sea.
         for at in [[128_001.0, 0.0, 0.0], [0.0, 10_001.0, 0.0], [0.0, 0.0, -128_001.0]] {
             spill.set(at, 5.0);
@@ -244,6 +268,63 @@ mod tests {
         assert!(spill.is_empty());
         assert_eq!(spill.at(at), 0.0);
         assert_eq!(round(&mut spill), []);
+    }
+
+    /// What the original's `onOilSpill` said of 1000 set at (5000, 0, 5000)
+    /// (v1.15.33, run by itself on 2026-12-28): the spill, then its cells in
+    /// this order every 1024 ticks.
+    #[test]
+    fn a_spill_spreads_as_the_originals() {
+        let mut spill = OilSpill::default();
+        (0..421).for_each(|_| assert_eq!(spill.tick(), []));
+        spill.set([5000.0, 0.0, 5000.0], 1000.0);
+        spill.set([7400.0, 0.0, -5600.0], -5.0);
+        spill.set([200_000.0, 0.0, 0.0], 5.0);
+        let said = |c: Change| format!("{} {} {:.6} {:.6}", c.cell.0, c.cell.1, c.delta, c.total);
+        let mut after = |ticks: u32| (0..ticks).flat_map(|_| spill.tick()).map(said).collect::<Vec<_>>();
+        assert_eq!(after(107), ["5 5 1000.000000 1000.000000"]);
+        let first = [
+            "4 4 0.312500 0.312500",
+            "5 4 0.625000 0.625000",
+            "6 4 0.312500 0.312500",
+            "4 5 0.625000 0.625000",
+            "5 5 -23.749939 976.250061",
+            "6 5 20.624998 20.624998",
+            "4 6 0.312500 0.312500",
+            "5 6 0.625000 0.625000",
+            "6 6 0.312500 0.312500",
+        ];
+        assert_eq!(after(1), first);
+        let second = [
+            "4 4 0.305078 0.617578",
+            "5 4 0.610156 1.235156",
+            "6 4 0.305078 0.617578",
+            "4 5 0.610156 1.235156",
+            "5 5 -23.185913 953.064148",
+            "6 5 20.135157 40.760155",
+            "4 6 0.305078 0.617578",
+            "5 6 0.610156 1.235156",
+            "6 6 0.305078 0.617578",
+        ];
+        assert_eq!(after(1024), second);
+        let last = after(2048);
+        assert_eq!((last.len(), &last[13][..], &last[14][..]), (18, "5 5 -22.097656 908.331238", "6 5 19.190094 79.607193"));
+    }
+
+    /// A vehicle takes no more oil in than there is, and a sea that is clean
+    /// again needs no grids.
+    #[test]
+    fn a_clean_sea_costs_a_count_a_tick() {
+        let mut spill = OilSpill::default();
+        let at = [-10.0, 0.0, 1500.0];
+        spill.add(at, -5.0, 3);
+        assert!(spill.is_empty());
+        spill.add(at, 5.0, 3);
+        spill.add(at, -9.0, 3);
+        assert_eq!((spill.at(at), spill.is_empty()), (0.0, false));
+        assert_eq!(spill.tick(), [Change { cell: (-1, 1), delta: 5.0, total: 5.0, vehicle: 3 }]);
+        round(&mut spill);
+        assert!(spill.is_empty());
     }
 
     /// What a joining client is told reads back as the same oil, in the

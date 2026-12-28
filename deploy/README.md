@@ -99,6 +99,7 @@ Useful options of the server:
 | `--world FILE` | give players the world from a recording of the original server; without it a new world is made from the configuration's seed and the game's data (`rom`) |
 | `--replay FILE` | send a recording to clients word for word |
 | `--record FILE` | write down everything clients send, except handshakes with tickets |
+| `--draw-scripts M` | call `onDraw` of the scripts behind a monitor with a player within M metres (15 unless said), also when the picture comes over a radio, a connector or a cable, and for a worn headset or a scope in use; 0 is the original's behaviour |
 
 How to get a recording is described in the `README.md` at the root. The file must be
 readable by the server's account; `$SW_ROOT/replay/` is a convenient place. The path
@@ -157,7 +158,8 @@ curl -s "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?addr=AD
 ```
 
 A build reads the worlds of all earlier ones, not of later ones: before updating copy
-the `saves` folder, to be able to go back.
+the `saves` folder, to be able to go back. An earlier build that finds a later one's world
+moves it to `world.bin.bad` and starts a new one: put the copied folder back first.
 The world is kept between runs in `saves/<save_name>/world.bin` of the data folder;
 `--no-persist` in `live.conf` turns that off. The players' characters are kept in
 `players.bin` there either way, and `map.txt` says which map both are of: the seed, the

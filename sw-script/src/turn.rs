@@ -13,6 +13,10 @@
 //! waited for is always running: nothing waits for ever. Outside a batch
 //! nothing waits.
 //!
+//! Turns go into one another: a vehicle whose microprocessors are run side
+//! by side makes turns of its own for them, and each waits for those before
+//! it and for the vehicles before its own.
+//!
 //! On Windows the generator of Lua is MSVC's `rand()` written out, one
 //! state a thread as the C library has it; a batch's threads draw from the
 //! state of the thread that made the batch, as they would have, ticking
@@ -20,13 +24,17 @@
 
 use std::cell::Cell;
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The vehicles of one batch: how many of them, from the first, are done.
 pub struct Turns {
     state: Mutex<(usize, Vec<bool>)>,
     moved: Condvar,
-    /// The Lua generator's state of the thread that made the batch.
+    /// The Lua generator's state of the thread that made the batch, or that
+    /// it draws from itself.
     seed: usize,
+    /// The turn of the thread that made the batch, when it has one.
+    outer: Option<(*const Turns, usize)>,
 }
 
 thread_local! {
@@ -34,6 +42,14 @@ thread_local! {
     static MINE: Cell<Option<(*const Turns, usize)>> = const { Cell::new(None) };
     /// The Lua generator's state to draw from instead of this thread's.
     static SEED: Cell<usize> = const { Cell::new(0) };
+    /// See [`waited`].
+    static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// How long this thread has waited for its turns altogether: what a limit
+/// on a script's time leaves out, for one after the other nothing waits.
+pub fn waited() -> Duration {
+    WAITED.with(Cell::get)
 }
 
 extern "C" {
@@ -70,12 +86,20 @@ pub fn ordered<T>(work: impl FnOnce() -> T) -> T {
 }
 
 fn wait_for_turn() {
-    let Some((turns, k)) = MINE.with(Cell::get) else { return };
-    // SAFETY: set by `run_as` from a batch that outlives the call.
-    let turns = unsafe { &*turns };
-    let mut state = turns.state.lock().unwrap_or_else(|e| e.into_inner());
-    while state.0 < k {
-        state = turns.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+    let mut mine = MINE.with(Cell::get);
+    while let Some((turns, k)) = mine {
+        // SAFETY: set by `run_as` from a batch that outlives the call; the
+        // outer one outlives that.
+        let turns = unsafe { &*turns };
+        let mut state = turns.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 < k {
+            let began = Instant::now();
+            while state.0 < k {
+                state = turns.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            WAITED.with(|w| w.set(w.get() + began.elapsed()));
+        }
+        mine = turns.outer;
     }
 }
 
@@ -90,9 +114,12 @@ impl Turns {
     /// they draw from.
     pub fn new(count: usize) -> Turns {
         hooks();
-        // SAFETY: the address of this thread's own state.
-        let seed = unsafe { sw_lua_rand_own() } as usize;
-        Turns { state: Mutex::new((0, vec![false; count])), moved: Condvar::new(), seed }
+        let seed = match SEED.with(Cell::get) {
+            // SAFETY: the address of this thread's own state.
+            0 => unsafe { sw_lua_rand_own() as usize },
+            seed => seed,
+        };
+        Turns { state: Mutex::new((0, vec![false; count])), moved: Condvar::new(), seed, outer: MINE.with(Cell::get) }
     }
 
     /// Ticks the `k`-th vehicle of the batch on this thread: [`ordered`]
@@ -156,6 +183,60 @@ mod tests {
             let all: Vec<u32> = drawn.iter().flat_map(|d| d.lock().unwrap().clone()).collect();
             assert_eq!(all, (0..15).collect::<Vec<u32>>());
         }
+    }
+
+    /// The same with turns inside turns: each vehicle's parts draw in their
+    /// order, after every vehicle before it.
+    #[test]
+    fn parts_draw_in_their_order_within_their_vehicles_turn() {
+        for _ in 0..20 {
+            let drawn = Mutex::new(Vec::new());
+            let turns = Turns::new(4);
+            std::thread::scope(|scope| {
+                for k in 0..4usize {
+                    let (turns, drawn) = (&turns, &drawn);
+                    scope.spawn(move || {
+                        turns.run_as(k, || {
+                            let parts = Turns::new(3);
+                            std::thread::scope(|scope| {
+                                for j in 0..3usize {
+                                    let parts = &parts;
+                                    scope.spawn(move || {
+                                        parts.run_as(j, || {
+                                            std::thread::sleep(std::time::Duration::from_micros(((12 - 3 * k - j) * 50) as u64));
+                                            ordered(|| drawn.lock().unwrap().push((k, j)));
+                                        })
+                                    });
+                                }
+                            });
+                            ordered(|| drawn.lock().unwrap().push((k, 3)));
+                        })
+                    });
+                }
+            });
+            let wanted: Vec<(usize, usize)> = (0..4).flat_map(|k| (0..4).map(move |j| (k, j))).collect();
+            assert_eq!(*drawn.lock().unwrap(), wanted);
+        }
+    }
+
+    /// The time a thread waits for its turn is told apart.
+    #[test]
+    fn waiting_for_a_turn_is_counted() {
+        let turns = Turns::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| turns.run_as(0, || std::thread::sleep(Duration::from_millis(60))));
+            let second = scope.spawn(|| {
+                assert_eq!(waited(), Duration::ZERO);
+                turns.run_as(1, || {
+                    ordered(|| ());
+                    let once = waited();
+                    ordered(|| ());
+                    assert_eq!(waited(), once);
+                    once
+                })
+            });
+            assert!(second.join().unwrap() >= Duration::from_millis(10));
+        });
     }
 
     #[cfg(windows)]

@@ -283,11 +283,11 @@ fn the_first_spawn_fills_a_spawners_compartment_with_fuel() {
 fn the_outside_has_the_pressure_of_its_place() {
     assert!(near(sea_pressure(0.0), 1.0, 1e-6) && near(sea_pressure(1.0), 1.029, 1e-3) && near(sea_pressure(10.0), 1.28, 0.01));
     for depth in [0.0, 1.0, 2.0, 10.0, 1000.0] {
-        assert!(near(sea(depth, 20.0).level(), sea_pressure(depth), 1e-3), "{depth}");
+        assert!(near(sea(depth, 20.0, 0.0).level(), sea_pressure(depth), 1e-3), "{depth}");
     }
     assert!(near(air(0.0, 20.0).level(), 1.0, 1e-4));
     assert!(near(air(1000.0, 20.0).level(), air_pressure(1000.0), 1e-4) && air_pressure(1000.0) < 0.9);
-    assert!(near(outside(-2.0, 0.0, 20.0, 20.0).level(), 1.058, 1e-3) && near(outside(2.0, 0.0, 20.0, 20.0).level(), 1.0, 1e-3));
+    assert!(near(outside(-2.0, 0.0, 20.0, 20.0, 0.0).level(), 1.058, 1e-3) && near(outside(2.0, 0.0, 20.0, 20.0, 0.0).level(), 1.0, 1e-3));
     // The binary's constants (0x140227201..0x140227231): N2 0x417CAC08,
     // O2 0x40866666, CO2 0x3C03126E (not 0.008's 0x3C03126F); total 20.
     let a = air(0.0, 20.0);
@@ -362,7 +362,7 @@ fn a_port_under_water_fills_a_tank_and_a_vacuum_compartment() {
     let mut first = None;
     for tick in 0..40_000 {
         rig.begin();
-        let mut sea_there = sea(2.0, 20.0);
+        let mut sea_there = sea(2.0, 20.0, 0.0);
         let came = rig.port(0, &mut sea_there);
         first.get_or_insert((tick, came));
         rig.port(1, &mut tank);
@@ -396,7 +396,7 @@ fn a_pump_fills_a_sealed_compartment_to_its_head() {
         let mut rig = Rig::new(2, &[0, 0, 1, 1]);
         for _ in 0..40_000 {
             rig.begin();
-            let mut sea_there = sea(1.0, 20.0);
+            let mut sea_there = sea(1.0, 20.0, 0.0);
             rig.port(0, &mut sea_there);
             let (head, opening) = if on { (10.0, 1.0) } else { (0.0, 0.0) };
             between(&mut rig.slots, &mut rig.islands, 1, 2, head, opening, true, ALL);
@@ -596,8 +596,8 @@ fn the_outside_takes_the_airs_and_the_seas_own_temperature() {
     assert!(near(sea, temperature(field, 0.0, [0.0, -50.0, 0.0]), 1e-4), "{sea}");
     assert!(air != sea);
     // Under water the outside is the sea, at the sea's temperature.
-    assert_eq!(outside(-50.0, 0.0, air, sea).temp, sea);
-    assert_eq!(outside(100.0, 0.0, air, sea).temp, air);
+    assert_eq!(outside(-50.0, 0.0, air, sea, 0.0).temp, sea);
+    assert_eq!(outside(100.0, 0.0, air, sea, 0.0).temp, air);
 }
 
 /// A valve between a full island and an empty one, ticked thirty times;
@@ -732,7 +732,7 @@ fn what_leaves_a_nozzle_is_sprayed() {
     assert!(f.take_sprayed().is_empty());
 
     f.parts.clear();
-    let mut around = outside(1.0, -100.0, 20.0, 10.0);
+    let mut around = outside(1.0, -100.0, 20.0, 10.0, 0.0);
     let mut out = 0.0;
     for _ in 0..5 {
         fill(&mut f);
@@ -1380,6 +1380,97 @@ fn a_connection_evens_out_two_vehicles_fluid_as_two_islands_of_one() {
     assert_eq!(a.exchange(0, Some(&mut c), 0, 0.5).total, 0.0);
 }
 
+/// A pipe open to the sea lets its fuel out into it, which is oil on the
+/// sea there; oil on the sea comes in with the water, and is taken from it
+/// (`sub_1403561D0`, `sub_14027A370`).
+#[test]
+fn a_pipe_in_the_sea_lets_oil_out_and_takes_it_in() {
+    use crate::drive::power::Grid;
+    use crate::drive::{BodyFrame, Surroundings};
+    use crate::logic::sensor::Sensing;
+    use net::{Fluids, Kind, Part};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Sea(RefCell<crate::oil_spill::OilSpill>);
+    impl Sensing for Sea {
+        fn oil_spill(&self, at: [f64; 3]) -> f32 {
+            self.0.borrow().at(at)
+        }
+        fn spill_oil(&self, at: [f64; 3], amount: f32) {
+            self.0.borrow_mut().add(at, amount, 3);
+        }
+    }
+    impl Surroundings for Sea {
+        fn ray(&self, _: [f64; 3], _: [f32; 3], _: f32) -> Option<crate::drive::wheel::Contact> {
+            None
+        }
+        fn water(&self, _: f64, _: f64) -> f64 {
+            0.0
+        }
+        fn sensing(&self) -> &dyn Sensing {
+            self
+        }
+    }
+
+    let port = |slot| Part {
+        torque_slot: NONE,
+        body: 0,
+        component: 0,
+        fluid_slots: [NONE; 4],
+        kind: Kind::Port { slot, kind: 3, activate: false },
+        at: [0.0; 3],
+        compartment: NONE,
+        inputs: [NONE; 2],
+        outputs: [NONE; 2],
+        state_slots: [NONE; 8],
+        electric: NONE,
+        state: usize::MAX,
+        secondary_state: usize::MAX,
+        tertiary_state: usize::MAX,
+        slot_state: [usize::MAX; 2],
+        interactive: usize::MAX,
+        activate: usize::MAX,
+        rotation: usize::MAX,
+        composite: NONE,
+        voxels: 1.0,
+        facing: [1.0, 0.0, 0.0],
+        damaged: false,
+    };
+    let run = |island: Volume, sea: &Sea, ticks: usize| -> Volume {
+        let mut fluids = Fluids::default();
+        fluids.islands.push(island);
+        fluids.slots.push(Slot { island: 0, ..Slot::default() });
+        fluids.parts.push(port(0));
+        assert!(fluids.opens_outside());
+        let frame = BodyFrame::new([500.0, -1.0, 500.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 1.0);
+        for _ in 0..ticks {
+            fluids.begin();
+            fluids.tick(0, &[], &mut [], &mut [], &mut Grid::default(), &mut crate::drive::torque::Net::default(), Some((&frame, sea)));
+        }
+        fluids.islands[0]
+    };
+    // Diesel and jet fuel under pressure.
+    let mut fuel = Volume::empty(ISLAND_CAPACITY);
+    fuel.add(DIESEL, 0.6 * ISLAND_CAPACITY);
+    fuel.add(JET_FUEL, 0.3 * ISLAND_CAPACITY);
+    let sea = Sea::default();
+    let left = run(fuel, &sea, 200);
+    let spilt = sea.0.borrow().at([500.0, 0.0, 500.0]);
+    let gone = (fuel.vol[DIESEL] - left.vol[DIESEL]) + (fuel.vol[JET_FUEL] - left.vol[JET_FUEL]) - left.vol[OIL];
+    // What the pipe and the sea mix besides (`sub_140202270`) is not
+    // counted, the original's way.
+    assert!(gone > 3.5 && spilt < gone && spilt > 0.95 * gone, "{spilt} {gone} {left:?}");
+    assert!(sea.0.borrow_mut().tick().iter().all(|c| c.cell == (0, 0) && c.vehicle == 3 && c.delta > 0.0));
+    // An empty pipe under an oily sea.
+    let sea = Sea::default();
+    sea.0.borrow_mut().set([500.0, 0.0, 500.0], 20.0);
+    let filled = run(Volume::empty(ISLAND_CAPACITY), &sea, 200);
+    let taken = 20.0 - sea.0.borrow().at([500.0, 0.0, 500.0]);
+    assert!(taken > 0.0 && (taken / filled.vol[OIL] - 1.0).abs() < 0.05, "{taken} {filled:?}");
+    assert!((filled.vol[OIL] / filled.vol[SEA_WATER] - 1.0).abs() < 0.1, "half oil: {filled:?}");
+}
+
 /// What a tile's fluid trade marker looks for and does (`sub_1404D1D20`,
 /// `sub_14064FEA0` of v1.15.33).
 #[test]
@@ -1403,6 +1494,37 @@ fn a_fluid_trade_takes_the_first_largest_compartment_and_its_one_fluid() {
     let same = fluids.clone();
     assert!(!fluids.trade(0, 1, 13, 0.1) && !fluids.trade(0, 2, 1, 0.1) && !fluids.trade(2, 0, 1, 0.1));
     assert_eq!(fluids, same);
+}
+
+/// What a mod's script names for the record of a flow is not emptied first
+/// (v1.15.33 `sub_140254750`): the litre of diesel in it counts as moved.
+#[test]
+fn a_record_that_holds_something_counts_with_what_moves() {
+    let flow = |opening: f32, record: Option<&mut Volume>| {
+        let (mut island, mut w) = (Volume::empty(8.0), Volume::empty(8.0));
+        island.add(WATER, 4.0);
+        island.temp = 80.0;
+        let mut slot = Slot { granted: 0.5, ..Slot::default() };
+        match record {
+            Some(record) => to_volume_noted(&mut slot, &mut island, &mut w, 0.0, opening, false, false, 1 << WATER, record),
+            None => to_volume_noted_in_itself(&mut slot, &mut island, &mut w, 0.0, opening, true, false, 1 << WATER),
+        }
+        (slot.flow, island, w)
+    };
+    let mut record = Volume::empty(8.0);
+    let (litres, _, w) = flow(1.0, Some(&mut record));
+    assert_eq!((litres, w.temp, record.vol[WATER], record.temp), (5.0, 50.0, 0.5, 80.0));
+    let mut record = Volume::empty(8.0);
+    record.add(DIESEL, 1.0);
+    let (litres, island, w) = flow(1.0, Some(&mut record));
+    assert_eq!((record.vol[WATER], record.vol[DIESEL], record.total, record.temp), (0.5, 1.0, 1.5, 80.0));
+    assert_eq!((litres, island.vol[WATER], w.vol[WATER]), (15.0, 3.5, 0.5));
+    assert_eq!(w.temp, (1.5 * 80.0 + 0.5 * 20.0) / 2.0);
+    // Nothing moves: the record stays, and is taken for what did.
+    assert_eq!(flow(0.0, Some(&mut record)).0, 15.0);
+    // Named for the record of its own flow, a volume holds what came twice.
+    let (litres, island, w) = flow(1.0, None);
+    assert_eq!((litres, island.vol[WATER], w.vol[WATER], w.total, w.temp), (10.0, 3.5, 1.0, 1.0, 80.0));
 }
 
 /// A heater goes by what is in its compartment (`+132`), not by what fits:

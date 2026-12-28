@@ -39,13 +39,16 @@
 //! without `infinite_batteries` a button needs a battery. Not here yet:
 //! damage. Composite links carry between microprocessors and from seats.
 
+pub mod audio;
 pub mod burning;
 pub mod connector;
+pub mod crew;
 mod damaged;
 mod flicker;
 pub mod flooding;
 pub mod gate;
 pub mod hook;
+pub mod lua_part;
 pub mod misc;
 pub mod moving;
 pub mod parts;
@@ -54,6 +57,7 @@ pub mod screens;
 pub mod seeker;
 pub mod sensor;
 pub mod signal;
+pub mod sonar;
 pub mod weapon;
 mod written;
 
@@ -155,6 +159,8 @@ pub struct ButtonState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     Button(Button),
+    /// A mod's part with a script (class 66, [`lua_part`]).
+    Lua { lua: u32 },
     /// `input_value` (on/off, in) and whether it shines; its electric
     /// slot.
     Light { input: u32, light_is_on: bool, electric: u32 },
@@ -237,6 +243,38 @@ pub enum Kind {
     Nuclear { nuclear: u32 },
     /// A fluid component, bound into the drive network.
     Fluid { part: u32 },
+}
+
+/// How long a vehicle's microprocessors have to take together for them to be
+/// run side by side ([`crate::prof::clock`]: a tenth of a millisecond):
+/// waking a thread costs some microseconds.
+const CHIPS_SHARED_FROM: u64 = 300_000;
+
+/// A time taken, which is nothing of what a vehicle is: any two are equal.
+#[derive(Debug, Clone, Copy, Default)]
+struct Took(u64);
+
+impl PartialEq for Took {
+    fn eq(&self, _: &Took) -> bool {
+        true
+    }
+}
+
+impl Kind {
+    /// Whether the kind itself keeps something its tick may change; the
+    /// others only name a place in a list.
+    fn keeps(&self) -> bool {
+        match self {
+            Kind::Button(_) | Kind::Light { .. } | Kind::Indicator { .. } | Kind::LightDynamic(_) | Kind::ColourLight(_) => true,
+            Kind::Valve(_) | Kind::Panel { .. } | Kind::Moving(_) | Kind::Tank { .. } | Kind::Holder { .. } => true,
+            Kind::Stabilizer { .. } | Kind::Parachute { .. } | Kind::Chip { .. } | Kind::Gate { .. } => false,
+            Kind::Seat { .. } | Kind::Motor { .. } | Kind::Engine { .. } | Kind::Wheel { .. } | Kind::Propeller { .. } => false,
+            Kind::Rudder { .. } | Kind::Gear { .. } | Kind::Rotor { .. } | Kind::Gyro { .. } | Kind::Jet { .. } => false,
+            Kind::Rocket { .. } | Kind::Joint { .. } | Kind::Cell { .. } | Kind::Module { .. } | Kind::Signal { .. } => false,
+            Kind::Connector { .. } | Kind::Weapon { .. } | Kind::Misc { .. } | Kind::Hook { .. } => false,
+            Kind::Steam { .. } | Kind::Nuclear { .. } | Kind::Fluid { .. } | Kind::Lua { .. } => false,
+        }
+    }
 }
 
 /// What a button's bind (vt+24, `sub_14026E380`, 0x14026E469..
@@ -337,19 +375,48 @@ fn truncated(x: f32) -> i32 {
     }
 }
 
-/// A component whose step A can put an acoustic source in the world's
-/// one-tick list. Kept in component order, as `sub_1403CE920` calls vt+848.
+/// What of a vehicle puts an acoustic source in the world's one-tick list
+/// in step A (v1.15.33: `sub_140422860` for the vehicle, vt+832 for its
+/// components, body by body), in that order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AcousticEmitter {
     body: u32,
-    voxel: [f32; 3],
+    /// Where it is on the body's grid, metres from the grid's origin.
+    at: [f64; 3],
     kind: AcousticKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum AcousticKind {
+    /// `sub_14032B800`: a class-16 jammer (type 60).
     Jammer(u32),
+    /// `sub_1403264D0`: a sonar in its active mode.
     Sonar(u32),
+    /// `sub_1402A6540`: a propeller or a rotor, and its
+    /// `force_emitter_max_force`.
+    Propeller(u32, f32),
+    Rotor(u32, f32),
+    /// `sub_1402B3C20`.
+    Engine(u32),
+    /// `sub_1402B8C10`: a jet's part and its `engine_max_force`.
+    Jet(u32, f32),
+    /// `sub_140367050`: a motor or generator.
+    Motor(u32),
+    /// `sub_140422A90`: a modular engine's crank group.
+    Crank(u32),
+}
+
+/// A vehicle's acoustic source as [`Logic::acoustic_sources`] tells it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Noise {
+    pub body: u32,
+    /// Metres from the grid's origin.
+    pub at: [f64; 3],
+    pub strength: f32,
+    /// A crank group's: the original puts `at` through the body's
+    /// transform as if it counted from the centre of mass
+    /// (`sub_140422A90`), so its noise comes from beside the engine.
+    pub off_centre: bool,
 }
 
 /// The logic of one vehicle.
@@ -390,6 +457,8 @@ pub struct Logic {
     drive: Train,
     /// Which seat a voxel of a body belongs to.
     seats: HashMap<(u32, [i32; 3]), u32>,
+    /// What each seat has a character that is no player's do.
+    crews: Vec<crew::Crew>,
     /// The connectors (class 17), each of a part.
     connectors: Vec<connector::Connector>,
     /// The laser point sensors, by gate and body, and the links from
@@ -408,6 +477,8 @@ pub struct Logic {
     /// the world.
     radars: bool,
     looks: bool,
+    /// Its sonars, by their places among [`Logic::misc`]'s parts.
+    sonars: Vec<u32>,
     /// Whether a player sensor is among its gates.
     counts_people: bool,
     /// Radios, advanced radars, monitors, cameras and the like
@@ -421,8 +492,13 @@ pub struct Logic {
     pads: Vec<crate::drive::pad::Pad>,
     /// The time its scripts may take, with [`crate::chip::LUA_GUARD`].
     purse: crate::chip::Purse,
+    /// How long its microprocessors took in the last tick
+    /// ([`crate::prof::clock`]).
+    chips_took: Took,
     /// The monitors scripts draw on ([`screens`]).
-    screens: Vec<screens::Screen>,
+    screens: screens::Screens,
+    /// The wires of sound and the parts on them.
+    audio: audio::Net,
     /// The older wheels, the doors' leaves and the winches ([`moving`]).
     moving: moving::Moving,
     /// The parts that are holders of equipment ([`Kind::Holder`]).
@@ -453,6 +529,8 @@ pub struct Logic {
     misc: misc::Parts,
     /// The rope hooks ([`hook`]).
     hooks: Vec<hook::Hook>,
+    /// The mods' parts with a script.
+    lua_parts: Vec<lua_part::LuaPart>,
     /// The parts that are no hooks but take ropes (belts, coal chutes:
     /// [`hook::RopePart`]).
     rope_parts: Vec<hook::RopePart>,
@@ -551,6 +629,9 @@ impl Logic {
         logic.drive.fixed = plan.is_static;
         logic.drive.jets = jets.chains.iter().map(|(_, chain)| chain.clone()).collect();
         logic.drive.islands = rockets.islands.clone();
+        // Of each crank group its body, and how many members it has and
+        // the sum of their places: where its noise comes from.
+        let mut cranks: Vec<(u32, f64, [f64; 3])> = vec![(0, 0.0, [0.0; 3]); logic.drive.modular.e.len()];
         let mut seat_slots = vec![(true, NUMBER); 10];
         seat_slots.extend([(true, ON_OFF); 2 + HOTKEYS]);
         seat_slots.push((true, COMPOSITE));
@@ -614,7 +695,9 @@ impl Logic {
                 }
                 // Slots in the class's order: gives or takes, and what.
                 let (flags, drive) = (definition.flags, &definition.drive);
+                let scripted = if definition.class == lua_part::CLASS_LUA { lua_part::slots(&definition) } else { Vec::new() };
                 let slots: &[(bool, u32)] = match definition.class {
+                    lua_part::CLASS_LUA => &scripted,
                     CLASS_BUTTON => &[(false, ON_OFF), (true, ON_OFF), (false, ON_OFF), (true, NUMBER), (true, NUMBER)],
                     CLASS_LIGHT => &[(false, ON_OFF)],
                     CLASS_INDICATOR => &[(false, NUMBER), (false, NUMBER), (false, ON_OFF)],
@@ -724,6 +807,27 @@ impl Logic {
                 }
                 let part = logic.parts.len() as u32;
                 let kind = match definition.class {
+                    // Its connections for the nodes of each kind, in their
+                    // order (`sub_1402A0650`).
+                    lua_part::CLASS_LUA => {
+                        let count = |kind: u32| definition.nodes.iter().filter(|n| n.kind == kind).count() as u32;
+                        let shafts = (0..count(crate::drive::shafts::TORQUE_NODE))
+                            .map(|rank| logic.drive.net.add_slot(shafts.island(b, c, rank)) as u32)
+                            .collect();
+                        let ends = lua_part::Ends {
+                            shafts,
+                            pipes: logic.drive.fluids.connections(b, c).collect(),
+                            wires: (0..count(power::ELECTRIC_NODE)).map(|k| electric.slot(b, c, k)).collect(),
+                            contents: [crate::fluid::Volume::empty(0.0); 4],
+                            sounds: definition.sounds,
+                            mount: Some(crate::drive::Mount::new(component.position, component.rotation, component.mirror, [0.0; 3])),
+                            ..lua_part::Ends::of(&definition, &places)
+                        };
+                        let source = definition.script.clone().unwrap_or_else(|| [].into());
+                        let one = lua_part::LuaPart::new(b as u32, source, ends, logic.lua_parts.first());
+                        logic.lua_parts.push(one);
+                        Kind::Lua { lua: logic.lua_parts.len() as u32 - 1 }
+                    }
                     weapon::CLASS_WEAPON => {
                         let weapon = logic.weapons.add(&definition, &places);
                         logic.weapons.place(weapon, b, c, plan, electric.slot(b, c, 0));
@@ -841,9 +945,10 @@ impl Logic {
                             );
                             logic.acoustic_emitters.push(AcousticEmitter {
                                 body: b as u32,
-                                voxel: Mount::new(component.position, component.rotation, component.mirror, [0.0; 3]).position,
+                                at: component.position.map(|v| f64::from(v as f32 * crate::definition::VOXEL)),
                                 kind: AcousticKind::Sonar(index),
                             });
+                            logic.sonars.push(index);
                         }
                         Kind::Misc { misc: index }
                     }
@@ -1037,7 +1142,7 @@ impl Logic {
                         if made.gate_type == 60 {
                             logic.acoustic_emitters.push(AcousticEmitter {
                                 body: b as u32,
-                                voxel: mount.position,
+                                at: mount.position.map(f64::from),
                                 kind: AcousticKind::Jammer(logic.gates.len() as u32),
                             });
                         }
@@ -1063,6 +1168,8 @@ impl Logic {
                         let settings = plan.drive(b, c);
                         let mount = Mount::new(component.position, component.rotation, component.mirror, [0.0; 3]);
                         let mut shaft = |rank: u32| train.net.add_slot(shafts.island(b, c, rank)) as u32;
+                        let emitters = &mut logic.acoustic_emitters;
+                        let mut noisy = |kind: AcousticKind| emitters.push(AcousticEmitter { body: b as u32, at: mount.position.map(f64::from), kind });
                         let wire = electric.slot(b, c, 0);
                         // Whether its sample cell is in a closed
                         // compartment, for the classes that ask.
@@ -1093,13 +1200,16 @@ impl Logic {
                                     logic.seats.entry((b as u32, component.place(voxel.position))).or_insert(seat);
                                 }
                                 logic.seats.entry((b as u32, component.position)).or_insert(seat);
-                                train.seats.push(train::Seat { params, state, occupied: false, numbers: places[0], bools: places[10], composite: places[60] });
+                                let pipe = train.fluids.pipes(b, c)[0];
+                                let air = crate::fluid::Volume::empty(train::SEAT_AIR);
+                                train.seats.push(train::Seat { params, state, occupied: false, numbers: places[0], bools: places[10], composite: places[60], pipe, air });
                                 Kind::Seat { seat }
                             }
                             CLASS_ELECTRIC if drive.electric_type <= 1 => {
                                 let params = MotorParams { max_force: drive.force_emitter_max_force, magnitude: drive.electric_magnitude };
                                 let generator = drive.electric_type != ELECTRIC_MOTOR;
                                 let slot = shaft(0);
+                                noisy(AcousticKind::Motor(train.motors.len() as u32));
                                 train.motors.push(train::Motor { params, state: MotorState::default(), generator, axis: places[0], slot, electric: wire, output: places[2] });
                                 Kind::Motor { motor: train.motors.len() as u32 - 1 }
                             }
@@ -1154,6 +1264,14 @@ impl Logic {
                                 let pipes = modular::pipe_codes(module.kind).map(|code| code.and_then(rank_of).and_then(|r| slots.get(r).copied()).unwrap_or(crate::fluid::NONE));
                                 train.modular.fluid.pipes.push(pipes);
                                 train.modular.fluid.buffers.push(crate::fluid::Volume::empty(modular::buffer_capacity(module.kind)));
+                                if let Some(place) = cranks.get_mut(module.e as usize) {
+                                    // The mean of its members' places.
+                                    place.0 = b as u32;
+                                    place.1 += 1.0;
+                                    for k in 0..3 {
+                                        place.2[k] += f64::from(module.position[k]);
+                                    }
+                                }
                                 train.modular.modules.push(module);
                                 Kind::Module { module: train.modular.modules.len() as u32 - 1 }
                             }
@@ -1169,6 +1287,7 @@ impl Logic {
                                 // hundred ticks in, recorded; 13.9 / 17.1 from 20).
                                 let mut state = EngineState::new(&params);
                                 state.temperature = settings.engine_temp.unwrap_or(0.0);
+                                noisy(AcousticKind::Engine(train.engines.len() as u32));
                                 train.engines.push(train::Engine {
                                     params,
                                     pipes,
@@ -1232,6 +1351,7 @@ impl Logic {
                                 let slot = first;
                                 let count = settings.blade_count.unwrap_or(4).clamp(2, 8);
                                 let blades = crate::flight::rotor::RotorBlades::of(flags, drive, settings.blade_length.unwrap_or(0.5), count, &mount);
+                                noisy(AcousticKind::Rotor(train.rotors.len() as u32, drive.force_emitter_max_force));
                                 train.rotors.push(train::Rotor {
                                     params,
                                     state: RotorState::new(pitch),
@@ -1269,6 +1389,8 @@ impl Logic {
                             CLASS_JET => {
                                 let (chain, part) = jets.places.get(&(b, c)).copied().unwrap_or((u32::MAX, 0));
                                 let slot = shaft(0);
+                                // A duct never turns, but is a source too.
+                                noisy(AcousticKind::Jet(if chain == u32::MAX { u32::MAX } else { train.jet_parts.len() as u32 }, drive.engine_max_force));
                                 if chain == u32::MAX {
                                     continue;
                                 }
@@ -1326,6 +1448,7 @@ impl Logic {
                                 // blades as a body too (`sub_1402505D0`).
                                 let count = settings.blade_count.unwrap_or(4).clamp(2, 8);
                                 let blades = crate::flight::rotor::RotorBlades::of(flags, drive, settings.blade_length.unwrap_or(0.5), count, &mount);
+                                noisy(AcousticKind::Propeller(train.propellers.len() as u32, drive.force_emitter_max_force));
                                 train.propellers.push(train::Propeller {
                                     params,
                                     state: PropellerState::new(pitch),
@@ -1371,8 +1494,20 @@ impl Logic {
                                 let pair = joints.iter().position(|p| p.a == (b, c)).unwrap_or(0) as u32;
                                 let params = joint::Params::of(&definition, component.mirror, &settings, joint::track(plan, catalog, b, c));
                                 let (input, bools, output) = (places[0], [places[1], places[2]], places[3]);
-                                train.joints.push(train::Joint { params, state: joint::State::default(), pair, input, bools, output, has_output: bound[3], wake: false, electric: wire });
-                                Kind::Joint { joint: train.joints.len() as u32 - 1 }
+                                train.joints.push(train::Joint { params, state: joint::State::default(), pair, input, bools, output, has_output: bound[3], wake: false, electric: wire, pipe: None });
+                                let joint = train.joints.len() as u32 - 1;
+                                if definition.flags & joint::FLAG_PUMPJACK != 0 {
+                                    train.jacks.push(train::Jack {
+                                        joint,
+                                        slot: train.fluids.pipes(b, c)[0],
+                                        sign: if component.mirror & 2 != 0 { -1.0 } else { 1.0 },
+                                        range: drive.constraint_range_of_motion,
+                                        pressure: drive.pump_pressure,
+                                        volume: crate::steam::Volume::empty(0.0),
+                                        x: 0.0,
+                                    });
+                                }
+                                Kind::Joint { joint }
                             }
                             _ => {
                                 // A gearbox that states no gear has the
@@ -1419,6 +1554,7 @@ impl Logic {
         // (`crate::joint`).
         logic.drive.join(&joints, &shafts);
         logic.drive.make_tracks();
+        logic.assign_crews(plan, catalog);
         logic.nuclear.join(plan, catalog);
         // The bogies, owners and islands of the train wheels, body by body
         // (`sub_1403C5B40`), and the train pistons on their couplings.
@@ -1435,28 +1571,35 @@ impl Logic {
             }
         }
         // And fluid, each half that passes it to its partner's connection
-        // both ways (`sub_14026B300`, class 7's vt+848: not with flag 0x80;
-        // flag 0x4000, the pump jack's own pumping, is not ported).
-        for pair in joints.iter().filter(|p| p.class == joint::CLASS_JOINT) {
-            for (me, other) in [(pair.a, pair.b), (pair.b, pair.a)] {
-                let Some(flags) = plan.bodies.get(me.0).and_then(|body| body.components.get(me.1)).and_then(|c| catalog.get(&c.definition).ok()).map(|d| d.flags) else { continue };
-                let (mine, theirs) = (logic.drive.fluids.pipes(me.0, me.1)[0], logic.drive.fluids.pipes(other.0, other.1)[0]);
-                if flags & 0x4080 == 0 && mine != crate::fluid::NONE && theirs != crate::fluid::NONE {
-                    logic.drive.fluid_joints.push([mine, theirs]);
-                }
+        // both ways (`sub_14026B300`, class 7's step B: not with flag 0x80,
+        // which every "b" half has; with flag 0x4000 it is a pump jack,
+        // [`train::Jack`]).
+        for (index, pair) in joints.iter().enumerate().filter(|(_, p)| p.class == joint::CLASS_JOINT) {
+            let ((me, other), half) = ((pair.a, pair.b), logic.drive.joints.iter().position(|j| j.pair == index as u32));
+            let (Some(half), Some(flags)) =
+                (half, plan.bodies.get(me.0).and_then(|body| body.components.get(me.1)).and_then(|c| catalog.get(&c.definition).ok()).map(|d| d.flags))
+            else {
+                continue;
+            };
+            let (mine, theirs) = (logic.drive.fluids.pipes(me.0, me.1)[0], logic.drive.fluids.pipes(other.0, other.1)[0]);
+            if flags & 0x4080 == 0 && mine != crate::fluid::NONE && theirs != crate::fluid::NONE {
+                logic.drive.joints[half].pipe = Some([mine, theirs]);
             }
         }
+        logic.couple_jacks(plan, catalog);
         // A winch (class 20, `winch_*`, `water_hose`) passes fluid to its
         // hook the same way, whatever its flags: its step B (vt+856,
         // `sub_1402F6530`) is `sub_1402027B0(comp+560, partner+560, 0, 1,
         // 0, -1)` whenever it has a partner (`comp+328`). The hook ("b"
         // half, class 7 with flag 0x80) passes nothing itself.
-        for pair in joints.iter().filter(|p| p.class == joint::CLASS_WINCH) {
+        for (index, pair) in joints.iter().enumerate().filter(|(_, p)| p.class == joint::CLASS_WINCH) {
             let (mine, theirs) = (logic.drive.fluids.pipes(pair.a.0, pair.a.1)[0], logic.drive.fluids.pipes(pair.b.0, pair.b.1)[0]);
-            if mine != crate::fluid::NONE && theirs != crate::fluid::NONE {
-                logic.drive.fluid_joints.push([mine, theirs]);
+            if let Some(winch) = logic.moving.winches.iter_mut().find(|w| w.pair == index as u32) {
+                winch.pipe = (mine != crate::fluid::NONE && theirs != crate::fluid::NONE).then_some([mine, theirs]);
             }
         }
+        // The crank groups are heard before the vehicle's components.
+        logic.acoustic_emitters.splice(0..0, cranks.iter().enumerate().map(|(e, (body, count, sum))| AcousticEmitter { body: *body, at: sum.map(|v| v / count.max(1.0)), kind: AcousticKind::Crank(e as u32) }));
         logic.emp_slots = electric.slots_by_body();
         logic.drive.power = electric.grid;
         logic.draws = logic.drive.power.has_stores()
@@ -1494,17 +1637,8 @@ impl Logic {
         // The tracks' chains (`sub_1403BFC10`).
         connector::link_tracks(&mut logic.connectors, &track_cells);
         logic.damage = crate::damage::Damage::of(plan, catalog);
-        let of = |p: &Part| (p.body as usize, p.component as usize);
-        let chips: Vec<_> = logic.parts.iter().filter(|p| matches!(p.kind, Kind::Chip { .. })).map(of).collect();
-        let monitors: Vec<_> = logic
-            .parts
-            .iter()
-            .filter_map(|p| match p.kind {
-                Kind::Signal { signal } if matches!(logic.signals[signal as usize], signal::Signal::Monitor(_)) => Some((signal, of(p).0, of(p).1)),
-                _ => None,
-            })
-            .collect();
-        logic.screens = screens::of(plan, catalog, &chips, &monitors, &logic.chips);
+        logic.screens = screens::of(plan, catalog, &logic.parts, &logic.signals, &logic.chips);
+        logic.audio = audio::Net::of(plan, catalog, &logic.parts, &logic.gates, &logic.signals, &logic.hooks);
         logic.weapons.join(plan, catalog, &logic.damage);
         logic
     }
@@ -1556,18 +1690,64 @@ impl Logic {
         &self.gates
     }
 
-    /// Sources for the world's step-A pass, in component order. The
-    /// class-16 jammer and class-57 sonar flags are from their previous
-    /// step B (`sub_1402D74D0`, `sub_1402D22E0`).
-    pub fn acoustic_sources(&self) -> impl Iterator<Item = (u32, [f32; 3], f32)> + '_ {
-        self.acoustic_emitters.iter().filter_map(|emitter| {
+    /// Its sources for the world's step-A pass, as its parts were left by
+    /// their last step B. One that makes no noise now is told too: the
+    /// original has it in its list, where a sonar's merging meets it.
+    pub fn acoustic_sources(&self) -> impl Iterator<Item = Noise> + '_ {
+        let train = &self.drive;
+        // `sub_1402A6330`: the blades it has left, of eight, when its
+        // definition has them count.
+        let blades = |scales: bool, active: u32| if scales { active as f32 * 0.125 } else { 1.0 };
+        self.acoustic_emitters.iter().filter_map(move |emitter| {
             let strength = match emitter.kind {
                 AcousticKind::Jammer(gate) if self.gates[gate as usize].jamming => 170.0,
-                AcousticKind::Sonar(index)
-                    if matches!(&self.misc.list[index as usize].work, misc::Work::Sonar { active: true, .. }) => 235.0,
-                _ => return None,
+                AcousticKind::Sonar(index) if matches!(&self.misc.list[index as usize].work, misc::Work::Sonar(sonar) if sonar.active) => 235.0,
+                AcousticKind::Jammer(_) | AcousticKind::Sonar(_) => return None,
+                AcousticKind::Propeller(index, force) => {
+                    let p = &train.propellers[index as usize];
+                    ((blades(p.params.blade_count_scales_inertia, p.blade_state.active_count(p.params.blades as u32)) * force) * p.state.prop_vel) / 4000.0
+                }
+                AcousticKind::Rotor(index, force) => {
+                    let r = &train.rotors[index as usize];
+                    ((blades(r.params.blade_count_scales_inertia, r.blade_state.active_count(r.params.blades as u32)) * force) * r.state.prop_vel) / 4000.0
+                }
+                AcousticKind::Engine(index) => {
+                    let e = &train.engines[index as usize];
+                    (e.params.size * e.state.rps) / 10000.0
+                }
+                AcousticKind::Jet(index, force) => {
+                    let part = train.jet_parts.get(index as usize).and_then(|j| train.jets.get(j.chain as usize)?.parts.get(j.part as usize));
+                    (force * part.map_or(0.0, |p| p.rps)) / 10000.0
+                }
+                AcousticKind::Motor(index) => {
+                    let m = &train.motors[index as usize];
+                    (m.params.max_force * m.state.rotations_per_second) / 10.0
+                }
+                AcousticKind::Crank(e) => {
+                    let e = &train.modular.e[e as usize];
+                    (e.inertia * e.rps) / 10000.0
+                }
             };
-            Some((emitter.body, emitter.voxel, strength))
+            Some(Noise { body: emitter.body, at: emitter.at, strength: strength.abs(), off_centre: matches!(emitter.kind, AcousticKind::Crank(_)) })
+        })
+    }
+
+    /// Whether a sonar is among its parts.
+    pub fn sonars(&self) -> bool {
+        !self.sonars.is_empty()
+    }
+
+    /// Whether a sonar may listen in the coming tick, and whether one may
+    /// ping: the world then has to collect what makes noise, or what a ping
+    /// comes back from ([`sensor::Sensing::sonar_sources`],
+    /// [`sensor::Sensing::sonar_targets`]). Their inputs are already what
+    /// the tick finds: links carry after the parts.
+    pub fn sonars_want(&self) -> (bool, bool) {
+        self.sonars.iter().fold((false, false), |(listens, pings), index| {
+            let part = &self.misc.list[*index as usize];
+            let misc::Work::Sonar(sonar) = &part.work else { return (listens, pings) };
+            let [on, mode] = [0, 1].map(|i| self.bools[part.places[i] as usize]);
+            (listens || on && !mode, pings || on && mode && !sonar.active)
         })
     }
 
@@ -1576,7 +1756,11 @@ impl Logic {
     /// body's frame ([`Logic::tick_in`]) whenever the body moves, also
     /// when nothing drives it.
     pub fn senses(&self) -> bool {
-        self.gates.iter().any(|g| gate::is_sensor(u32::from(g.gate_type)) || (g.gate_type == 46 && !g.rail_searched))
+        // Voices are picked up and heard, and monitors watched, at rest too.
+        !self.audio.is_empty()
+            || !self.screens.is_idle()
+            || !self.lua_parts.is_empty()
+            || self.gates.iter().any(|g| gate::is_sensor(u32::from(g.gate_type)) || (g.gate_type == 46 && !g.rail_searched))
             || self.signals.iter().any(signal::Signal::looks)
             // A laser beacon leaves its spot where it is, at rest too.
             || self.lamps.iter().any(|l| l.beacon.is_some())
@@ -1810,6 +1994,10 @@ impl Logic {
                     state[53] = u8::from(*value_bool);
                 }
                 Kind::Chip { chip } => self.chips[*chip as usize].write_state(state, &self.bools, &self.numbers, &self.composites),
+                Kind::Lua { lua } => {
+                    let drive = &self.drive;
+                    self.lua_parts[*lua as usize].write_state(state, &self.bools, &self.numbers, &self.composites, &drive.net, &drive.fluids, &drive.power);
+                }
                 // After its damage, four instruments of 9 bytes each, then
                 // its slots (the recorded panels' states are 338 bytes).
                 Kind::Panel { shown, gauges: true, input, output, backlight, electric, light_is_on, .. } if len >= 4 + 4 * 9 => {
@@ -1900,6 +2088,7 @@ impl Logic {
                     for (which, trim) in s.state.input.trim.iter().enumerate() {
                         state[406 + 4 * which..410 + 4 * which].copy_from_slice(&trim.to_le_bytes());
                     }
+                    crate::fluid::net::Fluids::write_slot_state(state, 434, self.drive.fluids.slots.get(s.pipe as usize));
                 }
                 Kind::Motor { motor } if len == 83 => {
                     let m = &self.drive.motors[*motor as usize];
@@ -2060,6 +2249,9 @@ impl Logic {
                     state[58..62].copy_from_slice(&j.state.prev_rotation.to_le_bytes());
                     state[62..66].copy_from_slice(&j.state.total_rotation.to_le_bytes());
                     state[66..70].copy_from_slice(&j.state.axis_value.to_le_bytes());
+                    if let Some(jack) = self.drive.jacks.iter().find(|k| k.joint == *joint) {
+                        crate::steam::write_volume(&jack.volume, false, &mut state[70..134]);
+                    }
                 }
                 Kind::Holder { electric, fluid, .. } if len == 54 => {
                     power::write_slot(state, 26, self.drive.power.slots.get(*electric as usize));
@@ -2087,6 +2279,7 @@ impl Logic {
                         self.rail_wheels.write_state(wheel, state, &self.drive.net);
                     }
                     self.misc.write_torque(*misc, state, &self.drive.net);
+                    self.misc.write_pipes(*misc, state, &self.drive.fluids);
                 }
                 Kind::Hook { hook, .. } => self.hooks[*hook as usize].write_state(state, &self.bools, &self.numbers, &self.composites),
                 kind => written::write(self, kind, state),
@@ -2311,12 +2504,10 @@ impl Logic {
     /// given (`sub_1404E45B0`'s stock gate): coal and rod uranium only as
     /// far as the tile's `coal` and `uranium` go, which are drawn down.
     /// The fill of the physics' first load is then passed over. Returns
-    /// whether either fell short.
-    pub fn fill_resources_from(&mut self, coal: &mut u32, uranium: &mut u32) -> bool {
+    /// whether each fell short.
+    pub fn fill_resources_from(&mut self, coal: &mut u32, uranium: &mut u32) -> [bool; 2] {
         self.resources_filled = true;
-        let short_coal = self.steam.fill_coal_from(coal);
-        let short_fuel = self.nuclear.fill_fuel_from(uranium);
-        short_coal | short_fuel
+        [self.steam.fill_coal_from(coal), self.nuclear.fill_fuel_from(uranium)]
     }
 
     /// Takes in what the layout of the vehicle's state knows of its
@@ -2371,6 +2562,55 @@ impl Logic {
                 Some((at, slot))
             })
             .collect();
+    }
+
+    /// Which pump jack stands on which swivel: their couplings of type
+    /// `oil_rig` (the loader's matcher `sub_1404180F0`; the slots `+728`
+    /// and `+368` that `sub_1403B4360` and `sub_1402BEBC0` give it).
+    fn couple_jacks(&mut self, plan: &Blueprint, catalog: &mut Catalog) {
+        if self.drive.jacks.is_empty() {
+            return;
+        }
+        for (b, body) in plan.bodies.iter().enumerate() {
+            let jacks: Vec<(usize, u32)> = self
+                .parts
+                .iter()
+                .filter(|p| p.body == b as u32)
+                .filter_map(|p| match p.kind {
+                    Kind::Joint { joint } => Some((p.component as usize, self.drive.jacks.iter().position(|j| j.joint == joint)? as u32)),
+                    _ => None,
+                })
+                .collect();
+            if jacks.is_empty() {
+                continue;
+            }
+            let kinds: Vec<_> = body.components.iter().map(|c| catalog.get(&c.definition).ok()).collect();
+            let joined = crate::steam::joined_coupling_pairs(body, &kinds);
+            for (component, jack) in jacks {
+                let Some((other, _)) = joined[component].first().copied().flatten() else { continue };
+                let there = self.parts.iter().find(|p| p.body == b as u32 && p.component == other as u32);
+                if let Some(Part { kind: Kind::Misc { misc }, .. }) = there {
+                    if let Some((_, rig)) = self.misc.rig_mut(*misc) {
+                        rig.jack = Some(jack);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The mods' parts with a script, each with its component.
+    pub fn lua_parts(&mut self) -> impl Iterator<Item = (u32, u32, &mut lua_part::LuaPart)> {
+        let owners = self.parts.iter().filter(|p| matches!(p.kind, Kind::Lua { .. })).map(|p| (p.body, p.component));
+        owners.zip(&mut self.lua_parts).map(|((body, component), part)| (body, component, part))
+    }
+
+    /// The heat its parts' scripts give out.
+    pub fn script_heat(&self) -> impl Iterator<Item = crate::hazards::ScriptHeat> + '_ {
+        self.lua_parts.iter().filter_map(lua_part::LuaPart::heat)
+    }
+
+    pub fn has_lua_parts(&self) -> bool {
+        !self.lua_parts.is_empty()
     }
 
     /// The game's `infinite_batteries`: every part gets all the
@@ -2464,6 +2704,11 @@ impl Logic {
         self.drive.seats.get_mut(seat as usize).filter(|s| s.params.takes_input()).map(|s| &mut s.state.input)
     }
 
+    /// The same, to read.
+    pub fn seat_now(&self, seat: u32) -> Option<&SeatInput> {
+        self.drive.seats.get(seat as usize).filter(|s| s.params.takes_input()).map(|s| &s.state.input)
+    }
+
     /// A seat's inputs as an addon's `setVehicleSeat` puts them, whatever
     /// the seat's nodes and whoever sits in it (`sub_140606AA0`): the other
     /// axes and every other hotkey let go, the look and the trims kept.
@@ -2487,6 +2732,46 @@ impl Logic {
                 s.state.leave();
             }
         }
+        if !occupied {
+            self.audio.sit(seat, None);
+            self.screens.sit(seat, false);
+        }
+    }
+
+    /// Whose headset a seat's is: the player's who sits in it.
+    pub fn wear_headset(&mut self, seat: u32, peer: u16) {
+        self.audio.sit(seat, Some(peer));
+        self.screens.sit(seat, true);
+    }
+
+    /// The pictures with a script behind them ([`screens`]).
+    pub fn screens(&self) -> &screens::Screens {
+        &self.screens
+    }
+
+    /// What one of the vehicle's ends sends is looked at.
+    pub fn want_picture(&mut self, wish: screens::Wish) {
+        self.screens.want(wish);
+    }
+
+    /// The vehicle's sound ([`audio`]).
+    pub fn audio(&self) -> &audio::Net {
+        &self.audio
+    }
+
+    /// Its microphones pick up who talks near them (peer, place), at the
+    /// end of the session's tick.
+    pub fn gather_voices(&mut self, talkers: &[(u16, [f64; 3])]) {
+        self.audio.gather(talkers);
+    }
+
+    /// The audio [`Logic::hook_sends`] goes with, if the hook has any.
+    pub fn hook_sends_voice(&self, hook: u32, rope: usize) -> Option<audio::Voice> {
+        self.audio.hook_sends(&self.hooks, hook, rope)
+    }
+
+    pub fn hook_receive_voice(&mut self, hook: u32, second: bool, voice: audio::Voice) {
+        self.audio.hook_receives(&self.hooks, hook, second, voice);
     }
 
     /// The vehicle's ray-cast wheels in the order of its parts, as event
@@ -2599,6 +2884,7 @@ impl Logic {
     /// A hook's rope went: its on/off and composite outputs are reset
     /// (`sub_14043B5B0`, vt+72 of the slots `+944`, `+728`).
     pub fn hook_receive_reset(&mut self, hook: u32) {
+        self.audio.hook_resets(hook);
         let Some(h) = self.hooks.get(hook as usize) else { return };
         if let Some(p) = h.slot_index(hook::Slot::OutputBool) {
             if let Some(b) = self.bools.get_mut(p as usize) {
@@ -2969,6 +3255,19 @@ impl Logic {
         true
     }
 
+    /// Whether its microprocessors are worth other threads' help
+    /// ([`crate::workers::share`]).
+    pub fn wants_help(&self) -> bool {
+        self.shares_chips() && (!self.purse.is_behind() || !crate::chip::LUA_GUARD.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// With a mod's part that runs a script the microprocessors stay at
+    /// their places among the parts: all scripts draw at random from one
+    /// source, one after the other.
+    fn shares_chips(&self) -> bool {
+        self.chips.len() > 1 && self.chips_took.0 >= CHIPS_SHARED_FROM && self.lua_parts.is_empty()
+    }
+
     /// One tick: every part works on its slots, then every link carries
     /// its value over. Returns whether anything is other than before.
     pub fn tick(&mut self) -> bool {
@@ -2996,7 +3295,19 @@ impl Logic {
     /// ([`train::frame`]), and every part works with that of the body it
     /// is on.
     pub fn tick_bodies<W: Surroundings>(&mut self, place: Option<(&[BodyFrame], &W)>, stir: bool) -> bool {
+        self.tick_telling::<W, true>(place, stir)
+    }
+
+    /// The same without telling whether anything changed, which the server
+    /// does not ask: with thousands of values that costs as much as many a
+    /// part.
+    pub fn run_bodies<W: Surroundings>(&mut self, place: Option<(&[BodyFrame], &W)>, stir: bool) {
+        self.tick_telling::<W, false>(place, stir);
+    }
+
+    fn tick_telling<W: Surroundings, const TELL: bool>(&mut self, place: Option<(&[BodyFrame], &W)>, stir: bool) -> bool {
         let mut changed = false;
+        let shares_chips = self.shares_chips();
         // A part that was damaged or mended has something new to do, on a
         // vehicle at rest too: a hinge goes limp, a door is driven open.
         let struck = self.hand_on_damage();
@@ -3011,7 +3322,9 @@ impl Logic {
                         .is_some_and(|slot| (slot.island as usize) < self.drive.fluids.islands.len()))
         });
         let due = struck || fluid_holder_due || self.drive.due(stir, &self.bools, &self.numbers)
-            || self.moving.due(stir, &self.bools, &self.numbers) || self.misc.due(&self.bools) || !self.rail_wheels.is_empty();
+            || self.moving.due(stir, &self.bools, &self.numbers) || self.misc.due(&self.bools) || !self.rail_wheels.is_empty()
+            // What a script will do is not known.
+            || !self.lua_parts.is_empty();
         self.moving.begin(due);
         let misc = &mut self.misc;
         let hooks = &mut self.hooks;
@@ -3041,6 +3354,7 @@ impl Logic {
         let gate_electric = &self.gate_electric;
         let drive = &mut self.drive;
         let connectors = &mut self.connectors;
+        let lua_parts = &mut self.lua_parts;
         let steam = &mut self.steam;
         let nuclear = &mut self.nuclear;
         let lamps = &self.lamps;
@@ -3064,16 +3378,30 @@ impl Logic {
         if power_only {
             drive.begin_power();
         }
+        // Its microprocessors' insides, side by side when that is worth it:
+        // each only reads its own input slots, which nothing but the links
+        // at a tick's end writes, and what it gives goes into the slots in
+        // its place among the parts, below. Guarded scripts share a purse:
+        // when it may not be enough for all they take turns at it.
+        let ahead = shares_chips && (!guarded || purse.has_room()) && crate::workers::crewed();
+        let mut chips_took = 0;
+        if ahead {
+            let (moved, took) = run_chips::<TELL>(chips, bools, numbers, composites, guarded.then_some(&mut *purse));
+            changed |= moved;
+            chips_took = took;
+        }
         let mut lamp_at = 0;
         let mut last_body = None;
+        let mut laps = crate::prof::Laps::new();
         for (part_index, part) in self.parts.iter_mut().enumerate() {
             if last_body != Some(part.body) {
                 last_body = Some(part.body);
                 let around = place.map(|(frames, world)| (train::frame(frames, part.body), world));
-                let _timed = crate::prof::zone(crate::prof::Zone::Compartments);
+                laps.to(crate::prof::Zone::Compartments);
                 drive.fluids.tick_compartments(part.body, around);
             }
-            let before = part.kind;
+            laps.to(part_zone(&part.kind));
+            let before = (TELL && part.kind.keeps()).then_some(part.kind);
             let place = place.map(|(frames, world)| (train::frame(frames, part.body), world));
             let damage = if hurt { self.damage.value(part.body, part.component) } else { 0 };
             // A damaged gate of any type runs the class's prologue first
@@ -3103,7 +3431,6 @@ impl Logic {
                     }
                 }
             }
-            let _timed = crate::prof::zone(part_zone(&part.kind));
             match &mut part.kind {
                 Kind::Button(b) => {
                     let powered = drive.power.held_level(b.electric) != 0.0;
@@ -3161,7 +3488,36 @@ impl Logic {
                 Kind::Valve(_) => {}
                 Kind::Stabilizer { stabilizer } => drive.stabilizer(*stabilizer, numbers, damage != 0, place),
                 Kind::Parachute { parachute } => drive.parachute(*parachute, bools, damage != 0, place),
-                Kind::Chip { chip } => changed |= chips[*chip as usize].tick_within(bools, numbers, composites, guarded.then_some(&mut *purse)),
+                Kind::Chip { chip } => {
+                    let chip = &mut chips[*chip as usize];
+                    if !ahead {
+                        let began = crate::prof::clock();
+                        changed |= chip.run::<TELL>(bools, numbers, composites, guarded.then_some(&mut *purse));
+                        chips_took += crate::prof::clock().saturating_sub(began);
+                    }
+                    changed |= chip.hand_out::<TELL>(bools, numbers, composites);
+                }
+                // Damaged or not (`sub_14029FF90`).
+                Kind::Lua { lua } => {
+                    let mut around = lua_part::Around {
+                        bools,
+                        numbers,
+                        composites,
+                        net: &mut drive.net,
+                        fluids: &mut drive.fluids,
+                        power: &mut drive.power,
+                        place: place.map(|(frame, world)| (frame, world.sensing())),
+                        pushes: Vec::new(),
+                        fired: Vec::new(),
+                    };
+                    let lua = &mut lua_parts[*lua as usize];
+                    let turn = (guarded && lua.ticks()).then_some(&mut *purse);
+                    crate::chip::Purse::run(turn, || lua.tick(&mut around));
+                    let lua_part::Around { pushes, fired, .. } = around;
+                    drive.add_pushes(part.body, pushes);
+                    fired.into_iter().for_each(|fired| weapons.push_fired(fired));
+                    changed = true;
+                }
                 Kind::Gate { gate } if parts::is_part_gate(u32::from(gates[*gate as usize].gate_type)) => {
                     let damaged = self.damage.value(part.body, part.component) != 0;
                     let g = &mut gates[*gate as usize];
@@ -3324,6 +3680,9 @@ impl Logic {
                 }
                 Kind::Moving(which) => {
                     let damage = self.damage.value(part.body, part.component);
+                    if let Some(pipe) = moving.winch_pipe(*which) {
+                        drive.pass_fluid(pipe);
+                    }
                     changed |= moving.tick(*which, bools, numbers, &mut drive.net, &mut drive.power, damage)
                 }
                 Kind::Misc { misc: which } => {
@@ -3336,7 +3695,9 @@ impl Logic {
                     }
                     changed |= misc.tick_with_composites(*which, bools, &mut drive.power, damage, composites);
                     changed |= misc.tick_oil(*which, bools, numbers, &mut drive.net, damage);
-                    misc.tick_oil_fluids(*which, &mut crate::fluid::net::SteamPipes::new(&mut drive.fluids));
+                    if let Some((jack, drawn)) = misc.tick_oil_fluids(*which, &mut crate::fluid::net::SteamPipes::new(&mut drive.fluids)) {
+                        drive.lift_oil(jack, drawn);
+                    }
                     if let Some((compartment, heat_factor)) = misc.heater_heat(*which) {
                         changed |= drive.fluids.heat_compartment(compartment, heat_factor);
                     }
@@ -3469,8 +3830,10 @@ impl Logic {
                 }
                 Kind::Fluid { part } => changed |= drive.fluid(*part, bools, numbers, composites, place),
             }
-            changed |= before != part.kind;
+            changed |= before.is_some_and(|before| before != part.kind);
         }
+        drop(laps);
+        self.chips_took = Took(chips_took);
         // The laser seekers' step C draws after every part's step B.
         for &(body, component, signal) in &self.seekers {
             if let signal::Signal::Radar(radar) = &mut signals[signal as usize] {
@@ -3501,28 +3864,32 @@ impl Logic {
         }
         let (bools, numbers, composites) = (&mut self.bools, &mut self.numbers, &mut self.composites);
         let chips = &mut self.chips;
-        let signals = &mut self.signals;
+        let (gates, signals, hooks) = (&mut self.gates, &mut self.signals, &mut self.hooks);
         let drive = &mut self.drive;
         // A drive that turns, or has just come to rest, is a change.
         changed |= due && !(was_quiet && drive.is_quiet());
+        if !self.audio.is_empty() {
+            let around = audio::Around { gates, signals, hooks, chips, bools, damage: &self.damage };
+            changed |= self.audio.tick(around, place);
+        }
         let _timed = crate::prof::zone(crate::prof::Zone::Links);
         for &(from, to) in &self.bool_links {
             let value = bools[from as usize];
-            changed |= bools[to as usize] != value;
+            changed |= TELL && bools[to as usize] != value;
             bools[to as usize] = value;
         }
         for &(from, to) in &self.number_links {
             let value = numbers[from as usize];
-            changed |= numbers[to as usize] != value;
+            changed |= TELL && numbers[to as usize] != value;
             numbers[to as usize] = value;
         }
         for &(from, to) in &self.composite_links {
             let value = composites[from as usize];
-            changed |= composites[to as usize] != value;
+            changed |= TELL && composites[to as usize] != value;
             composites[to as usize] = value;
         }
-        if let (false, Some((frames, world))) = (self.screens.is_empty(), place) {
-            screens::draw(&mut self.screens, signals, bools, chips, world.sensing().people(), |body| *train::frame(frames, body));
+        if let (false, Some((frames, world))) = (self.screens.is_idle(), place) {
+            screens::draw(&mut self.screens, signals, bools, chips, world.sensing(), |body| *train::frame(frames, body));
         }
         // A script put off has yet to act: the vehicle is not at rest.
         changed |= guarded && self.purse.is_behind();
@@ -3530,6 +3897,31 @@ impl Logic {
         self.gather_ignitions(struck);
         changed
     }
+}
+
+/// The insides of a vehicle's microprocessors ([`Chip::run`]), side by side
+/// with the threads of the batch that have no vehicle of their own; what
+/// they draw at random they draw in their order ([`sw_script::turn`]).
+/// Whether anything inside one is other than before, and how long they took
+/// together.
+fn run_chips<const TELL: bool>(chips: &mut [Chip], bools: &[bool], numbers: &[f32], composites: &[Composite], purse: Option<&mut crate::chip::Purse>) -> (bool, u64) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    let purses: Vec<_> = purse.iter().flat_map(|p| chips.iter().map(|_| std::sync::Mutex::new(p.part()))).collect();
+    let turns = sw_script::turn::Turns::new(chips.len());
+    let (changed, took) = (AtomicBool::new(false), AtomicU64::new(0));
+    crate::workers::share_mut(chips, |j, chip| {
+        let _timed = crate::prof::zone(crate::prof::Zone::PartsChip);
+        let began = crate::prof::clock();
+        let mut own = purses.get(j).map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+        if turns.run_as(j, || chip.run::<TELL>(bools, numbers, composites, own.as_deref_mut())) {
+            changed.store(true, Relaxed);
+        }
+        took.fetch_add(crate::prof::clock().saturating_sub(began), Relaxed);
+    });
+    if let Some(purse) = purse {
+        purses.iter().for_each(|p| purse.take_back(&p.lock().unwrap_or_else(|e| e.into_inner())));
+    }
+    (changed.into_inner(), took.into_inner())
 }
 
 /// Takes in the state of each weapon from the state block.
@@ -3546,7 +3938,7 @@ fn read_weapons(parts: &[Part], weapons: &mut weapon::Weapons, places: &[(usize,
 fn part_zone(kind: &Kind) -> crate::prof::Zone {
     use crate::prof::Zone;
     match kind {
-        Kind::Chip { .. } => Zone::PartsChip,
+        Kind::Chip { .. } | Kind::Lua { .. } => Zone::PartsChip,
         Kind::Gate { .. } => Zone::PartsGate,
         Kind::Wheel { .. } => Zone::PartsWheel,
         Kind::Propeller { .. } | Kind::Rudder { .. } | Kind::Rotor { .. } | Kind::Jet { .. } | Kind::Rocket { .. } => Zone::PartsThrust,
@@ -3899,6 +4291,105 @@ mod tests {
         }
     }
 
+    /// A pump jack on the swivel of a well (`sub_1403B6400` case 4 and
+    /// `sub_1402BFB90`): coupled to it, it takes the oil the well head has
+    /// drawn while its rod is out, and presses it into its pipe when the rod
+    /// goes down.
+    #[test]
+    fn a_pump_jack_takes_the_oil_of_the_well_under_it_and_presses_it_on() {
+        let mut catalog = Catalog::empty();
+        let mut define = |name: &str, attributes: &str, inner: &str| {
+            let text = format!("<definition mass=\"1\" {attributes}>{inner}<voxels><voxel flags=\"1\"><position/></voxel></voxels></definition>");
+            catalog.insert(name, ComponentDefinition::parse(&text).unwrap());
+        };
+        let coupling = |facing: u32, name: &str, gender: u32| {
+            format!("<couplings><coupling orientation=\"{facing}\" coupling_type=\"oil_rig\" coupling_name=\"{name}\" coupling_gender=\"{gender}\"><position/></coupling></couplings>")
+        };
+        let pipe = |facing: u32| {
+            format!(
+                "<surfaces><surface orientation=\"{facing}\" shape=\"3\" trans_type=\"2\"><position/></surface></surfaces>\
+                 <logic_nodes><logic_node orientation=\"{facing}\" mode=\"1\" type=\"3\"><position/></logic_node></logic_nodes>"
+            )
+        };
+        define("head", "type=\"59\" oil_component_type=\"5\"", "");
+        define("swivel", "type=\"59\" oil_component_type=\"4\"", &coupling(2, "swivel", 2));
+        define(
+            "jack",
+            "type=\"7\" flags=\"2147500096\" constraint_type=\"1\" constraint_axis=\"1\" constraint_range_of_motion=\"2.5\" pump_pressure=\"10000\"",
+            &(coupling(3, "pumpjack", 1) + &pipe(0) + "<voxel_location_child y=\"1\"/>"),
+        );
+        define("jack_b", "type=\"7\" flags=\"128\" constraint_type=\"1\" constraint_axis=\"1\"", "");
+        define("tank", "type=\"24\" water_component_type=\"8\"", &pipe(1));
+        let component = |name: &str, x: i32, y: i32| format!("<c d=\"{name}\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\" y=\"{y}\"/></o></c>");
+        let text = format!(
+            "<vehicle><bodies><body unique_id=\"1\"><components>{}</components></body><body unique_id=\"2\"><components>{}</components></body></bodies></vehicle>",
+            [component("head", 5, 0), component("swivel", 0, 0), component("jack", 0, 1), component("tank", 1, 1)].concat(),
+            component("jack_b", 0, 2),
+        );
+        let mut logic = Logic::of(&Blueprint::parse(&text).unwrap(), &mut catalog);
+        let rigs: Vec<(u32, Option<u32>)> = logic.misc().rigs().map(|(i, _, _, _, rig)| (i, rig.jack)).collect();
+        assert_eq!(rigs, [(0, None), (1, Some(0))]);
+        logic.misc_mut().rig_mut(1).unwrap().1.partner = Some(0);
+        logic.misc_mut().rig_mut(0).unwrap().1.volumes[1].vol[5] = 14.0;
+        let held = |logic: &Logic| (logic.misc().rigs().next().unwrap().4.volumes[1].vol[5], logic.drive().jacks[0].volume.vol[5]);
+        // The rod in the middle, as built: half of its ten.
+        logic.tick();
+        assert_eq!(held(&logic), (9.0, 5.0));
+        // All the way out.
+        logic.drive_mut().joints[0].state.reading = 1.25;
+        logic.tick();
+        logic.tick();
+        assert_eq!(held(&logic), (4.0, 10.0));
+        // Down: nothing more goes in, and what it holds goes into the pipe
+        // and never back.
+        logic.drive_mut().joints[0].state.reading = -1.25;
+        for _ in 0..600 {
+            logic.tick();
+        }
+        let (drawn, left) = held(&logic);
+        assert_eq!(drawn, 4.0);
+        let jack = logic.drive().jacks[0];
+        let pressed = logic.drive().fluids.islands.iter().map(|v| v.vol[5]).sum::<f32>() + logic.drive().fluids.tank(0, 3).unwrap().0.vol[5];
+        assert!(left < 5.0 && (pressed + left - 10.0).abs() < 1e-3, "{jack:?} pressed {pressed}");
+        // On its way down it takes nothing more, and what comes out is what
+        // the rod takes the room of, a metre in a hundred and twenty ticks
+        // as in the lab (`oil.md` 5): the swivel, whose turn is before the
+        // jack's, sees the same room as it. Once it stands the swivel fills
+        // up what the last push gave too much, less than a tick's way.
+        let mut slow = Logic::of(&Blueprint::parse(&text).unwrap(), &mut catalog);
+        slow.misc_mut().rig_mut(1).unwrap().1.partner = Some(0);
+        slow.misc_mut().rig_mut(0).unwrap().1.volumes[1].vol[5] = 14.0;
+        slow.drive_mut().joints[0].state.reading = 1.25;
+        for _ in 0..3 {
+            slow.tick();
+        }
+        assert_eq!(held(&slow), (4.0, 10.0));
+        for tick in 1..=60 {
+            slow.drive_mut().joints[0].state.reading = 1.25 - f64::from(tick) / 120.0;
+            slow.tick();
+            assert_eq!(held(&slow).0, 4.0, "tick {tick}");
+        }
+        for _ in 0..5 {
+            slow.tick();
+        }
+        let (drawn, kept) = held(&slow);
+        assert!(drawn > 4.0 - 1.0 / 30.0 && (kept - 8.0).abs() < 1e-3, "{drawn} {kept}");
+        // A well head on another vehicle is the same to it: its volumes are
+        // lent for the tick.
+        let mut apart = Logic::of(&Blueprint::parse(&text).unwrap(), &mut catalog);
+        let mut volumes = [crate::steam::Volume::default(); 2];
+        volumes[1].vol[5] = 14.0;
+        apart.misc_mut().rig_mut(1).unwrap().1.lent = Some(Box::new(volumes));
+        apart.tick();
+        let lent = apart.misc().rigs().nth(1).unwrap().4.lent.as_ref().unwrap()[1].vol[5];
+        assert_eq!((lent, apart.drive().jacks[0].volume.vol[5]), (9.0, 5.0));
+        // The volume is in the state clients get.
+        let mut state = [0u8; 134];
+        logic.write_state(&[(0, 0), (0, 0), (0, 134), (0, 0)], &mut state);
+        assert_eq!(state[70..74], jack.volume.total.to_le_bytes());
+        assert_eq!(state[102..106], left.to_le_bytes());
+    }
+
     /// Definitions of parts that drive, as the game's files have them,
     /// cut down: a seat with its nodes each in a place of its own, a
     /// motor with its shaft out of +y, and a ray-cast wheel with its shaft
@@ -3989,7 +4480,7 @@ mod tests {
         // told, after a touch of 20 ticks.
         let run = |near: u32, people: Vec<[f64; 3]>, on: bool| {
             let mut logic = powered(Logic::of(&plan, &mut catalog.clone()));
-            assert_eq!((logic.screens.len(), logic.loose_links), (1, 0), "{:?}", logic.loose);
+            assert_eq!((logic.screens.count(), logic.loose_links), (1, 0), "{:?}", logic.loose);
             screens::DRAW_NEAR.store(near, std::sync::atomic::Ordering::Relaxed);
             let world = Crowd(people);
             let frame = [BodyFrame::new([100.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 100.0)];
@@ -4636,6 +5127,70 @@ mod tests {
         assert!(logic.chips().iter().flat_map(|chip| chip.scripts()).all(|script| {
             script.error().is_some_and(|error| error.starts_with("max execution time exceeded (1000ms). stopped at line"))
         }));
+    }
+
+    /// Side by side a vehicle's microprocessors do and draw what they do one
+    /// after the other, with the guard's purse and without.
+    #[test]
+    fn microprocessors_run_side_by_side_as_one_after_the_other() {
+        // (Elsewhere the C library has one generator for the whole process,
+        // and other tests draw from it.)
+        let draw = if cfg!(windows) { "math.random(1, 1000)" } else { "n" };
+        let run = |side: bool, guarded: bool| {
+            let script = |k: usize| {
+                let count = 300 * (5 - k) + 1;
+                let text = format!("n = 0 function onTick() for i = 1, {count} do n = (n * 31 + i) % 1009 end output.setNumber(1, n) output.setNumber(2, {draw}) end");
+                chip("", 1, &[node(1, 0, ON_OFF, 0)], &[inner(56, 10, &format!("script=\"{text}\""), &[])], &[inner(1, 1, "", &[("in1", 10)])])
+            };
+            let chips: Vec<String> = (0..5).map(script).collect();
+            let components: Vec<_> = chips.iter().enumerate().map(|(k, c)| ("microprocessor", [2 * k as i32, 0, 0], c.as_str())).collect();
+            let logic = std::sync::Mutex::new((Logic::of(&vehicle(&components, &[]), &mut catalog()), crate::chip::Purse::default()));
+            let states = std::sync::Mutex::new(Vec::new());
+            for _ in 0..40 {
+                let tick = |_: usize| {
+                    let mut own = logic.lock().unwrap();
+                    let (logic, purse) = &mut *own;
+                    let Logic { chips, bools, numbers, composites, .. } = logic;
+                    // A full purse each tick: a busy machine puts none off.
+                    *purse = crate::chip::Purse::default();
+                    let purse = guarded.then_some(purse);
+                    if side {
+                        assert!(crate::workers::crewed());
+                        run_chips::<true>(chips, bools, numbers, composites, purse);
+                    } else if let Some(purse) = purse {
+                        chips.iter_mut().for_each(|chip| {
+                            chip.run::<true>(bools, numbers, composites, Some(&mut *purse));
+                        });
+                    } else {
+                        chips.iter_mut().for_each(|chip| {
+                            chip.run::<true>(bools, numbers, composites, None);
+                        });
+                    }
+                    for chip in chips.iter() {
+                        let mut state = vec![0; chip.state_len()];
+                        chip.write_state(&mut state, bools, numbers, composites);
+                        assert!(chip.scripts().iter().all(|script| script.error().is_none()));
+                        states.lock().unwrap().push(state);
+                    }
+                };
+                if side {
+                    // As a batch of vehicles does: whichever thread it is
+                    // on, it draws from this one's generator.
+                    let turns = sw_script::turn::Turns::new(1);
+                    crate::workers::crew(3, 1, &|_| turns.run_as(0, || tick(0)), &|| {});
+                } else {
+                    tick(0);
+                }
+            }
+            states.into_inner().unwrap()
+        };
+        // Each on a thread of its own: its generator starts anew.
+        let fresh = |side, guarded| std::thread::scope(|scope| scope.spawn(move || run(side, guarded)).join().unwrap());
+        let wanted = fresh(false, false);
+        assert!(wanted[..5] != wanted[5..10]);
+        for (side, guarded) in [(true, false), (true, true), (false, true)] {
+            assert_eq!(fresh(side, guarded), wanted, "side by side: {side}, guarded: {guarded}");
+        }
     }
 
     #[test]

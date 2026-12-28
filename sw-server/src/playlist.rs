@@ -1,5 +1,5 @@
-//! A playlist's `playlist.xml` read as the original reads it, and the zones
-//! the world makes of its environment locations when it is created
+//! A playlist's `playlist.xml` read as the original reads it, and where the
+//! world puts its environment locations when it is created
 //! (1.15.27 addresses; `reference/notes/addon_lua.md`, 3.6).
 //!
 //! Reading: `sub_1404D62C0` (a location), `sub_1404D26A0` (a component). A
@@ -16,8 +16,8 @@
 use sw_core::hash::HashSet;
 use sw_core::path_graph::PlacedNode;
 use sw_core::xml::{walk, Tag};
-use sw_script::addon::{multiply, translation, AddonInfo};
-use sw_script::playlist::{Component, Location, Zone};
+use sw_script::addon::{multiply, AddonInfo, Matrix};
+use sw_script::playlist::{Component, Location};
 
 /// What `playlist.xml` says of a playlist.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -240,99 +240,74 @@ pub fn random_free_cell(tiles: &HashSet<(i32, i32)>, from: [f64; 3], min: f32, m
     Some(cells[usize::from(pick)])
 }
 
-/// What the world's creation makes of the environment locations of its
-/// playlists.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Environment {
-    pub zones: Vec<Zone>,
-    /// The path nodes (components of type 11).
-    pub nodes: Vec<PlacedNode>,
-    /// What was made, in order, for `onSpawnAddonComponent`: the
-    /// component's type and display name and the playlist's place.
-    pub told: Vec<(i32, String, usize)>,
-    /// How many of the last playlist's components were left out: vehicles,
-    /// characters and the like are not spawned here.
-    pub left: usize,
-}
-
-impl Environment {
-    /// Spawns one playlist's environment locations (`sub_140545600`,
-    /// 1.15.33), in the original's order - every placement of every location
-    /// first, then the components of each placement. A location in open sea
-    /// (no tile) goes to random free cells within 25 km of the origin, one on
-    /// `arctic_ocean` within 20 km of (0, 0, 114 km). A location on the moon
-    /// without the space DLC ends the whole playlist: nothing of it is
-    /// spawned.
-    pub fn spawn(&mut self, info: &AddonInfo, place: usize, tiles: &[(i32, i32, String)], [dlc_arid, dlc_space]: [bool; 2], floor: &dyn Fn(f64, f64) -> Option<f32>, rand: &mut dyn FnMut() -> u32) {
-        self.left = 0;
-        let mut placed: Vec<(&Location, [f64; 3])> = Vec::new();
-        let mut cells: Option<HashSet<(i32, i32)>> = None;
-        for location in info.locations.iter().filter(|l| l.env_mod) {
-            let tile = location.tile.as_str();
-            let mut from = [0.0; 3];
-            let mut sea = None;
-            if tile.is_empty() {
-                sea = Some(25_000.0);
-            } else if tile == "arctic_ocean" {
-                from[2] = NORTH;
-                sea = Some(20_000.0);
-            } else {
-                if tile.contains("arid") && !dlc_arid {
-                    continue;
-                }
-                if tile.contains("moon") {
-                    if !dlc_space {
-                        return;
-                    }
-                    from[0] = 200_000.0;
-                }
-                if northern(tile) {
-                    from = [0.0, 0.0, NORTH];
-                }
+/// Where one playlist's environment locations go (`sub_140545600`, 1.15.33),
+/// each place the location's position in the list and its tile's origin:
+/// every placement of every location is found before anything is made there.
+/// A location in open sea (no tile) goes to random free cells within 25 km
+/// of the origin, one on `arctic_ocean` within 20 km of (0, 0, 114 km). A
+/// location on the moon without the space DLC ends the whole playlist:
+/// nothing of it is spawned.
+pub fn placements(info: &AddonInfo, tiles: &[(i32, i32, String)], [dlc_arid, dlc_space]: [bool; 2], rand: &mut dyn FnMut() -> u32) -> Vec<(usize, [f64; 3])> {
+    let mut placed = Vec::new();
+    let mut cells: Option<HashSet<(i32, i32)>> = None;
+    for (index, location) in info.locations.iter().enumerate().filter(|(_, l)| l.env_mod) {
+        let tile = location.tile.as_str();
+        let mut from = [0.0; 3];
+        let mut sea = None;
+        if tile.is_empty() {
+            sea = Some(25_000.0);
+        } else if tile == "arctic_ocean" {
+            from[2] = NORTH;
+            sea = Some(20_000.0);
+        } else {
+            if tile.contains("arid") && !dlc_arid {
+                continue;
             }
-            let range = if tile.contains("track") { 150_000.0 } else { 50_000.0 };
-            // 0 is "as many as the grid has" (`grid+128`): every instance.
-            let count = match (location.env_spawn_count, sea) {
-                (0, None) => usize::MAX,
-                (0, Some(_)) => tiles.len(),
-                (n, _) => n as usize,
-            };
-            let mut taken = Vec::new();
-            while taken.len() < count {
-                let found = match sea {
-                    None => nearest_free_tile(tiles, from, tile, range, &taken),
-                    Some(range) => {
-                        let cells = cells.get_or_insert_with(|| tiles.iter().filter(|t| !t.2.is_empty()).map(|t| (t.0, t.1)).collect());
-                        random_free_cell(cells, from, 0.0, range, &taken, &mut *rand).map(|(x, z)| (x, z, 0.0))
-                    }
-                };
-                let Some((x, z, y)) = found else { break };
-                taken.push((x, z));
-                placed.push((location, [f64::from(x) * 1000.0, y, f64::from(z) * 1000.0]));
+            if tile.contains("moon") {
+                if !dlc_space {
+                    return Vec::new();
+                }
+                from[0] = 200_000.0;
+            }
+            if northern(tile) {
+                from = [0.0, 0.0, NORTH];
             }
         }
-        for (location, at) in placed {
-            let frame = translation(at);
-            let nodes: Vec<&Component> = location.components.iter().filter(|c| c.kind == 11).collect();
-            let first = self.nodes.len() as u32;
-            for component in &location.components {
-                match component.kind {
-                    10 => self.zones.push(Zone::new(component, &frame, floor)),
-                    11 => {
-                        let at = multiply(&frame, &component.transform_f64());
-                        // The links are to nodes of the same placement.
-                        let links = component.graph_links.iter().filter_map(|id| nodes.iter().position(|n| n.id == *id).map(|k| first + k as u32)).collect();
-                        self.nodes.push(PlacedNode { at: [at[12] as f32, at[14] as f32], tags: component.name.clone(), links });
-                    }
-                    _ => {
-                        self.left += 1;
-                        continue;
-                    }
+        let range = if tile.contains("track") { 150_000.0 } else { 50_000.0 };
+        // 0 is "as many as the grid has" (`grid+128`): every instance.
+        let count = match (location.env_spawn_count, sea) {
+            (0, None) => usize::MAX,
+            (0, Some(_)) => tiles.len(),
+            (n, _) => n as usize,
+        };
+        let mut taken = Vec::new();
+        while taken.len() < count {
+            let found = match sea {
+                None => nearest_free_tile(tiles, from, tile, range, &taken),
+                Some(range) => {
+                    let cells = cells.get_or_insert_with(|| tiles.iter().filter(|t| !t.2.is_empty()).map(|t| (t.0, t.1)).collect());
+                    random_free_cell(cells, from, 0.0, range, &taken, &mut *rand).map(|(x, z)| (x, z, 0.0))
                 }
-                self.told.push((component.kind, component.display_name.clone(), place));
-            }
+            };
+            let Some((x, z, y)) = found else { break };
+            taken.push((x, z));
+            placed.push((index, [f64::from(x) * 1000.0, y, f64::from(z) * 1000.0]));
         }
     }
+    placed
+}
+
+/// The path nodes (components of type 11) of a location placed at `frame`,
+/// the first of them the world's node `first`. A node's links are to nodes
+/// of the same placement; an unknown one is dropped.
+pub fn path_nodes(location: &Location, frame: &Matrix, first: u32) -> Vec<PlacedNode> {
+    let nodes: Vec<&Component> = location.components.iter().filter(|c| c.kind == 11).collect();
+    let node = |component: &&Component| {
+        let at = multiply(frame, &component.transform_f64());
+        let links = component.graph_links.iter().filter_map(|id| nodes.iter().position(|n| n.id == *id).map(|k| first + k as u32)).collect();
+        PlacedNode { at: [at[12] as f32, at[14] as f32], tags: component.name.clone(), links }
+    };
+    nodes.iter().map(node).collect()
 }
 
 #[cfg(test)]
@@ -391,40 +366,28 @@ mod tests {
         let info = AddonInfo { name: "x".into(), path: "x".into(), file_store: 4, locations: p.locations, folder: None };
         let tile = "data/tiles/island_1.xml".to_owned();
         let tiles = vec![(3, 0, tile.clone()), (-1, 1, tile.clone()), (0, 2, tile.clone()), (1, 1, tile.clone()), (0, 0, "data/tiles/other.xml".into())];
-        let spawn = |info: &AddonInfo, tiles: &[(i32, i32, String)], dlc| {
-            let mut env = Environment::default();
-            env.spawn(info, 7, tiles, dlc, &|_, _| None, &mut || 5);
-            env
+        let place = |info: &AddonInfo, dlc| {
+            let placed = placements(info, &tiles, dlc, &mut || 5);
+            placed.into_iter().map(|(k, at)| (k, [at[0], at[2]])).collect::<Vec<_>>()
         };
-        let Environment { zones, nodes, left, told } = spawn(&info, &tiles, [false; 2]);
         // Two of the three: (-1, 1) and (1, 1) are as near, X first.
-        assert_eq!(zones.len(), 2);
-        assert_eq!(left, 2);
-        // What is made is told of in the components' order, placement after
-        // placement.
-        let one = [(10, "at base".to_owned(), 7), (11, String::new(), 7), (11, String::new(), 7)];
-        assert_eq!(told, [one.clone(), one].concat());
-        assert_eq!([zones[0].transform[12], zones[0].transform[14]], [-1000.0 + 15.5, 1000.0 - 2.0]);
-        assert_eq!([zones[1].transform[12], zones[1].transform[14]], [1000.0 + 15.5, 1000.0 - 2.0]);
-        assert_eq!((zones[0].name.as_str(), zones[0].tags.len()), ("at base", 2));
+        assert_eq!(place(&info, [false; 2]), [(0, [-1000.0, 1000.0]), (0, [1000.0, 1000.0])]);
         // Each placement's nodes lead to its own; an unknown one is dropped.
-        assert_eq!(nodes.iter().map(|n| (n.at, n.links.clone())).collect::<Vec<_>>(), [
-            ([-990.0, 1000.0], vec![1]), ([-980.0, 1003.0], vec![]), ([1010.0, 1000.0], vec![3]), ([1020.0, 1003.0], vec![]),
-        ]);
+        let nodes = path_nodes(&info.locations[0], &sw_script::addon::translation([1000.0, 0.0, 1000.0]), 2);
+        assert_eq!(nodes.iter().map(|n| (n.at, n.links.clone())).collect::<Vec<_>>(), [([1010.0, 1000.0], vec![3]), ([1020.0, 1003.0], vec![])]);
         // 0: on every one of them.
         let mut all = info.clone();
         all.locations[0].env_spawn_count = 0;
-        assert_eq!(spawn(&all, &tiles, [false; 2]).zones.len(), 4);
+        assert_eq!(place(&all, [false; 2]).len(), 4);
         // In open sea: on free cells, each once; `rand()` 5 is the sixth.
         let mut sea = info.clone();
         sea.locations[0].tile = String::new();
-        let zones = spawn(&sea, &tiles, [false; 2]).zones;
-        assert_eq!(zones.iter().map(|z| [z.transform[12], z.transform[14]]).collect::<Vec<_>>(), [[-23984.5, -3002.0], [-23984.5, -2002.0]]);
+        assert_eq!(place(&sea, [false; 2]), [(0, [-24000.0, -3000.0]), (0, [-24000.0, -2000.0])]);
         // The moon without its DLC ends the playlist, what is before it too.
         let mut moon = info.clone();
         moon.locations.push(Location { tile: "data/tiles/moon_1.xml".into(), env_mod: true, ..Location::default() });
-        assert_eq!(spawn(&moon, &tiles, [false; 2]).zones.len(), 0);
-        assert_eq!(spawn(&moon, &tiles, [false, true]).zones.len(), 2);
+        assert_eq!(place(&moon, [false; 2]).len(), 0);
+        assert_eq!(place(&moon, [false, true]).len(), 2);
     }
 
     /// However far a script asks to look, only the grid is searched, and

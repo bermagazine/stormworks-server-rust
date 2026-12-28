@@ -20,9 +20,17 @@ impl Sessions {
         }
         let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"));
         let (character, object_id) = (word(0), word(4));
+        if self.creature_mind(character).is_some() {
+            self.creature_carries(character, (body[8] != 0).then_some(object_id));
+            return;
+        }
         if body[8] == 0 {
             self.put_down(character);
             return;
+        }
+        // Out of a dog's mouth.
+        if let Some(dog) = self.physics.as_ref().and_then(|p| p.mouth_with(object_id)) {
+            self.creature_carries(dog, None);
         }
         let point = [9, 13, 17].map(|at| f32::from_bits(word(at)));
         self.adopt_recorded(object_id);
@@ -228,6 +236,20 @@ pub(super) mod tests {
         assert!(place(&s, id)[1] < at[1] - 0.5, "{:?}", place(&s, id));
     }
 
+    /// What the character's object says it carries it takes up again, and
+    /// what it does not say it lets go of (`sub_1406363A0`).
+    #[test]
+    fn hands_do_what_the_object_says() {
+        let (mut s, cfg, character, id) = with_a_crate();
+        tick(&mut s, &cfg, 2, 43, &[]);
+        s.attach_state(character).unwrap().carrying_object = SceneAttachment { scene_object_id: id as i32, is_attached: true };
+        tick(&mut s, &cfg, 2, 43, &[]);
+        assert_eq!(s.physics.as_ref().unwrap().carried_by(character), Some(id));
+        s.attach_state(character).unwrap().carrying_object = SceneAttachment::default();
+        tick(&mut s, &cfg, 2, 43, &[]);
+        assert_eq!(s.physics.as_ref().unwrap().carried_by(character), None);
+    }
+
     /// More than five metres away it is let go; dead hands hold nothing.
     #[test]
     fn what_is_out_of_reach_or_in_dead_hands_is_let_go() {
@@ -277,6 +299,40 @@ pub(super) mod tests {
         let (dropped, thrown) = (speed(0), speed(60));
         assert!(dropped < 0.2, "{dropped}");
         assert!(thrown > 1.0, "{thrown}");
+    }
+
+    /// The ghost (`--ghost`) takes what lies on its way, carries it round
+    /// and throws it, and everybody is told as of a player.
+    #[test]
+    fn the_ghost_carries_a_crate_and_throws_it() {
+        let (mut s, cfg, _, id) = with_a_crate();
+        s.add_ghost(Some(HERE));
+        let (mut takes, mut throws, mut told_while_held, mut before) = (Vec::new(), 0, 0, 0);
+        let ghost = |s: &Sessions| s.ghost.as_ref().unwrap().character.position();
+        for _ in 0..GHOST_LAP_TICKS + 40 {
+            if s.ghost.as_ref().unwrap().holds.is_none() && takes.is_empty() {
+                s.physics.as_mut().unwrap().place_movable(id, [HERE[0], HERE[1], HERE[2]]);
+            }
+            let out = tick(&mut s, &cfg, 2, 43, &[]);
+            takes.extend(of_type(&out, 1, 23).iter().map(|b| (b[4..8] == id.to_le_bytes(), b[8])));
+            throws += of_type(&out, 1, 24).len();
+            if s.ghost.as_ref().unwrap().holds.is_some() {
+                told_while_held += of_type(&out, 1, 80).iter().filter(|b| b[..4] == id.to_le_bytes()).count();
+                assert!(far(place(&s, id), ghost(&s)) < 5.0, "{:?} from {:?}", place(&s, id), ghost(&s));
+                // What the clients are told of its look is where the crate
+                // is held: before it.
+                if let Some(event) = of_type(&out, 1, 168).last() {
+                    assert_eq!(event[..2], GHOST_PEER.to_le_bytes());
+                    let yaw = f32::from_le_bytes(event[10..14].try_into().unwrap()) as f64;
+                    let (at, from) = (place(&s, id), ghost(&s));
+                    before += i32::from((at[0] - from[0]) * yaw.sin() + (at[2] - from[2]) * yaw.cos() > 0.5);
+                }
+            }
+        }
+        assert_eq!((takes, throws), (vec![(true, 1), (true, 0)], 1));
+        assert!(told_while_held <= 1, "{told_while_held}");
+        assert!(before > 80, "{before} of the 92 looks told while it held the crate");
+        assert!(far(place(&s, id), ghost(&s)) > 5.0);
     }
 
     /// `server.setObjectPos` moves the body too: it falls from there.

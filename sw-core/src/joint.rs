@@ -22,7 +22,7 @@
 //! not need to (their links are wired across bodies directly): fluid is
 //! not worked out here yet.
 
-use crate::hash::HashMap;
+use crate::cells::CellGrid;
 use std::sync::Arc;
 
 use crate::blueprint::Blueprint;
@@ -55,7 +55,8 @@ pub fn is_half(kind: &ComponentDefinition) -> bool {
 /// The joints of a vehicle as the original's loader pairs them
 /// (`sub_1403D3B80`, pass 1): in the order of the "a" halves in the
 /// document. An "a" half whose cell holds nothing, or something that is
-/// not half of a joint, is in none - the loader takes such a half out.
+/// not half of a joint, is in none - the loader takes such a half out
+/// ([`crate::mass::cleaned`]).
 /// Components of kinds the catalog does not have are as if not there.
 pub fn pairs(plan: &Blueprint, catalog: &mut Catalog) -> Vec<Pair> {
     let kinds: Vec<Vec<Option<Arc<ComponentDefinition>>>> =
@@ -67,24 +68,24 @@ pub fn pairs(plan: &Blueprint, catalog: &mut Catalog) -> Vec<Pair> {
     }
     // Which component is in each cell, body by body; the earlier one where
     // two are in one cell, as the octree has it.
-    let cells: Vec<HashMap<[i32; 3], usize>> = plan
+    let cells: Vec<CellGrid<u32>> = plan
         .bodies
         .iter()
         .zip(&kinds)
         .map(|(body, kinds)| {
-            let mut cells = HashMap::default();
+            let mut cells = CellGrid::new(u32::MAX);
             for (index, (component, kind)) in body.components.iter().zip(kinds).enumerate() {
                 let Some(kind) = kind else { continue };
                 if kind.class == CLASS_MICROPROCESSOR {
                     let [width, length] = component.chip.unwrap_or([1, 1]).map(|n| n.clamp(1, 64) as i32);
                     for x in 0..width {
                         for z in 0..length {
-                            cells.entry(component.place([x, 0, z])).or_insert(index);
+                            cells.or_insert(component.place([x, 0, z]), index as u32);
                         }
                     }
                 } else {
                     for voxel in &kind.voxels {
-                        cells.entry(component.place(voxel.position)).or_insert(index);
+                        cells.or_insert(component.place(voxel.position), index as u32);
                     }
                 }
             }
@@ -99,7 +100,7 @@ pub fn pairs(plan: &Blueprint, catalog: &mut Catalog) -> Vec<Pair> {
                 continue;
             }
             let cell = component.place(kind.voxel_location_child);
-            let found = cells.iter().enumerate().find_map(|(other, cells)| cells.get(&cell).map(|&index| (other, index)));
+            let found = cells.iter().enumerate().find_map(|(other, cells)| cells.get(cell).map(|index| (other, index as usize)));
             if let Some((other, index)) = found.filter(|&at| at != (b, c)) {
                 if kinds[other][index].as_ref().is_some_and(|k| is_half(k)) {
                     pairs.push(Pair { a: (b, c), b: (other, index), class: kind.class });
@@ -310,11 +311,11 @@ pub fn track(plan: &Blueprint, catalog: &mut Catalog, body: usize, component: us
     let z_of = |c: &crate::blueprint::ComponentPlan| [c.rotation[6], c.rotation[7], c.rotation[8]];
     let (base_y, step) = (y_of(base), z_of(base));
     let reversed = step.map(|v| -v);
-    let mut cells: HashMap<[i32; 3], usize> = HashMap::default();
-    for (index, c) in plan.bodies[body].components.iter().enumerate() {
+    let mut cells = CellGrid::new(false);
+    for c in &plan.bodies[body].components {
         let (y, z) = (y_of(c), z_of(c));
         if (c.definition == base.definition || *c.definition == *kind.extender_name.as_str()) && y == base_y && (z == step || z == reversed) {
-            cells.entry(c.position).or_insert(index);
+            cells.insert(c.position, true);
         }
     }
     // The walk goes by the base's z column as it stands, forward first,
@@ -324,7 +325,7 @@ pub fn track(plan: &Blueprint, catalog: &mut Catalog, body: usize, component: us
         let mut at = base.position;
         loop {
             at = [0, 1, 2].map(|i| at[i] + sign * step[i]);
-            if !cells.contains_key(&at) || n >= 4096 {
+            if !cells.contains(at) || n >= 4096 {
                 return n;
             }
             n += 1;

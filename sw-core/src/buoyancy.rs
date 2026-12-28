@@ -150,7 +150,12 @@ impl CellTree {
         if cells.is_empty() {
             return CellTree::default();
         }
-        let voxel = |c: f32| (c / VOXEL).round() as i64;
+        // As `round`, which is a call for each where the machine code may
+        // not count on an instruction for it.
+        let voxel = |c: f32| {
+            let v = f64::from(c / VOXEL);
+            (v + 0.5f64.copysign(v)) as i64
+        };
         let mut low = [i64::MAX; 3];
         let mut high = [i64::MIN; 3];
         for c in cells {

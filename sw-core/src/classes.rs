@@ -69,7 +69,28 @@ pub struct Sort {
     pub electric_type: u32,
     pub steam_component_type: u32,
     pub nuclear_component_type: u32,
+    /// Of a mod's part with a script, how many nodes it has of each kind,
+    /// in the order of [`LUA_NODES`].
+    pub lua_nodes: [u16; 9],
 }
+
+/// The class of the mods' parts with a script, which have a slot for every
+/// node of their definition.
+const LUA: u32 = 66;
+/// Their slots in the order they are written (`sub_14029ED40`): which way
+/// and of what kind the node is, for shafts, pipes and wires either way,
+/// and the bytes of one.
+const LUA_NODES: [(Option<bool>, u32, usize); 9] = [
+    (Some(false), 0, 5),
+    (Some(false), 1, 8),
+    (Some(false), 5, 136),
+    (Some(true), 0, 5),
+    (Some(true), 1, 8),
+    (Some(true), 5, 136),
+    (None, 2, 24),
+    (None, 3, 12),
+    (None, 4, 16),
+];
 
 impl Sort {
     pub fn of(definition: &ComponentDefinition) -> Sort {
@@ -84,6 +105,10 @@ impl Sort {
             electric_type: definition.drive.electric_type,
             steam_component_type: definition.steam_component_type,
             nuclear_component_type: definition.nuclear_component_type,
+            lua_nodes: match definition.class {
+                LUA => LUA_NODES.map(|(out, kind, _)| definition.nodes.iter().filter(|n| n.kind == kind && out.map_or(true, |o| o == n.is_output)).count() as u16),
+                _ => [0; 9],
+            },
         }
     }
 
@@ -502,6 +527,57 @@ fn entries(class: &Class, sort: &Sort, count: usize) -> Option<Vec<usize>> {
     (kept.len() == count).then_some(kept)
 }
 
+/// [`read_as`] for a mod's part with a script: its name and the slots of
+/// its nodes, then its state - every slot once more, four volumes, and the
+/// three lists the script keeps -, which is left.
+fn read_lua(sort: &Sort, data: &[u8], at: usize) -> Option<(usize, Settings)> {
+    if !sort.known {
+        return None;
+    }
+    let mut r = Cursor { data, at };
+    let mut out = Settings::default();
+    let name = r.text()?;
+    if !name.is_empty() {
+        let _ = write!(out.attributes, " custom_name=\"{}\"", escape(name));
+    }
+    if r.u32()? != sort.lua_nodes[..6].iter().map(|n| u32::from(*n)).sum::<u32>() {
+        return None;
+    }
+    out.children += "<logic_slots>";
+    for ((_, _, size), count) in LUA_NODES.iter().zip(sort.lua_nodes).take(6) {
+        for _ in 0..count {
+            match i32::from_le_bytes(r.take(*size)?[..4].try_into().ok()?) {
+                0 => out.children += "<slot/>",
+                n => {
+                    let _ = write!(out.children, "<slot editor_connected=\"{n}\"/>");
+                }
+            }
+        }
+    }
+    out.children += "</logic_slots>";
+    for ((_, _, size), count) in LUA_NODES.iter().zip(sort.lua_nodes) {
+        r.take(size * usize::from(count))?;
+    }
+    r.take(4 * 64)?;
+    fn text(r: &mut Cursor<'_>) -> Option<()> {
+        let len = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
+        r.take(usize::from(len)).map(|_| ())
+    }
+    for value in [Some(1), Some(4), None] {
+        let count = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
+        for _ in 0..count {
+            text(&mut r)?;
+            match value {
+                Some(bytes) => {
+                    r.take(bytes)?;
+                }
+                None => text(&mut r)?,
+            }
+        }
+    }
+    Some((r.at, out))
+}
+
 /// Reads what a component of `sort` has after its damage, from `at`.
 /// Returns where it ends and what it comes to in the text form; `None`
 /// when the class has no table that can be followed, when what the
@@ -509,6 +585,9 @@ fn entries(class: &Class, sort: &Sort, count: usize) -> Option<Vec<usize>> {
 /// the data ends first. Whether the end is right is for the caller to
 /// check.
 pub fn read_as(sort: &Sort, data: &[u8], at: usize) -> Option<(usize, Settings)> {
+    if sort.class == LUA {
+        return read_lua(sort, data, at);
+    }
     let class = table().get(&sort.class).filter(|c| c.base == Base::Extended && !c.stops)?;
     let mut r = Cursor { data, at };
     let mut out = Settings::default();
@@ -820,6 +899,27 @@ mod tests {
         d.extend([3, 0, b'R', b'P', b'S', 0, 0]);
         d.extend([0; 65]);
         d
+    }
+
+    #[test]
+    fn a_mods_part_with_a_script_is_read_to_its_end() {
+        let node = |is_output, kind| crate::definition::LogicNode { is_output, kind, position: [0; 3] };
+        let nodes = vec![node(true, 1), node(false, 5), node(false, 2), node(false, 0), node(true, 3)];
+        let sort = Sort::of(&ComponentDefinition { class: 66, nodes, ..Default::default() });
+        assert_eq!(sort.lua_nodes, [1, 0, 1, 0, 1, 0, 1, 1, 0]);
+        let mut data = vec![9, 9, 2, 0, b'h', b'i', 3, 0, 0, 0];
+        let slots = [vec![1, 0, 0, 0, 1], vec![0; 136], vec![2, 0, 0, 0, 0, 0, 0, 0]].concat();
+        data.extend(&slots);
+        data.extend(&slots);
+        data.extend([0; 24 + 12 + 256]);
+        data.extend([1, 0, 1, 0, b'a', 1, 0, 0, 1, 0, 1, 0, b'b', 2, 0, b'c', b'd']);
+        let end = data.len();
+        data.extend([7; 40]);
+        let (at, settings) = read_as(&sort, &data, 2).unwrap();
+        assert_eq!((at, settings.attributes.as_str()), (end, " custom_name=\"hi\""));
+        assert_eq!(settings.children, "<logic_slots><slot editor_connected=\"1\"/><slot/><slot editor_connected=\"2\"/></logic_slots>");
+        assert_eq!(read_as(&sort, &data[..end - 1], 2), None);
+        assert_eq!(read_as(&Sort::class_only(66), &data, 2), None);
     }
 
     #[test]

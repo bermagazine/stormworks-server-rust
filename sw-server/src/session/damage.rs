@@ -359,6 +359,7 @@ impl Sessions {
     /// sent it [I].
     pub(crate) fn explode(&mut self, at: [f64; 3], magnitude: f32, size: f32) {
         self.blasts.spawn(at, magnitude, size, sw_core::fish::crt_rand);
+        self.noises.shell(at, magnitude);
     }
 
     /// The explosions' tick (`sub_14049E060`, world step 0x1404F46E7):

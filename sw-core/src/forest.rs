@@ -198,6 +198,38 @@ impl Told {
     }
 }
 
+/// The burning trees of a cell, or the fallen ones: the box of the cell's
+/// trees, and the foot of each and how far it burns, 0 to 1.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Grove {
+    around: Option<([f64; 3], [f64; 3])>,
+    trees: Vec<([f64; 3], f32)>,
+}
+
+impl Grove {
+    /// How near a burning tree is, 0 to 1 (`sub_1404BCBF0`, `sub_1404B8470`):
+    /// one that burns wholly is felt up to `reach` from its foot.
+    pub fn heat(&self, at: [f64; 3], reach: f32) -> f32 {
+        if self.around.is_some_and(|around| !within(around, at, reach)) {
+            return 0.0;
+        }
+        self.trees.iter().fold(0.0, |most, &(foot, burn)| most.max(warmth(at, foot, burn, reach)))
+    }
+}
+
+/// Whether a place is in a box or no further than `reach` from its sides.
+fn within((low, high): ([f64; 3], [f64; 3]), at: [f64; 3], reach: f32) -> bool {
+    let far = f64::from(reach);
+    (0..3).all(|k| low[k] <= at[k] + far && at[k] - far <= high[k])
+}
+
+/// How near one burning tree is.
+fn warmth(at: [f64; 3], foot: [f64; 3], burn: f32, reach: f32) -> f32 {
+    let d2 = square(at[0] - foot[0], at[1] - foot[1], at[2] - foot[2]) as f32;
+    let r2 = burn * reach * (burn * reach);
+    if r2 > d2 { 1.0 - (d2 / r2).sqrt() } else { 0.0 }
+}
+
 /// The world around the trees, as their fires ask for it.
 pub trait Around {
     /// The height of the sea at a place.
@@ -436,6 +468,25 @@ impl Forest {
     /// Whether anything of it burns.
     pub fn burns(&self) -> bool {
         !self.burning.is_empty() || self.felled.iter().any(|f| f.state[0] != 0)
+    }
+
+    /// [`Grove::heat`] of all that burns of it.
+    pub fn heat(&self, at: [f64; 3], reach: f32) -> f32 {
+        let burn = |state: [u8; 2]| f32::from(state[0]) / 255.0;
+        let standing = self.burning().filter(|c| within((c.low, c.high), at, reach)).flat_map(|c| c.alight.iter().map(|&t| (c.stands(t), burn(c.state[t as usize]))));
+        let fallen = self.felled.iter().filter(|f| f.state[0] != 0).map(|f| (f.at, burn(f.state)));
+        standing.chain(fallen).fold(0.0, |most, (foot, burn)| most.max(warmth(at, foot, burn, reach)))
+    }
+
+    /// What burns of it, for [`Grove::heat`].
+    pub fn groves(&self) -> impl Iterator<Item = Grove> + '_ {
+        let burn = |state: [u8; 2]| f32::from(state[0]) / 255.0;
+        let standing = self.burning().map(move |c| Grove {
+            around: Some((c.low, c.high)),
+            trees: c.alight.iter().map(|&t| (c.stands(t), burn(c.state[t as usize]))).collect(),
+        });
+        let fallen: Vec<_> = self.felled.iter().filter(|f| f.state[0] != 0).map(|f| (f.at, burn(f.state))).collect();
+        standing.chain((!fallen.is_empty()).then_some(Grove { around: None, trees: fallen }))
     }
 
     /// The content of `tree_state.bin` and event 62 (`sub_1404B9DC0`).

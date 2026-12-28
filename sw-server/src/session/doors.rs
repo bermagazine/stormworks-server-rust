@@ -144,12 +144,13 @@ impl Sessions {
                 world.set_tile_state(x, y, data);
             }
         }
-        for (x, y) in activated {
+        for &(x, y) in &activated {
             self.put_tile_vehicles(x, y);
         }
         if added + removed > 0 {
             self.info(format!("tiles: {added} wanted, {removed} no longer"));
         }
+        self.sea_life(&activated);
         self.place_new_ground();
         self.trade_fluids();
     }

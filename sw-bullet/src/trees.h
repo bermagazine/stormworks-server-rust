@@ -73,9 +73,16 @@ private:
         std::vector<uint32_t> start, order;
     };
 
+    // A box in which no standing tree was without a body when `change` was
+    // what m_change is.
+    struct Clear {
+        btVector3 low, high;
+        uint32_t change;
+    };
+
     template <class F>
     void cells_over(const btVector3& low, const btVector3& high, F f) const;
-    void near(const btVector3& low, const btVector3& high);
+    void near(const btVector3& low, const btVector3& high, Clear* clear);
     void make(Cell& c, uint32_t tree);
     void drop(btRigidBody* body);
     Tree* find(uint64_t user) const;
@@ -84,6 +91,11 @@ private:
     std::unordered_map<uint64_t, Cell*> m_cells;
     std::unordered_map<uint32_t, Cell*> m_numbers;
     std::vector<uint64_t> m_live;
+    // Counts what may leave a standing tree without a body: a cell added, a
+    // body taken away. By the moving bodies' places in their list, the box
+    // each was last found clear in.
+    uint32_t m_change;
+    std::vector<Clear> m_clear;
     btMatrix3x3 m_leans[8];
     btCollisionShape* m_stand_shape;
     btRigidBody* m_stand_in;

@@ -25,7 +25,7 @@ use super::*;
 /// Objects of the flares a peer launches: plain, then a launcher's flare,
 /// its smoke flare, and its chaff (`@65`, the launcher's `flare_type` 4;
 /// case 0x57).
-const FLARE: u32 = 57;
+pub(super) const FLARE: u32 = 57;
 const FLARE_LAUNCHED: u32 = 63;
 const FLARE_LAUNCHED_SMOKE: u32 = 62;
 const CHAFF: u32 = 68;
@@ -113,6 +113,7 @@ impl Sessions {
             Ok(data) => self.tell_everyone(&Event::AddObject { object_id: object.id as u32, data }),
             Err(e) => self.warn(format!("could not encode an object of type {}: {e}", object.kind())),
         }
+        self.fire_loaded(&object);
         self.loose.push(object);
     }
 

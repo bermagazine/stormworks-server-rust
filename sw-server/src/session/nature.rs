@@ -3,11 +3,11 @@
 //! tells a joining client (events 65 and 66), worked on each tick after the
 //! meteors (0x140547AD0), told to addons, given back in those events as
 //! they are now to whoever joins later and to the save. Clients work on
-//! their own copies.
-//!
-//! Not ported: what an eruption does to bodies, vehicles and characters
-//! (`sub_1404C22F0`), the rocks it throws, and the oil that leaking
-//! vehicles put on the sea (`sub_140278100`).
+//! their own copies: nothing is sent when an addon sets or clears the oil
+//! (`sub_140278E70` and `sub_140605780` tell nobody either). What the
+//! vehicles let out onto the sea they put there in their tick
+//! ([`crate::sensing::Board::spill`]); what an eruption does to those near
+//! it is [`super::volcano`]'s.
 
 use super::*;
 use sw_core::oil_spill::OilSpill;
@@ -52,7 +52,8 @@ impl Sessions {
     /// of (`onOilSpill`: the cell's x and z, the change, what is there now,
     /// the vehicle it came from or -1).
     pub(super) fn nature_step(&mut self) {
-        self.volcanoes.iter_mut().for_each(Volcano::tick);
+        self.health_told();
+        self.volcano_step();
         let changes = self.oil_spill.tick();
         // A spill changes cells every tick: nothing is queued for nobody.
         if changes.is_empty() || !self.addons_handle("onOilSpill") {
@@ -89,8 +90,8 @@ impl Sessions {
 
     /// The volcano nearest to a place erupts, if there is one and its tile
     /// is loaded: the addons hear of it with `told`, else with its own
-    /// place, every peer is told (event 115: the volcano's tile), and it is
-    /// triggered.
+    /// place, every peer is told (event 115: the volcano's tile), and every
+    /// one of that tile is triggered (`sub_14064F2B0`).
     fn erupt(&mut self, near: [f64; 3], told: Option<&Matrix>) -> bool {
         let Some(index) = Volcano::nearest(&self.volcanoes, near) else { return false };
         let Volcano { tile, position, .. } = self.volcanoes[index];
@@ -100,7 +101,11 @@ impl Sessions {
         self.addon_event("onVolcano", vec![Arg::Matrix(told.copied().unwrap_or_else(|| translation(position)))]);
         let body: Vec<u8> = [tile.0, tile.1].iter().flat_map(|v| v.to_le_bytes()).collect();
         self.tell_everyone_item(&PoolItem { type_id: ERUPTION, body });
-        self.volcanoes[index].trigger();
+        let rom = self.physics.as_ref().and_then(|p| p.rom()).map(std::path::Path::to_owned);
+        for v in self.volcanoes.iter_mut().filter(|v| v.tile == tile) {
+            v.trigger();
+            v.load(rom.as_deref());
+        }
         true
     }
 

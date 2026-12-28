@@ -63,6 +63,8 @@ pub struct Plan {
     pub dlc: Dlc,
     pub settings: GameSettings,
     pub wildlife: bool,
+    /// The parts of the server's mods with their flags (`sw_core::mods::load`).
+    pub mod_parts: Vec<(String, u64)>,
 }
 
 impl Plan {
@@ -73,6 +75,7 @@ impl Plan {
             dlc: Dlc { arid: cfg.dlc_arid, space: cfg.dlc_space },
             settings: cfg.game_settings(event_flags),
             wildlife: cfg.wildlife_enabled,
+            mod_parts: Vec::new(),
         }
     }
 }
@@ -80,7 +83,7 @@ impl Plan {
 /// Makes a new world. An error names the folder that could not be read; a
 /// file that could not is as one with nothing in it, and is logged.
 pub fn generate(rom: &Path, plan: &Plan) -> Result<World, String> {
-    let Plan { seed, dlc, settings, wildlife } = plan;
+    let Plan { seed, dlc, settings, wildlife, mod_parts } = plan;
     let (seed, dlc) = (*seed, *dlc);
     let layout = read_layout(rom, seed, dlc)?;
     let files = read_files(rom, &layout);
@@ -122,7 +125,7 @@ pub fn generate(rom: &Path, plan: &Plan) -> Result<World, String> {
     tell(Event::LoadEnvState { blobs: environment(seed, &layout, &files, &islands, dlc.arid)? })?;
     let environment_told = items.len();
     let mut tell = |event: Event| event.to_item().map(|item| items.push(item)).map_err(|e| e.to_string());
-    tell(Event::SetInventory { items: components(rom) })?;
+    tell(Event::SetInventory { items: components(rom, mod_parts) })?;
     tell(Event::SetSleep { on: false })?;
     tell(Event::SyncCreativeMenuSettings(settings.creative_menu_settings()))?;
     tell(Event::SetWeatherParameters { values: [0.0; 4] })?;
@@ -148,15 +151,15 @@ pub fn generate(rom: &Path, plan: &Plan) -> Result<World, String> {
 /// may then stand elsewhere: which ones is logged.
 fn read_layout(rom: &Path, seed: u32, dlc: Dlc) -> Result<Layout, String> {
     let dir = rom.join("data").join("tiles");
-    let listing = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let known: HashSet<String> = listing.flatten().filter_map(|f| Some(format!("data/tiles/{}", f.file_name().to_str()?))).collect();
+    let listing = sw_core::mods::file_names(rom, "data/tiles").map_err(|e| format!("{}: {e}", dir.display()))?;
+    let known: HashSet<String> = listing.into_iter().map(|name| format!("data/tiles/{name}")).collect();
     let kinds: RefCell<HashMap<String, i32>> = RefCell::default();
     let kind = |name: &str| {
         *kinds.borrow_mut().entry(name.to_owned()).or_insert_with(|| {
             use std::io::Read;
             // The root element is at the start of the file.
             let mut head = Vec::new();
-            let read = std::fs::File::open(rom.join(name)).and_then(|f| f.take(4096).read_to_end(&mut head));
+            let read = std::fs::File::open(sw_core::mods::file(rom, name)).and_then(|f| f.take(4096).read_to_end(&mut head));
             read.map_or(0, |_| Definition::read_kind(&String::from_utf8_lossy(&head)))
         })
     };
@@ -183,13 +186,13 @@ fn read_files(rom: &Path, layout: &Layout) -> HashMap<String, Files> {
     names.dedup();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let read = |name: &str| -> Files {
-        let path = rom.join(name);
+        let path = sw_core::mods::file(rom, name);
         let text = std::fs::read(&path).map_err(|e| e.to_string());
         let definition = text.and_then(|text| Definition::read(&String::from_utf8_lossy(&text))).unwrap_or_else(|e| {
             crate::log_warn!("world: {}: {e}; the tile has nothing on it", path.display());
             Definition::empty()
         });
-        let instances = rom.join(name.replace(".xml", "_instances.xml"));
+        let instances = sw_core::mods::file(rom, &name.replace(".xml", "_instances.xml"));
         let trees = std::fs::read(instances).map_or_else(|_| Vec::new(), |text| worldgen::read_trees(&String::from_utf8_lossy(&text)));
         Files { definition, trees }
     };
@@ -322,22 +325,29 @@ fn objects(seed: u32, layout: &Layout, files: &HashMap<String, Files>) -> Vec<Ob
 /// Event 128: the components there are, in the order of their files (as
 /// Windows lists a directory: by capitals, so `_` after the letters), and
 /// whether each is unlocked. Left out are those the original's registry
-/// passes over: flags 0x80, 0x800 and 0x2000_0000 (`sub_1406EC5A0`). None
-/// of a mod's, as nothing else here is.
-fn components(rom: &Path) -> Vec<InventoryItem> {
+/// passes over: flags 0x80, 0x800 and 0x2000_0000 (`sub_1406EC5A0`). Those
+/// of the mods come first (`sub_1403D3CE0`, `sub_1403D2B40`), unlocked when
+/// the game's tech tree has no such name (`sub_1403D55D0`); a name the game
+/// has too is not told again.
+fn components(rom: &Path, mod_parts: &[(String, u64)]) -> Vec<InventoryItem> {
+    const PASSED_OVER: u64 = 0x80 | 0x800 | 0x2000_0000;
     let dir = rom.join("data").join("definitions");
     // Without the folder there are none, which `main` says.
     let mut names: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|f| Some(f.file_name().to_str()?.strip_suffix(".xml")?.to_owned())).collect();
     names.sort_by_key(|n| format!("{n}.xml").to_ascii_uppercase());
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
+    let mut out = Vec::with_capacity(mod_parts.len() + names.len());
+    for (name, _) in mod_parts.iter().filter(|(_, flags)| flags & PASSED_OVER == 0) {
+        let flag = sw_core::worldgen::unlocked_at_start(name) || !names.contains(name);
+        out.push(InventoryItem { flag, name: name.clone().into_bytes() });
+    }
+    for name in names.into_iter().filter(|name| !mod_parts.iter().any(|(of_mod, _)| of_mod == name)) {
         let path = dir.join(format!("{name}.xml"));
         let text = std::fs::read(&path).unwrap_or_else(|e| {
             crate::log_warn!("world: {}: {e}", path.display());
             Vec::new()
         });
         let flags = sw_core::worldgen::root_flags(&String::from_utf8_lossy(&text));
-        if flags & (0x80 | 0x800 | 0x2000_0000) == 0 {
+        if flags as u64 & PASSED_OVER == 0 {
             out.push(InventoryItem { flag: sw_core::worldgen::unlocked_at_start(&name), name: name.into_bytes() });
         }
     }

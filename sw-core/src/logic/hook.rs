@@ -21,8 +21,8 @@
 //! step C hands a partner ([`Hook::sends`], [`Hook::receive`]) - on/off
 //! and composite - and step B's electric link go to a partner on the same
 //! vehicle in the vehicle's own tick, with the fluid along the rope
-//! ([`Hook::fluid_passes`]); video and audio are not handed (the rewrite
-//! has no video or audio slots).
+//! ([`Hook::fluid_passes`]); audio is handed by [`super::audio`], and a
+//! picture's way is [`super::screens`]' (the server has no video values).
 
 use super::{COMPOSITE, NUMBER, ON_OFF};
 
@@ -528,8 +528,9 @@ impl Hook {
     /// (0x1402C9408..0x1402C9690), by its partner's kind: its on/off input
     /// goes to the partner's on/off output - or, to a cable pulley, into
     /// `bool_a_to_b` / `bool_b_to_a` (`+3288` / `+3289`) by which end it
-    /// is -, its composite input to the partner's composite output. Video,
-    /// audio and fluid go the same way; there are no such slots here.
+    /// is -, its composite input to the partner's composite output. Fluid
+    /// and audio go the same way ([`super::audio`]), video too; there are no
+    /// such slots here.
     pub fn relay(&self, bools: &[bool]) -> bool {
         self.on(Slot::InputBool, bools)
     }

@@ -15,7 +15,7 @@ differs, it is listed under [Known bugs](#known-bugs).
 | Game version | **v1.15.33** |
 | Physics | Bullet 2.87 in double precision, the same library as the original |
 | Platform | Linux (primary, tested on Ubuntu 24.04); also builds on Windows |
-| Status | playable, but not yet a full replacement; see [Not implemented yet](#not-implemented-yet) |
+| Status | playable, with all main mechanics of the game; see [Known bugs](#known-bugs) and [Not implemented yet](#not-implemented-yet) |
 
 The goal is the original's mechanics and physics, including the quirks that
 builds rely on, on an architecture of its own: multithreaded and made for large
@@ -40,12 +40,15 @@ builds.
   wheels, tracks, skis, engines (modular ones included), propellers, rotors,
   wings, rocket and jet engines, pistons, hinges, doors, friction pads, winches,
   ropes, nets, sails, connectors, trains, steam, reactors, fluids and gases,
-  electricity.
+  electricity, oil rigs and pump jacks. Mods work, and players download the server's
+  mods on joining as they do from the original.
 - **Flooding:** water, air and gas pass through open doors, hatches, docked doors
   and breaches; a hull gets heavier, settles and sinks, and a boat floats in a
   flooded hold.
-- **Logic:** logic gates, microcontrollers and their Lua, radios, radars, cameras,
-  and sensors that feel distance, people, heat and radiation.
+- **Logic:** logic gates, microcontrollers and their Lua, Lua blocks of mods,
+  radios, radars, sonar, cameras, the handheld remote control, and sensors that feel
+  distance, people, heat and radiation. Microphones, speakers and radios carry the
+  players' voices.
 - **Weapons:** guns, missiles with radar and laser seekers, warheads, bombs that
   hold on to what they are placed on, flares, fire, EMP.
 - **Damage:** a damaged part works as a damaged one: hinges go loose, doors open,
@@ -55,20 +58,28 @@ builds.
   forests burn, rain slows the fire down and water stops it.
 - **World:** the map is made from the `seed` as the original makes it, with the
   arid and space DLC lands; terrain and collisions from the game's data, waves,
-  weather, wind, time of day, tornadoes, buying islands. Trees stop vehicles and
+  weather, wind, time of day, tornadoes, volcanoes, buying islands. Trees stop vehicles and
   fall when hit hard or blown up. The world is saved every 10 minutes, on `?save`
-  and at the end, and the next start goes on from it.
+  and at the end, with its vehicles, people and loose objects, and the next start goes
+  on from it.
+- **NPCs and AI vehicles:** people sit, follow a player, are carried, burn, freeze,
+  drown and shoot; AI drivers steer cars, boats, planes and helicopters along paths.
+- **Animals:** fish swim and are caught with a rod or a net, sharks and whales live
+  in the sea, a megalodon and a kraken attack ships; bears and wolves hunt, dogs
+  fetch what is thrown.
 - **Career:** money, buying islands, paying for and refunding vehicles,
   ammunition prices, fuel stocks, loot, research.
 - **Addons:** `script.lua` of playlists, all 179 `server.*` functions,
-  `server.httpGet`; zones are kept over a restart.
+  `server.httpGet`. The game's own addons run: rescue missions, cargo, fuel storage
+  and trade, vendors, AI traffic.
 - **Admin chat commands:** `?kick`, `?ban`, `?add_admin`, `?remove_admin`,
   `?add_auth`, `?remove_auth`, `?save`, `?reload_scripts`.
 
 ## Advantages over the original
 
-- **Many threads.** Vehicle logic, water and air forces, collision checks and
-  reading a build at spawn run on several cores, with the same results as on one.
+- **Many threads.** Vehicle logic, water and air forces, collision checks, the
+  physics solver and reading a build at spawn run on several cores, with the same
+  results as on one.
 - **Spawning does not stall the server.** A build is read on separate threads
   while the world keeps running. Data reaches players faster thanks to a
   configurable Steam send rate.
@@ -93,8 +104,8 @@ no "N times faster" figure is given here.
 ## Physics accuracy
 
 Measured against recordings of the original server: the same build and the same
-key presses, compared tick by tick. **The measurements were made in November 2026
-against v1.15.26 and v1.15.27** and have not been repeated on v1.15.33.
+key presses, compared tick by tick. Most of the recordings are of v1.15.26 and
+v1.15.27, the newest of v1.15.33.
 
 **The original does not repeat itself either.** The same scenario with the same
 key presses, recorded twice on the original server, gives two different results:
@@ -111,54 +122,68 @@ further from the original than the original is from itself.
 | A helicopter flight, at the end | 292 m |
 | State of parts and logic | 0.67 % of bytes |
 
-This server against the original:
+This server against the original, 257 scenes, December 2026. The figure of a scene
+is the distance between the two vehicles, averaged over the whole scene:
 
-- 165 scenes: the median difference of the final position is **0.57 m**, of the
-  height at rest **21 mm**;
-- 110 of 175 recordings fall within the spread with which the original repeats
-  itself.
+| Scenes | Median distance |
+|---|---|
+| Drops | 0.02 m |
+| Afloat | 0.05 m |
+| Drives | 0.23 m |
+| Short flights | 0.11 m |
+| Long flights of aircraft | 14.5 m |
+| **All** | **0.11 m** (0.26 m before the fixes of December 2026, measured the same way) |
+
+Half of the scenes stay within 10 cm of the original for at least 6.7 seconds and
+within a metre for at least 18.7 seconds. The *average* over all scenes is 9.9 m: a few
+scenes end hundreds of metres apart, mostly after a crash, a touch of the ground or
+the sea floor, or a start inside the ground. There the outcome is chance: where it was
+tried, this server's own runs scattered as far when moved by a few millimetres at the
+start.
 
 | What | Original | This server |
 |---|---|---|
 | Drop of a wheeled vehicle, every tick | — | within 0.04 mm |
 | Turn rate of a car | −47.0 and 50.7 °/s | −45.8 and 50.6 °/s |
-| A complete drive, difference at the end | — | 1.28 m |
-| Towing a trailer, difference at the end | — | about 80 m |
-| Speed of a boat | 12.25 m/s | 12.08 m/s |
-| Rolling of ships, correlation | 1 | 0.98–1.00 (0.73 for a very large one) |
+| Towing a trailer over 320–360 m, difference | — | 0.3–0.75 m |
+| Speed of a very large ship | — | within 1 % |
+| Rolling of ships, correlation | 1 | 0.98–1.00 |
 | Sailing boat in a storm, correlation | 1 | 0.99 |
-| Coaxial helicopter, largest difference | own spread 2.06 m | 0.87 m |
 | Planes until the first touch of the ground | — | tenths of a metre |
 | Landing gear at rest | — | within 0.1 mm |
 | Fluids of a standing vehicle | — | bit-exact in all 19 snapshots |
 | State of parts and logic | differs from itself in 0.67 % of bytes | about 0.4 % |
 
-In short: boats, ships, cars and logic are close to the original. Aircraft match
-in free flight and drift apart after touching something. Quadcopters, very large
-ships and towing are the weakest for now.
+The rows on towing and on the very large ship are of December 2026, the others of
+November 2026.
+
+In short: boats, ships, cars, towing and logic are close to the original. Aircraft
+match in free flight and drift apart after touching something.
 
 ## Known bugs
 
-**Ships and boats**
+- After a hard crash, or when a vehicle appears inside the ground, it may end up tens
+  of metres from where the original would have left it.
+- Aircraft drift from the original after first touching the ground. A helicopter that
+  hits a building with its blades may be turned the other way.
+- Both servers lower their physics rate by themselves under load, and ropes under
+  water then float instead of sinking. They do so at different moments, so a ship with
+  vehicles tied down by ropes may sit up to half a degree and 7 cm differently.
+- A fallen tree is solid ground for wheels: it is not pushed aside. Trunks thrown by
+  an explosion spin a little differently.
+- A vehicle placed by the map or by an addon cannot be taken into a workbench: it
+  stays where it stands and the editor opens empty.
+- A vehicle that an addon spawns is built within one tick: a very large ship stops
+  the server for about a second, as on the original.
+- A loose drill does not fall.
+- Streams of water do not carry people and loose objects along.
 
-- A very large ship is about 11 % faster (21.6 instead of 19.4 m/s) and raises its
-  bow: +1.6° instead of −0.3°.
-- A ship with vehicles tied down by ropes slowly turns (12.6° in 29 seconds) and
-  rests with a heel of about 1°.
-- Some vehicles sink more slowly, at worst 3.2 instead of 6.1 m/s.
+**Kept on purpose**
 
-**Aircraft**
-
-- Quadcopters climb about half as fast (65.6 instead of 118.9 m/s).
-- A helicopter with a tail rotor flies faster (24.5 instead of 15.3 m/s).
-- Planes drift from the original after first touching the ground. With the brakes
-  held they accelerate about 1.5 times faster, and climb at 90 instead of 83.5 m/s.
-- A helicopter that hits a building with its blades may be turned the other way.
-
-**Ground vehicles**
-
-- Wheeled vehicles are 11–15 % faster on the sea floor.
-- Towing a trailer over a long distance drifts noticeably from the original.
+Builds and scripts rely on the original's quirks, so its bugs and exploits are
+reproduced. One that surprises: on a dedicated server land predators bite only who is
+right under them, because the original takes the place of their mouth from code that
+only runs when the game is drawn.
 
 **Deliberate differences**
 
@@ -168,19 +193,13 @@ ships and towing are the weakest for now.
 
 ## Not implemented yet
 
-- **NPCs and animals.** They stand still: no AI, pathfinding or AI vehicles, and
-  fish do not swim.
-- **The stock missions and fuel trade.** Money, islands, paying for and refunding
-  vehicles, ammunition, fuel stocks, loot and research work. Mission rewards and
-  fuel trade are done by the game's own addons. All the functions they call are
-  there, but the vehicles, people and objects of their locations are not placed
-  on the map yet.
-- **Volcanoes.** An eruption does no harm.
-- **Some parts.** Sonar works partially. Speakers and microphones make no sound;
-  the pump jack and Lua blocks of mods are missing.
+- Animals do not hear vehicles and hand tools. They do hear shots, explosions and steps.
+- The "Buoyancy Generation Failed" notice after a spawn is not shown.
 
-Not yet compared with the original: trains and some fluid equipment. A real
-v1.15.33 client joins, spawns vehicles and takes seats; there has been no long
+Made after the original's code, but not yet compared with a running original: trains,
+some fluid equipment, land animals, armed NPCs and fishing. The stock missions were
+played from start to end by scripted players on both servers with the same results. A
+real v1.15.33 client joins, spawns vehicles and takes seats; there has been no long
 session with several players on this version yet.
 
 ## Building
@@ -214,8 +233,7 @@ things.
 
 The `rom` folder of an installed game, in `<server_dir>/rom` or given with
 `--rom`. The server reads component definitions, terrain and the pieces of the map
-from it: `data/definitions`, `data/tiles`, `data/debris`, `data/missions` and the
-`.phys` files of `meshes`.
+from it: `data` as a whole and the `.phys` and `.anim` files of `meshes`.
 
 ### 2. The server
 

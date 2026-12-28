@@ -135,6 +135,27 @@ fn a_tree_burns_up_and_down_and_is_burnt() {
     assert!(!f.burns());
 }
 
+/// `sub_1404BCBF0`: a tree half burnt up is felt half the reach from its
+/// foot, a fallen one as well, and not one that is out.
+#[test]
+fn a_burning_tree_is_felt_by_how_far_it_burns() {
+    let mut f = wood(&[0.0, 50.0]);
+    let foot = f.cells()[0].stands(0);
+    let off = |d: f64| [foot[0] + d, foot[1], foot[2]];
+    assert_eq!(f.heat(off(0.0), 16.0), 0.0);
+    f.light_at(foot, 1.0);
+    steps(&mut f, &DRY, 127, &mut never);
+    let burn = f32::from(f.cells()[0].state[0][0]) / 255.0;
+    assert!(burn > 0.45 && burn < 0.55, "{burn}");
+    let near = f.heat(off(4.0), 16.0);
+    assert!((near - (1.0 - 4.0 / (burn * 16.0))).abs() < 1e-5, "{near}");
+    assert_eq!(f.heat(off(9.0), 16.0), 0.0);
+    assert!(f.groves().all(|g| g.heat(off(4.0), 16.0) == near && g.heat(off(9.0), 16.0) == 0.0));
+    let tree = f.cells()[0].alight[0];
+    f.hit(0, tree, &mut never);
+    assert_eq!((f.felled().len(), f.heat(off(4.0), 16.0)), (1, near));
+}
+
 /// Above 100 a tree lights the first of the list within 10 m (the nearest
 /// it is not), one try in 25; rain raises that to 200; with none near it is
 /// alone and does not try again.

@@ -289,6 +289,18 @@ pub struct LightLogic {
     pub flicker: u32,
 }
 
+/// A sound's logic: `c_scene_object_logic_audio` (`<audio_logic_nodes>`,
+/// v1.15.33 vtable 0x1409832A0; XML `sub_14021D360`, state
+/// `sub_14021D710`, tick `sub_14021DE80`): the hangar doors' motors. The
+/// clients play it while its count runs.
+#[derive(Debug, Clone)]
+pub struct Sound {
+    pub object: usize,
+    /// `+524` `play_duration` and `+528`, what is left of it: ticks.
+    pub play_duration: u32,
+    pub left: u32,
+}
+
 /// A turning object's logic: `c_scene_object_logic_rotation`
 /// (`<rotation_logic_nodes>`, vtable 0x140994A80; XML `sub_1401C9160`,
 /// state `sub_1401C93E0`, tick `sub_1401C9760`).
@@ -490,7 +502,8 @@ enum Logic {
     Interactable(Option<usize>),
     Light(usize),
     Rotation(usize),
-    /// Anything else: sounds, workbenches - not run here.
+    Sound(usize),
+    /// Anything else: workbenches - not run here.
     Other,
 }
 
@@ -504,6 +517,7 @@ pub struct TileScene {
     pub switches: Vec<Switch>,
     pub lights: Vec<LightLogic>,
     pub rotations: Vec<Rotation>,
+    pub sounds: Vec<Sound>,
     logic: Vec<Logic>,
     /// The objects of each list, in the list's order.
     lists: Vec<(List, Vec<usize>)>,
@@ -827,6 +841,7 @@ impl TileScene {
             doors: Vec::new(),
             switches: Vec::new(),
             lights: Vec::new(),
+            sounds: Vec::new(),
             rotations: Vec::new(),
             logic: vec![Logic::Other; count],
             lists,
@@ -969,6 +984,11 @@ impl TileScene {
             scene.logic[i] = Logic::Light(scene.lights.len());
             scene.lights.push(light);
             scene.light_set(scene.lights.len() - 1, on);
+        }
+        for i in scene.list(List::AudioLogic).to_vec() {
+            let play_duration = scene.objects[i].whole("play_duration", 0);
+            scene.logic[i] = Logic::Sound(scene.sounds.len());
+            scene.sounds.push(Sound { object: i, play_duration, left: 0 });
         }
         // Switches (sub_1401C9CF0, sub_140475D00).
         for i in scene.list(List::SwitchLogic).to_vec() {
@@ -1150,6 +1170,14 @@ impl TileScene {
                 rotation.is_on = !rotation.is_on;
                 self.objects[rotation.object].touched = true;
             }
+            Logic::Sound(s) => {
+                // sub_14021DE50: one that plays plays on.
+                let sound = &mut self.sounds[s];
+                if sound.left == 0 {
+                    sound.left = sound.play_duration;
+                    self.objects[sound.object].touched = true;
+                }
+            }
             Logic::Interactable(None) | Logic::Other => {}
         }
     }
@@ -1182,8 +1210,9 @@ impl TileScene {
                 }
             }
             Logic::Interactable(Some(t)) => self.release(t, depth + 1),
-            // Lights' and turning objects' +272 do nothing (0x1400C5150).
-            Logic::Door(_) | Logic::Light(_) | Logic::Rotation(_) | Logic::Interactable(None) | Logic::Other => {}
+            // Lights', sounds' and turning objects' +272 do nothing
+            // (0x1400C5150).
+            Logic::Door(_) | Logic::Light(_) | Logic::Rotation(_) | Logic::Sound(_) | Logic::Interactable(None) | Logic::Other => {}
         }
     }
 
@@ -1201,6 +1230,8 @@ impl TileScene {
             }
             // sub_1401C8DF0: used when it is not so already.
             Logic::Light(l) if self.lights[l].is_on != on => self.trigger(i, depth + 1),
+            // sub_14021DE70: used, whichever it is told.
+            Logic::Sound(_) => self.trigger(i, depth + 1),
             // sub_1401C9590
             Logic::Rotation(r) => {
                 self.rotations[r].is_on = on;
@@ -1269,7 +1300,17 @@ impl TileScene {
         for l in 0..self.lights.len() {
             self.light_tick(l, rand);
         }
-        // The sounds' logic comes here: not run, their state passed on.
+        for s in 0..self.sounds.len() {
+            // sub_14021DE80
+            let object = self.sounds[s].object;
+            if self.objects[object].parent.is_none() {
+                self.carry(object);
+            }
+            if self.sounds[s].left != 0 {
+                self.sounds[s].left -= 1;
+                self.objects[object].touched = true;
+            }
+        }
         let speed = wind[0] * wind[0] + wind[1] * wind[1];
         let speed = (f64::from(speed.sqrt()) / 60.0) as f32;
         for r in 0..self.rotations.len() {
@@ -1537,6 +1578,7 @@ impl TileScene {
                 out.push(u8::from(rot.is_on));
                 out.push(u8::from(rot.use_wind));
             }
+            Logic::Sound(s) => out.extend(self.sounds[s].left.to_le_bytes()),
             // sub_1401C45A0, sub_1401C4680: a light's byte, where a light's
             // logic has set it.
             _ if matches!(o.list, List::LightsOmni | List::LightsSpot | List::LightsTube) => out.push(o.lit?),
@@ -1618,6 +1660,7 @@ impl TileScene {
                         rot.is_on = state[24] == 1;
                         rot.use_wind = state[25] == 1;
                     }
+                    Logic::Sound(s) => self.sounds[s].left = u32::from_le_bytes(state[0..4].try_into().expect("4 bytes")),
                     Logic::Other if matches!(self.objects[i].list, List::LightsOmni | List::LightsSpot | List::LightsTube) => {
                         self.objects[i].lit = Some(state[0]);
                     }
@@ -1825,6 +1868,32 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-5
+    }
+
+    /// The heated zone where players of a new world come in (island12): 40
+    /// degrees in its box, fewer outside. Six characters of a run on the
+    /// original server v1.15.33 felt these over air of 23.9 (the third,
+    /// 3 m higher, 22.9), one 5 m farther off in another run 7.5 over 13.5.
+    #[test]
+    fn a_heated_zone_warms_by_the_distance_from_its_box() {
+        let text = "<definition><mission_zones><zone id=\"heater_zone\" zone_type=\"4\">\
+            <transform 00=\"0.728361\" 02=\"-0.685193\" 20=\"0.685193\" 22=\"0.728361\" 30=\"-59.119316\" 31=\"24.265381\" 32=\"-1.91925\"/>\
+            <size x=\"6.867218\" y=\"6\" z=\"10\"/></zone><zone id=\"other\" zone_type=\"1\"><size x=\"900\" y=\"900\" z=\"900\"/></zone></mission_zones></definition>";
+        let scene = TileScene::parse_in(text, 0, 0, 0).unwrap();
+        let felt = [
+            ([-54.6599, 24.7933, 0.3045], 63.91 - 23.9),
+            ([-55.9450, 25.8983, 2.3862], 61.32 - 23.9),
+            ([-53.5806, 27.6805, -0.5094], 59.54 - 22.9),
+            ([-55.0721, 25.3105, 2.4798], 56.07 - 23.9),
+            ([-54.1688, 24.6270, 2.4811], 51.15 - 23.9),
+            ([-53.2682, 24.6965, 2.4817], 46.15 - 23.9),
+            ([-50.5704, 24.6924, 2.4805], 21.0 - 13.5),
+            ([-40.0, 24.7, 2.5], 0.0),
+        ];
+        for (at, more) in felt {
+            let adds = scene.halls().fold(0.0f32, |most, hall| most.max(hall.heat(at)));
+            assert!((adds - more).abs() < 0.12, "{at:?}: {adds} and not {more}");
+        }
     }
 
     /// In the season of its flags (settings `+260` bit 1, December) the
@@ -2096,6 +2165,32 @@ mod tests {
         // Halfway between none and that: an eighth.
         let half = slerp([0.0, 0.0, 0.0, 1.0], q, 0.5);
         assert!(close(f64::from(half[3]), (std::f64::consts::PI / 8.0).cos()));
+    }
+
+    /// A switch starts a hangar door's sound: it plays its duration out
+    /// whatever is pressed meanwhile, and who comes to the tile is told
+    /// how much is left (`sub_14021DE50`, `sub_14021DE80`).
+    #[test]
+    fn a_sounds_logic_counts_its_duration_down() {
+        let text = "<definition>\
+            <interactables><interactable id=\"sw\" target_object_id=\"motor\"/></interactables>\
+            <audio_logic_nodes><logic id=\"motor\" play_duration=\"5\"/></audio_logic_nodes></definition>";
+        let mut scene = TileScene::parse(text, 0, 0).unwrap();
+        assert_eq!(scene.state_len, 2 + 4);
+        let number = scene.objects[scene.find("sw").unwrap()].number;
+        scene.tick();
+        assert_eq!(scene.sounds[0].left, 0);
+        assert!(scene.use_interactable(number, true));
+        (0..2).for_each(|_| scene.tick());
+        assert!(scene.use_interactable(number, true));
+        assert_eq!(scene.sounds[0].left, 3);
+        let mut again = TileScene::parse(text, 0, 0).unwrap();
+        assert!(again.restore(&scene.state()).unwrap());
+        assert_eq!(again.sounds[0].left, 3);
+        (0..4).for_each(|_| scene.tick());
+        assert_eq!(scene.sounds[0].left, 0);
+        assert!(scene.use_interactable(number, true));
+        assert_eq!(scene.sounds[0].left, 5);
     }
 
     const LIGHTS_TEXT: &str = "<definition>\

@@ -181,6 +181,11 @@ impl Host {
         self.conns.iter().find(|c| c.peer_id == peer_id).map(|c| c.account)
     }
 
+    /// Bytes that wait to be handed to the platform for a peer.
+    pub fn queued_bytes(&self, peer_id: u16) -> Option<usize> {
+        self.conns.iter().find(|c| c.peer_id == peer_id).map(|c| c.queued_bytes)
+    }
+
     /// Peer id of an account's connection.
     pub fn peer_of(&self, account: u64) -> Option<u16> {
         self.conns.iter().find(|c| c.account == account).map(|c| c.peer_id)

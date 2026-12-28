@@ -8,6 +8,7 @@
 //! mass, and the cells of the vehicle's grid - voxels, a quarter of a metre
 //! each way - that a component of the kind takes up.
 
+use crate::brought::{Shelf, View};
 use crate::hash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -180,9 +181,11 @@ pub struct ComponentDefinition {
     pub seat_front: [f32; 3],
     pub seat_up: [f32; 3],
     pub seat_render: [f32; 3],
-    /// `seat_camera` (def+2084 of v1.15.33): where a sitter's head is from
-    /// the capsule's.
+    /// `seat_camera` (def+2036, +2084 of v1.15.33): where a sitter's head
+    /// is from the capsule's; `seat_health_per_sec` (+2044 of v1.15.33):
+    /// how fast it heals who lies in it.
     pub seat_camera: [f32; 3],
+    pub seat_health_per_sec: f32,
     pub surfaces: Vec<Surface>,
     /// How many faces the definition has that keep water out.
     pub buoyancy_surfaces: u32,
@@ -298,6 +301,14 @@ pub struct ComponentDefinition {
     pub connector: crate::logic::connector::Attributes,
     /// For a door, its leaf; for a winch, its cable ([`crate::door`]).
     pub moving: crate::door::Attributes,
+    /// For a part with a script (class 66): the name of the script's file,
+    /// the script, when its pack brings it, and how many sounds the part
+    /// has ([`crate::logic::lua_part`]).
+    pub lua_filename: String,
+    pub script: Option<Arc<[u8]>>,
+    pub sounds: u32,
+    /// The pack of the mod it came in ([`crate::mods`]).
+    pub pack: Option<Arc<crate::mods::Pack>>,
 }
 
 impl ComponentDefinition {
@@ -340,6 +351,7 @@ impl ComponentDefinition {
                     more.rocket_type = or_zero(tag, "rocket_type");
                     more.steam_component_type = or_zero(tag, "steam_component_type");
                     more.seat_pose = or_zero(tag, "seat_pose");
+                    more.seat_health_per_sec = or_zero(tag, "seat_health_per_sec");
                     more.nuclear_component_type = or_zero(tag, "nuclear_component_type");
                     more.metadata_component_type = or_zero(tag, "metadata_component_type");
                     more.weapon_type = or_zero(tag, "weapon_type");
@@ -355,6 +367,7 @@ impl ComponentDefinition {
                     more.collision_dampen = or_zero(tag, "phys_collision_dampen");
                     more.wheel_radius = or_zero(tag, "wheel_radius");
                     more.extender_name = tag.get("extender_name").unwrap_or("").to_owned();
+                    more.lua_filename = tag.get("lua_filename").unwrap_or("").to_owned();
                     more.door.side_dist = tag.get("door_side_dist").and_then(|t| t.trim().parse().ok()).unwrap_or(1);
                     more.door.up_dist = tag.get("door_up_dist").and_then(|t| t.trim().parse().ok()).unwrap_or(1);
                     let radius: f32 = tag.number("wheel_radius", 0.0)?;
@@ -401,6 +414,7 @@ impl ComponentDefinition {
                 (["definition", "buoyancy_surfaces", "surface"], "position") => {
                     more.buoyancy.last_mut().expect("inside a surface").position = tag.xyz()?;
                 }
+                (["definition", "sfx_datas"], "sfx_data") => more.sounds += 1,
                 (["definition"], "voxel_location_child") => more.voxel_location_child = tag.xyz()?,
                 (["definition"], "rope_hook_offset") => more.rope_hook_offset = tag.xyz()?,
                 (["definition"], "seat_offset") => more.seat_offset = tag.xyz()?,
@@ -464,6 +478,52 @@ impl ComponentDefinition {
         Ok(ComponentDefinition { wheel, class, mass, flags, voxels, nodes, button_type: types.0, indicator_type: types.1, ..more })
     }
 
+    /// How much there is of it: its cells, faces, places for links and the
+    /// faces of its door. Reading a vehicle costs so much for each
+    /// component of the kind.
+    pub fn places(&self) -> usize {
+        let door = (self.door.side_dist as usize + 1).saturating_mul(self.door.up_dist as usize + 1).saturating_mul(2);
+        let jets = self.flight.jet_engine_connections_prev.len() + self.flight.jet_engine_connections_next.len();
+        let lists = [self.voxels.len(), self.surfaces.len(), self.buoyancy.len(), self.nodes.len(), self.couplings.len(), jets, self.sounds as usize];
+        lists.iter().fold(door, |sum, n| sum.saturating_add(*n))
+    }
+
+    /// Refuses what this server does not take from a player's pack: a part
+    /// that lies outside the grid of a body (255 cells each way,
+    /// `sub_14040EE30` of v1.15.33), or a size that is no number or more
+    /// than half that grid is wide. The original takes any; a box of a
+    /// kilometre would touch everybody on the map.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        const CELLS: i32 = 255;
+        const METRES: f32 = 64.0;
+        let faces = self.surfaces.iter().chain(&self.buoyancy).map(|s| s.position);
+        let jets = self.flight.jet_engine_connections_prev.iter().chain(&self.flight.jet_engine_connections_next).map(|j| j.position);
+        let places = [self.voxel_location_child, self.dynamic_body_position, self.voxel_min, self.voxel_max, self.door.base, self.signal.voxel_min, self.signal.voxel_max];
+        let cells = self.voxels.iter().map(|v| v.position).chain(faces).chain(self.nodes.iter().map(|n| n.position));
+        let mut cells = cells.chain(self.couplings.iter().map(|c| c.position)).chain(jets).chain(places);
+        if let Some(cell) = cells.find(|c| c.iter().any(|v| !(-CELLS..=CELLS).contains(v))) {
+            return Err(format!("the definition has something in the cell {cell:?}"));
+        }
+        let distances = [self.door.side_dist, self.door.up_dist, self.flight.door_side_dist, self.flight.door_up_dist, self.weapon_barrel_length_voxels];
+        if distances.iter().any(|d| *d > CELLS as u32) {
+            return Err(format!("the definition's door or barrel is {} cells long", distances.iter().max().expect("some")));
+        }
+        let drive = &self.drive;
+        let wheel = self.wheel.map_or([0.0; 5], |w| [w.radius, w.width, w.centre[0], w.centre[1], w.centre[2]]);
+        let lengths = [self.wheel_radius, drive.wheel_radius, drive.wheel_suspension_height, drive.force_emitter_blade_physics_length, drive.force_emitter_blade_height];
+        let points = [
+            self.bb_physics[0], self.bb_physics[1], self.rope_hook_offset, self.seat_offset, self.seat_render, self.weapon_cart_position,
+            drive.constraint_pos_parent, drive.constraint_pos_child, self.connector.magnet_offset,
+        ];
+        // Cells, not metres.
+        let leaf = self.moving.size.map(|v| v * VOXEL);
+        let mut sizes = wheel.iter().chain(&lengths).chain(points.iter().flatten()).chain(&leaf);
+        match sizes.find(|v| !(v.abs() <= METRES)) {
+            Some(size) => Err(format!("the definition has a size of {size} m")),
+            None => Ok(()),
+        }
+    }
+
     /// The middle of the solid voxels in metres, in the component's own
     /// frame: where the original takes the component's mass to be
     /// (`sub_1402305F0`, the end of it). The origin when nothing is solid.
@@ -497,12 +557,20 @@ pub struct Catalog {
     /// The hull generator's runs of the vehicle being read, which the
     /// copies made for its readers share ([`Catalog::share_hull_runs`]).
     hull_runs: Option<Arc<crate::state::HullRuns>>,
+    /// The parts players' vehicles brought, which all copies share, and
+    /// those of them this one sees.
+    brought: Arc<Shelf>,
+    view: View,
 }
+
+/// How many names a catalog remembers to be nobody's: they come from
+/// players.
+const UNKNOWN_MOST: usize = 8192;
 
 impl Catalog {
     /// The definitions in `dir`, the game's `rom/data/definitions`.
     pub fn new(dir: impl Into<PathBuf>) -> Catalog {
-        Catalog { dir: Some(dir.into()), known: HashMap::default(), hull_runs: None }
+        Catalog { dir: Some(dir.into()), ..Catalog::default() }
     }
 
     /// From now on until [`Catalog::end_hull_runs`], the readers of a
@@ -536,9 +604,72 @@ impl Catalog {
         self.known.insert(name.to_owned(), Ok(Arc::new(definition)));
     }
 
-    /// The definition of that name. Names come out of vehicles, which come
-    /// from players: one that is not a plain file name is not looked for.
+    /// The part of a mod the server runs with (`sub_1403D3CE0`): before the
+    /// game's own, so a mod may put another part in the place of one of
+    /// those; of two mods the first keeps the name. Returns the name, and
+    /// whether it was free. `told`: clients are given its pack with the
+    /// vehicles that have it.
+    pub fn add_mod(&mut self, pack: &[u8], told: bool) -> Result<(String, bool), String> {
+        let (pack, mut definition) = crate::mods::unpack(pack)?;
+        definition.pack = definition.pack.filter(|_| told);
+        let free = !matches!(self.known.get(&pack.name), Some(Ok(_)));
+        if free {
+            self.insert(&pack.name, definition);
+        }
+        Ok((pack.name, free))
+    }
+
+    /// The parts that came with the vehicle of a client's request `order`
+    /// (`sub_140653720`), read: those whose names nothing has yet, for
+    /// [`Shelf::bring`]. One that cannot be read, or is out of all measure
+    /// (`ComponentDefinition::check`), is passed over.
+    pub fn unpack(&mut self, order: u64, packs: &[u8]) -> Vec<ComponentDefinition> {
+        let packs: Vec<(String, &[u8])> = crate::mods::list(packs).into_iter().map(|data| (crate::mods::name(data), data)).collect();
+        let names: Vec<String> = packs.iter().map(|(name, _)| name.clone()).collect();
+        let missing = self.brought.missing(order, &names);
+        let mut seen = crate::hash::HashSet::default();
+        packs
+            .into_iter()
+            .zip(missing)
+            .filter(|((name, _), missing)| *missing && self.own(name).is_err() && seen.insert(name.clone()))
+            .filter_map(|((_, data), _)| Some(crate::mods::unpack(data).ok()?.1).filter(|definition| definition.check().is_ok()))
+            .collect()
+    }
+
+    /// The parts players' vehicles brought, the same for every copy of this
+    /// catalog.
+    pub fn brought(&self) -> &Arc<Shelf> {
+        &self.brought
+    }
+
+    /// From now on this copy sees the parts that the requests up to
+    /// `order` brought.
+    pub fn see(&mut self, order: u64) {
+        self.view = self.brought.view(order);
+    }
+
+    /// Sees none of them until it is told to ([`Catalog::see`]): what it
+    /// sees stays in memory.
+    pub fn look_away(&mut self) {
+        self.view = View::default();
+    }
+
+    /// The definition of that name: the server's own, else one that a
+    /// player's vehicle brought and this copy sees.
     pub fn get(&mut self, name: &str) -> Result<Arc<ComponentDefinition>, String> {
+        if let Some(Ok(known)) = self.known.get(name) {
+            return Ok(known.clone());
+        }
+        if let Some(brought) = self.view.get(name) {
+            return Ok(brought.clone());
+        }
+        self.own(name)
+    }
+
+    /// The definition of that name that the game or a mod of the server's
+    /// has. Names come out of vehicles, which come from players: one that is
+    /// not a plain file name is not looked for, nor kept in mind.
+    pub(crate) fn own(&mut self, name: &str) -> Result<Arc<ComponentDefinition>, String> {
         if let Some(known) = self.known.get(name) {
             return known.clone();
         }
@@ -546,8 +677,10 @@ impl Catalog {
         let plain = !name.is_empty()
             && name.len() <= 96
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !plain {
+            return Err(format!("{name:?} is not the name of a component definition"));
+        }
         let read = match &self.dir {
-            _ if !plain => Err(format!("{name:?} is not the name of a component definition")),
             None => Err(format!("there is no component definition {name:?}")),
             Some(dir) => {
                 let path = dir.join(format!("{name}.xml"));
@@ -564,7 +697,9 @@ impl Catalog {
                 }
             }
         };
-        self.known.insert(name.to_owned(), read.clone());
+        if read.is_ok() || self.known.len() < UNKNOWN_MOST {
+            self.known.insert(name.to_owned(), read.clone());
+        }
         read
     }
 }

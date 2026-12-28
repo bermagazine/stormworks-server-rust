@@ -429,6 +429,8 @@ pub const CHAIN_DELAY: i32 = 5;
 pub struct Projectiles {
     pub list: Vec<Projectile>,
     pub impacts: Vec<Impact>,
+    /// The explosions of the last [`Projectiles::process`], for the sonars.
+    pub heard: Vec<crate::logic::sensor::SonarSource>,
     /// Bombs that are to detonate (host).
     pub fuses: Vec<Fuse>,
     /// `dword_140A8B2F8`: the fragments' random numbers, seeded 1.
@@ -444,7 +446,7 @@ pub struct Projectiles {
 
 impl Default for Projectiles {
     fn default() -> Self {
-        Projectiles { list: Vec::new(), impacts: Vec::new(), fuses: Vec::new(), seed: 1, hits: Vec::new(), voxels: Vec::new(), overlaps: Vec::new(), spheres: Vec::new(), gone: Vec::new() }
+        Projectiles { list: Vec::new(), impacts: Vec::new(), heard: Vec::new(), fuses: Vec::new(), seed: 1, hits: Vec::new(), voxels: Vec::new(), overlaps: Vec::new(), spheres: Vec::new(), gone: Vec::new() }
     }
 }
 
@@ -799,6 +801,9 @@ impl Projectiles {
                 self.direct_hit(world, &impact, out);
                 if matches!(impact.kind, kind::HIGH_EXPLOSIVE | kind::FRAGMENTATION) {
                     self.explode(world, &impact, out);
+                    // `sub_1404F2E50`: into the acoustic list, where the
+                    // vehicles' tick that follows hears it.
+                    self.heard.push(crate::logic::sensor::SonarSource { at: impact.position, strength: (impact.energy + 2.0) * 22.0 });
                 }
             }
             let row = ammo_of(impact.ammo);

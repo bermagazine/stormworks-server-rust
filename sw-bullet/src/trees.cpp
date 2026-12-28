@@ -21,6 +21,9 @@ const double OUT = 10.0;
 
 // Over what a body moves in a step, for what the step itself gives it.
 const double SPARE = 1.0;
+// How far about that a body's surroundings are looked at: while it stays
+// within and no tree is there, they need not be looked at again.
+const double AHEAD = 2.0;
 // A tree keeps its body while something that is not static is this near;
 // each is looked at every so many steps.
 const double KEPT = 3.0;
@@ -63,7 +66,7 @@ struct Beside : public btBroadphaseAabbCallback {
 
 }  // namespace
 
-SwTrees::SwTrees(btDiscreteDynamicsWorld* world) : m_world(world), m_tick(0) {
+SwTrees::SwTrees(btDiscreteDynamicsWorld* world) : m_world(world), m_change(1), m_tick(0) {
     for (int i = 0; i < 8; i++) m_leans[i].setIdentity();
     m_stand_shape = new btCapsuleShape(RADIUS, 1);
     m_stand_in = new btRigidBody(btRigidBody::btRigidBodyConstructionInfo(0, 0, m_stand_shape));
@@ -116,6 +119,7 @@ void SwTrees::add_cell(uint32_t number, int x, int z, const double* trees, int c
     std::vector<uint32_t> next(c->start.begin(), c->start.end() - 1);
     for (int i = 0; i < count; i++) c->order[next[square[i]]++] = i;
     m_cells[key_of(x, z)] = c;
+    m_change++;
     m_numbers[number] = c;
 }
 
@@ -186,6 +190,7 @@ void SwTrees::make(Cell& c, uint32_t tree) {
 
 void SwTrees::drop(btRigidBody* body) {
     btCollisionShape* shape = body->getCollisionShape();
+    m_change++;
     m_world->removeRigidBody(body);
     delete body;
     delete shape;
@@ -206,7 +211,24 @@ void SwTrees::cells_over(const btVector3& low, const btVector3& high, F f) const
     }
 }
 
-void SwTrees::near(const btVector3& low, const btVector3& high) {
+// Gives the standing trees in the box their bodies. `clear` (or 0) becomes
+// the box grown by AHEAD if no other tree in that is without one.
+void SwTrees::near(const btVector3& inner_low, const btVector3& inner_high, Clear* clear) {
+    btVector3 low = inner_low, high = inner_high;
+    bool others = false;
+    if (clear) {
+        const btVector3 ahead(AHEAD, AHEAD, AHEAD);
+        low -= ahead;
+        high += ahead;
+        clear->change = 0;
+        // The same cells in the same order.
+        if (cell_of(low.x() - OUT) != cell_of(inner_low.x() - OUT) || cell_of(high.x() + OUT) != cell_of(inner_high.x() + OUT) ||
+            cell_of(low.z() - OUT) != cell_of(inner_low.z() - OUT) || cell_of(high.z() + OUT) != cell_of(inner_high.z() + OUT)) {
+            low = inner_low;
+            high = inner_high;
+            clear = 0;
+        }
+    }
     cells_over(low, high, [&](Cell& c) {
         if (!TestAabbAgainstAabb2(low, high, c.low, c.high)) return;
         const double x0 = c.x * CELL - CELL / 2, z0 = c.z * CELL - CELL / 2;
@@ -216,14 +238,25 @@ void SwTrees::near(const btVector3& low, const btVector3& high) {
             for (uint32_t k = c.start[row * SQUARES + from]; k < c.start[row * SQUARES + to + 1]; k++) {
                 const Tree& t = c.trees[c.order[k]];
                 if (t.body || !(t.half > 0)) continue;
-                const double tall = t.half + RADIUS;
-                if (t.centre.x() + c.reach < low.x() || t.centre.x() - c.reach > high.x() || t.centre.z() + c.reach < low.z() || t.centre.z() - c.reach > high.z() ||
-                    t.centre.y() + tall < low.y() || t.centre.y() - tall > high.y())
+                const btVector3 reach(c.reach, t.half + RADIUS, c.reach);
+                const btVector3 tree_high = t.centre + reach, tree_low = t.centre - reach;
+                const auto beside = [&](const btVector3& l, const btVector3& h) {
+                    return tree_high.x() < l.x() || tree_low.x() > h.x() || tree_high.z() < l.z() || tree_low.z() > h.z() || tree_high.y() < l.y() || tree_low.y() > h.y();
+                };
+                if (beside(low, high)) continue;
+                if (clear && beside(inner_low, inner_high)) {
+                    others = true;
                     continue;
+                }
                 make(c, c.order[k]);
             }
         }
     });
+    if (clear && !others) {
+        clear->low = low;
+        clear->high = high;
+        clear->change = m_change;
+    }
 }
 
 void SwTrees::prepare(const btAlignedObjectArray<btRigidBody*>& moving, const std::vector<btCollisionObject*>& ghosts) {
@@ -231,6 +264,7 @@ void SwTrees::prepare(const btAlignedObjectArray<btRigidBody*>& moving, const st
     if (m_cells.empty()) return;
     m_tick++;
     btVector3 low, high;
+    m_clear.resize(moving.size(), Clear());
     for (int i = 0; i < moving.size(); i++) {
         const btRigidBody* b = moving[i];
         const btBroadphaseProxy* p = b->getBroadphaseHandle();
@@ -238,12 +272,18 @@ void SwTrees::prepare(const btAlignedObjectArray<btRigidBody*>& moving, const st
         b->getAabb(low, high);
         const double far = SPARE + (b->getLinearVelocity().length() + b->getAngularVelocity().length() * (high - low).length() * 0.5) / 60;
         const btVector3 margin(far, far, far);
-        near(low - margin, high + margin);
+        low -= margin;
+        high += margin;
+        Clear& clear = m_clear[i];
+        if (clear.change == m_change && low.x() >= clear.low.x() && low.y() >= clear.low.y() && low.z() >= clear.low.z() && high.x() <= clear.high.x() &&
+            high.y() <= clear.high.y() && high.z() <= clear.high.z())
+            continue;
+        near(low, high, &clear);
     }
     for (size_t i = 0; i < ghosts.size(); i++) {
         ghosts[i]->getCollisionShape()->getAabb(ghosts[i]->getWorldTransform(), low, high);
         const btVector3 margin(SPARE, SPARE, SPARE);
-        near(low - margin, high + margin);
+        near(low - margin, high + margin, 0);
     }
     for (size_t i = m_tick % LOOK; i < m_live.size(); i += LOOK) {
         Tree* t = find(m_live[i]);

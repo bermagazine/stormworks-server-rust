@@ -5,9 +5,7 @@
 //! Worked out here: the heater (39, `sub_1403005D0`), the sign (28,
 //! `sub_140312340`), the tool (58, `sub_14035F210`), the handle (22,
 //! `sub_1402E2A90`, held by the characters of request 16; hands also take
-//! connectors and Mag-Alls, [`Hold`]), and class-57 sonars' early step-B
-//! mode latch/power gate, passive source candidates and clear-ray presence bits.
-//! Hit cases, bearing/tracker values and active target scans remain partial.
+//! connectors and Mag-Alls, [`Hold`]). The sonar (57) is [`super::sonar`]'s.
 //! The fish finder (62, `sub_14036A530`) and the lobster pot (63,
 //! `sub_14036BF20`) ask the world's fish ([`crate::fish`]).
 //! The Mag-All (27, `sub_1402F0C90`) and the custom doors' controller (30,
@@ -26,7 +24,8 @@ use crate::chip::Composite;
 use crate::definition::ComponentDefinition;
 use crate::drive::power::{self, Grid};
 use crate::drive::{BodyFrame, Mount};
-use crate::logic::sensor::{merge_passive_sonar_echoes, passive_sonar_echoes, Hit, Sensing};
+use crate::logic::sensor::{Hit, Sensing};
+use crate::logic::sonar::Sonar;
 
 pub const CLASS_HANDLE: u32 = 22;
 pub const CLASS_MAGALL: u32 = 27;
@@ -148,9 +147,8 @@ pub enum Work {
     Tool { tool_type: u32, cooldown: u32, active: bool, seen: bool, held: Option<ToolHeld> },
     /// Class 27 (`sub_1402F0C90`): see [`Magall`].
     Magall(Magall),
-    /// Class 57's active-mode latch (+885) and tick counter (+888).
-    /// Passive clear-ray presence bits are partial; bearing/tracker outputs, hit metadata and active targets remain open.
-    Sonar { active: bool, ticks: u32, range: f32, can_scan: bool },
+    /// The sonar ([`super::sonar`]).
+    Sonar(Box<Sonar>),
     /// Class 30: the custom frame's door object a controller was given
     /// (`+328`, by its place in [`Parts::seals`]), if any.
     DoorController { seal: Option<u32> },
@@ -210,6 +208,12 @@ pub struct Rig {
     /// A swivel's well head on the same rod, on this vehicle (the rod's
     /// `+96` / `+104`), which the world's pass finds.
     pub partner: Option<u32>,
+    /// The two volumes of a swivel's well head on another vehicle, which
+    /// the world's pass lends it for the vehicle's tick.
+    pub lent: Option<Box<[crate::steam::Volume; 2]>>,
+    /// The pump jack coupled to a swivel (its coupling's `+744`), by its
+    /// place in [`crate::drive::train::Train::jacks`].
+    pub jack: Option<u32>,
 }
 
 /// The component a tool holds pressed (`record+0`): the vehicle's id, the
@@ -416,7 +420,7 @@ pub struct Part {
     flicker_phase: u32,
     /// Cv linked through the heater's vt+456 accessor, or NONE.
     compartment: u32,
-    /// The component's grid mount, needed by the passive sonar world query.
+    /// The component's grid mount, needed by those that look into the world.
     pub mount: Option<Mount>,
     /// The body it is on and its voxel (`+24..+32`).
     pub body: u32,
@@ -473,7 +477,7 @@ impl Parts {
             CLASS_HEATER => Work::Heater { heat_factor: 0.0, value_bool: false },
             CLASS_SIGN => Work::Sign { value_bool: false },
             CLASS_TOOL => Work::Tool { tool_type: definition.tool_type, cooldown: 0, active: false, seen: false, held: None },
-            CLASS_SONAR => Work::Sonar { active: false, ticks: 0, range: definition.radar_range, can_scan: false },
+            CLASS_SONAR => Work::Sonar(Box::new(Sonar::new(definition.radar_range))),
             CLASS_HANDLE => {
                 self.hold(body, cells, Hold::Handle(index));
                 Work::Handle { holders: Vec::new() }
@@ -645,7 +649,7 @@ impl Parts {
     pub fn due(&self, bools: &[bool]) -> bool {
         self.list.iter().any(|p| match &p.work {
             Work::Heater { heat_factor, .. } => bools[p.places[0] as usize] || *heat_factor > 0.0,
-            Work::Sign { .. } | Work::Tool { .. } | Work::Sonar { .. } | Work::FishFinder { .. } => bools[p.places[0] as usize],
+            Work::Sign { .. } | Work::Tool { .. } | Work::Sonar(_) | Work::FishFinder { .. } => bools[p.places[0] as usize],
             Work::Magall(m) => bools[p.places[0] as usize] || m.attached || m.told || m.cooldown > 0 || m.is_attracting,
             Work::DoorController { seal: Some(s) } => {
                 let seal = &self.seals[*s as usize];
@@ -800,34 +804,25 @@ impl Parts {
                 }
                 false
             }
-            // Early `sub_1402D2480`: the mode byte follows the second
-            // input only while the first input, damage and electric level
-            // permit the sonar to run. The invalid path leaves +885 as it
-            // was, even if damage or a flat battery stopped scanning.
-            Work::Sonar { active, ticks, range, can_scan } => {
-                let before = *active;
-                *ticks = ticks.wrapping_add(1);
-                let valid = damage == 0 && bools[p.places[0] as usize] && !(power.level(p.electric) < 0.01);
-                *can_scan = valid;
-                let mut changed = before != *active;
-                if valid {
-                    power.consume(p.electric, (*range * 0.01) / 1000.0);
-                    let mode = bools[p.places[1] as usize];
-                    if mode != *active {
-                        *active = mode;
-                        if mode {
-                            *ticks = 0;
-                        }
-                    }
-                    changed |= before != *active;
-                } else if let Some(outputs) = composites.as_deref_mut() {
-                    // sub_1402D2480 jumps to LABEL_310 after clearing
-                    // +488..+616 and +672..+800; both output composites
-                    // are zero on this path.
-                    for place in &p.places[2..4] {
-                        if let Some(output) = outputs.get_mut(*place as usize) {
-                            changed |= *output != Composite::default();
-                            *output = Composite::default();
+            // The beginning of `sub_140326670`: it works while undamaged,
+            // switched on and powered, and then draws; else both its
+            // composites are zero. The rest is
+            // [`Parts::tick_sonar_outputs`]'s.
+            Work::Sonar(sonar) => {
+                let before = sonar.active;
+                let on = damage == 0 && bools[p.places[0] as usize] && !(power.level(p.electric) < 0.01);
+                sonar.begin(on, bools[p.places[1] as usize]);
+                let mut changed = before != sonar.active;
+                if on {
+                    power.consume(p.electric, (sonar.range * 0.009_999_999_8) / 1000.0);
+                } else {
+                    sonar.clear();
+                    if let Some(outputs) = composites.as_deref_mut() {
+                        for place in &p.places[2..4] {
+                            if let Some(output) = outputs.get_mut(*place as usize) {
+                                changed |= *output != Composite::default();
+                                *output = Composite::default();
+                            }
                         }
                     }
                 }
@@ -895,75 +890,21 @@ impl Parts {
         }
     }
 
-    /// Runs the supported part of class 57's passive scan and writes its
-    /// composite presence bits. A source is reported only when its
-    /// original candidate survives the distance, medium and merge stages
-    /// and the world reports no ray hit; hits with the original +192 flag
-    /// cannot be distinguished by the current world interface.
-    pub fn tick_sonar_outputs(
-        &self,
-        index: u32,
-        frame: &BodyFrame,
-        world: &dyn Sensing,
-        composites: &mut [Composite],
-    ) -> bool {
-        let Some(part) = self.list.get(index as usize).filter(|part| part.class == CLASS_SONAR) else { return false };
-        let (active, can_scan, range) = match &part.work {
-            Work::Sonar { active, can_scan, range, .. } => (*active, *can_scan, *range),
-            _ => return false,
-        };
-        let output_at = part.places.get(2).copied().unwrap_or(u32::MAX) as usize;
-        let output_2_at = part.places.get(3).copied().unwrap_or(u32::MAX) as usize;
-        let mut output = Composite::default();
-        if can_scan && !active {
-            if let Some(mount) = part.mount {
-                let at = frame.point(frame.turn(mount.position));
-                let water = world.water_height(at[0], at[2]);
-                let wet = (2.0 * (0.25 - (at[1] - water))).clamp(0.0, 1.0);
-                if wet >= 0.1 {
-                    let mut echoes = passive_sonar_echoes(at, range, world.sonar_sources());
-                    // A passive source with candidate+60 = 0.5 and a
-                    // positive y delta is muted by the original's scan
-                    // filter before direction merging.
-                    for echo in &mut echoes {
-                        if echo.at[1] - 0.5 > 0.0 {
-                            echo.strength = 0.0;
-                        }
-                    }
-                    merge_passive_sonar_echoes(&mut echoes);
-                    let mut contacts = 0;
-                    for echo in echoes {
-                        if !(echo.strength > 0.0099999998) {
-                            continue;
-                        }
-                        let delta = [0, 1, 2].map(|i| echo.at[i] - at[i]);
-                        let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-                        if distance <= 0.0 {
-                            continue;
-                        }
-                        let direction = delta.map(|v| v / distance);
-                        // The original accepts an empty all-hits ray result.
-                        // For nonempty results its hit object's +192 flag is
-                        // unavailable here, so this path does not claim them.
-                        if world.ray(at, direction, distance).is_none() {
-                            output.bools |= 1 << contacts;
-                            contacts += 1;
-                            if contacts == 16 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+    /// The rest of a sonar's step, after [`Parts::tick`], when it works:
+    /// what it hears and tracks, into its two composites. Whether either
+    /// changed.
+    pub fn tick_sonar_outputs(&mut self, index: u32, frame: &BodyFrame, world: &dyn Sensing, composites: &mut [Composite]) -> bool {
+        let Some(Part { work: Work::Sonar(sonar), mount: Some(mount), places, .. }) = self.list.get_mut(index as usize) else { return false };
+        if !sonar.on() {
+            return false;
         }
+        let outputs = sonar.listen(frame, mount, world);
         let mut changed = false;
-        if let Some(slot) = composites.get_mut(output_at) {
-            changed |= *slot != output;
-            *slot = output;
-        }
-        if let Some(slot) = composites.get_mut(output_2_at) {
-            changed |= *slot != Composite::default();
-            *slot = Composite::default();
+        for (place, output) in places[2..4].iter().zip(outputs) {
+            if let Some(slot) = composites.get_mut(*place as usize) {
+                changed |= *slot != output;
+                *slot = output;
+            }
         }
         changed
     }
@@ -1124,29 +1065,34 @@ impl Parts {
     /// second lets out of it only (`(.., 0, 0.25, no_fwd)`); without, the
     /// two are a one-way pipe from the first to the second
     /// (`sub_1402027B0(a, b, 0, 1, 1)`), when both are on networks. The
-    /// blowout and a coupled pumpjack are the world's pass's (not ported:
-    /// the pumpjack).
-    pub fn tick_oil_fluids<P: crate::steam::Pipes>(&mut self, index: u32, pipes: &mut P) {
-        let Some(p) = self.list.get(index as usize) else { return };
-        let Work::OilRig { kind: OIL_SWIVEL, rig, .. } = &p.work else { return };
+    /// blowout is the world's pass's. The pump jack coupled to it, with the
+    /// volume it is to take oil from (the well head's second), for
+    /// [`crate::drive::train::Train::lift_oil`].
+    pub fn tick_oil_fluids<P: crate::steam::Pipes>(&mut self, index: u32, pipes: &mut P) -> Option<(u32, &mut crate::steam::Volume)> {
+        let p = self.list.get(index as usize)?;
+        let Work::OilRig { kind: OIL_SWIVEL, rig, .. } = &p.work else { return None };
+        let jack = rig.jack;
         let ([a, b], partner) = (rig.pipes, rig.partner);
         let head = partner.filter(|w| matches!(self.list.get(*w as usize).map(|p| &p.work), Some(Work::OilRig { kind: OIL_WELL_HEAD, .. })));
-        match head {
-            Some(w) => {
-                let Work::OilRig { rig: head, .. } = &mut self.list[w as usize].work else { return };
-                let mut v1 = head.volumes[0];
+        let Work::OilRig { rig, .. } = &mut self.list[head.unwrap_or(index) as usize].work else { return None };
+        let volumes = if head.is_some() { Some(&mut rig.volumes) } else { rig.lent.as_deref_mut() };
+        match volumes {
+            Some([first, second]) => {
+                let mut v1 = *first;
                 if pipes.joined(a) {
                     pipes.to_volume(a, &mut v1, 0.0, 1.0, true, false, u32::MAX);
                 }
                 if pipes.joined(b) {
                     pipes.to_volume(b, &mut v1, 0.0, 0.25, false, true, u32::MAX);
                 }
-                head.volumes[0] = v1;
+                *first = v1;
+                jack.map(|jack| (jack, second))
             }
             None => {
                 if pipes.joined(a) && pipes.joined(b) {
                     pipes.between(a, b, 0.0, 1.0, true, u32::MAX);
                 }
+                None
             }
         }
     }
@@ -1174,6 +1120,17 @@ impl Parts {
         let (Some(at), Some(slot)) = (field_at(CLASS_OIL_RIG, "input_torque"), net.slots.get(*torque as usize)) else { return };
         if state.len() == state_len(CLASS_OIL_RIG) {
             crate::drive::train::write_slot(state, at, slot);
+        }
+    }
+
+    /// An oil rig part's two fluid slots (`fluid`, `fluid_2`), which stand
+    /// before its torque slot in the state.
+    pub fn write_pipes(&self, index: u32, state: &mut [u8], fluids: &crate::fluid::net::Fluids) {
+        let Some(Work::OilRig { rig, .. }) = self.list.get(index as usize).map(|p| &p.work) else { return };
+        if let Some(torque) = field_at(CLASS_OIL_RIG, "input_torque").filter(|_| state.len() == state_len(CLASS_OIL_RIG)) {
+            for (slot, at) in rig.pipes.iter().zip([torque - 24, torque - 12]) {
+                crate::fluid::net::Fluids::write_slot_state(state, at, fluids.slots.get(*slot as usize));
+            }
         }
     }
 
@@ -1447,7 +1404,7 @@ mod tests {
         }
     }
 
-    /// `sub_1402D2480` keeps +885 through invalid ticks and resets +888
+    /// `sub_140326670` keeps +885 through invalid ticks and resets +888
     /// only when the second input raises the active-mode latch.
     #[test]
     fn a_sonars_active_mode_latches_only_on_a_valid_tick() {
@@ -1465,30 +1422,30 @@ mod tests {
         logic.values_mut().0[inputs[1] as usize] = true;
         assert_eq!(logic.acoustic_sources().count(), 0);
         logic.tick();
-        assert!(matches!(work(&logic), Work::Sonar { active: false, ticks: 1, .. }), "no power");
+        assert!(matches!(work(&logic), Work::Sonar(s) if !s.active && s.ticks == 1), "no power");
 
         logic.set_infinite_batteries(true);
         logic.tick();
-        assert!(matches!(work(&logic), Work::Sonar { active: true, ticks: 0, .. }));
-        assert_eq!(logic.acoustic_sources().map(|(_, _, strength)| strength.to_bits()).collect::<Vec<_>>(), [235.0f32.to_bits()]);
+        assert!(matches!(work(&logic), Work::Sonar(s) if s.active && s.ticks == 0));
+        assert_eq!(logic.acoustic_sources().map(|noise| noise.strength.to_bits()).collect::<Vec<_>>(), [235.0f32.to_bits()]);
 
         logic.values_mut().0[inputs[0] as usize] = false;
         logic.values_mut().0[inputs[1] as usize] = false;
         logic.tick();
-        assert!(matches!(work(&logic), Work::Sonar { active: true, ticks: 1, .. }), "invalid input leaves +885");
+        assert!(matches!(work(&logic), Work::Sonar(s) if s.active && s.ticks == 1), "invalid input leaves +885");
         assert_eq!(logic.acoustic_sources().count(), 1);
 
         logic.values_mut().0[inputs[0] as usize] = true;
         logic.damage_mut().set(0, 0, 1);
         logic.tick();
-        assert!(matches!(work(&logic), Work::Sonar { active: true, ticks: 2, .. }), "damage leaves +885");
+        assert!(matches!(work(&logic), Work::Sonar(s) if s.active && s.ticks == 2), "damage leaves +885");
         logic.damage_mut().set(0, 0, 0);
         logic.tick();
-        assert!(matches!(work(&logic), Work::Sonar { active: false, ticks: 3, .. }), "valid falling edge preserves counter");
+        assert!(matches!(work(&logic), Work::Sonar(s) if !s.active && s.ticks == 3), "valid falling edge preserves counter");
         assert_eq!(logic.acoustic_sources().count(), 0);
         logic.values_mut().0[inputs[1] as usize] = true;
         logic.tick();
-        assert!(matches!(work(&logic), Work::Sonar { active: true, ticks: 0, .. }), "valid rising edge resets counter");
+        assert!(matches!(work(&logic), Work::Sonar(s) if s.active && s.ticks == 0), "valid rising edge resets counter");
     }
 
     #[test]
@@ -1735,7 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn passive_sonar_writes_presence_bits_for_clear_acoustic_sources() {
+    fn a_sonars_contacts_reach_its_slots_and_the_state_clients_draw_from() {
         let mut catalog = Catalog::empty();
         let mut sonar = one(
             CLASS_SONAR,
@@ -1763,14 +1720,69 @@ mod tests {
         let frame = BodyFrame::new([0.0; 3], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 1.0);
 
         logic.tick_bodies(Some((&[frame], &world)), false);
-        let echo = logic.composite(places[2]);
+        let echo = *logic.composite(places[2]);
         assert_eq!(echo.bools, 1);
-        assert_eq!(echo.numbers[0], 0.0, "bearing numbers still need the original noise state");
+        // Straight ahead, but for the noise.
+        assert!(echo.numbers[..2].iter().all(|n| *n != 0.0 && n.abs() <= 0.001), "{:?}", echo.numbers);
         assert_eq!(*logic.composite(places[3]), Composite::default());
+        // The record of `sub_140326670`'s class: 302 bytes, its two
+        // composites' values at 34 and 170, behind their connected flags.
+        let mut block = [0u8; 302];
+        logic.write_state(&[(0, 302)], &mut block);
+        assert_eq!(block[34..38], 1u32.to_le_bytes());
+        assert_eq!(block[38..42], echo.numbers[0].to_le_bytes());
+        assert_eq!(block[42..46], echo.numbers[1].to_le_bytes());
+        assert!(block[170..302].iter().all(|b| *b == 0));
 
         world.blocked = true;
         logic.tick_bodies(Some((&[frame], &world)), false);
-        assert_eq!(logic.composite(places[2]).bools, 0, "nonempty rays need original hit metadata");
+        assert_eq!(*logic.composite(places[2]), Composite::default(), "the ground is in the way");
+    }
+
+    /// What the parts that turn put into the acoustic list, in the bodies'
+    /// order (vt+832 of their classes; `sub_140422A90` for the crank
+    /// groups, before them all): a motor's force times its speed over 10,
+    /// an engine's over 10000, a propeller's over 4000, with an eighth for
+    /// each blade left when the definition has them count.
+    #[test]
+    fn what_turns_makes_noise() {
+        use crate::drive::attributes::{CLASS_ELECTRIC, CLASS_ENGINE, CLASS_FORCE_EMITTER};
+        let mut catalog = Catalog::empty();
+        let mut insert = |name: &str, class: u32, flags: u64, set: &dyn Fn(&mut crate::drive::attributes::Attributes)| {
+            let mut d = one(class, vec![node(false, NUMBER, [0; 3])]);
+            d.flags = flags;
+            set(&mut d.drive);
+            catalog.insert(name, d);
+        };
+        insert("propeller", CLASS_FORCE_EMITTER, crate::drive::attributes::FLAG_WATER_PROPELLER, &|d| d.force_emitter_max_force = 1000.0);
+        insert("pitched", CLASS_FORCE_EMITTER, crate::drive::attributes::FLAG_WATER_PROPELLER | crate::drive::attributes::FLAG_PITCH_INPUT, &|d| d.force_emitter_max_force = 1000.0);
+        insert("engine", CLASS_ENGINE, 0, &|d| d.engine_max_force = 20000.0);
+        insert("motor", CLASS_ELECTRIC, 0, &|d| (d.electric_type, d.force_emitter_max_force) = (0, 60.0));
+        insert("battery", CLASS_ELECTRIC, 0, &|d| d.electric_type = 2);
+        let c = |name: &str, x: i32, more: &str| format!("<c d=\"{name}\"><o {more} r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\"/></o></c>");
+        let text = [
+            "<vehicle><bodies><body><components>".to_string(),
+            c("motor", 4, ""),
+            c("propeller", 0, ""),
+            c("battery", 9, ""),
+            c("engine", 2, "max_force_scale=\"0.5\""),
+            c("pitched", 6, "blade_count=\"6\""),
+            "</components></body></bodies></vehicle>".to_string(),
+        ]
+        .concat();
+        let plan = crate::blueprint::Blueprint::parse(&text).unwrap();
+        let mut logic = Logic::of(&plan, &mut catalog);
+        assert!(!logic.sonars());
+        let drive = logic.drive_mut();
+        drive.motors[0].state.rotations_per_second = -5.0;
+        drive.engines[0].state.rps = 8.0;
+        drive.propellers[0].state.prop_vel = 2.0;
+        drive.propellers[1].state.prop_vel = 2.0;
+        let scale = drive.engines[0].params.size;
+        let noises: Vec<_> = logic.acoustic_sources().map(|n| (n.at, n.strength, n.off_centre)).collect();
+        let expected = [(1.0, 30.0), (0.0, 0.5), (0.5, scale * 8.0 / 10000.0), (1.5, 0.75 * 0.5)];
+        assert_eq!(noises, expected.map(|(x, s)| ([x, 0.0, 0.0], s, false)));
+        assert!(scale > 0.0);
     }
 
     #[test]

@@ -27,6 +27,7 @@
 //!   cannot get to by going sideways or up.
 
 use std::collections::VecDeque;
+use crate::cells::CellGrid;
 use crate::hash::HashSet;
 use std::sync::Arc;
 
@@ -139,6 +140,9 @@ pub struct BodyPart {
     regions: Vec<Region>,
 }
 
+/// From how many cells on two parts of a hull's making go side by side.
+const WORTH_A_THREAD: usize = 2000;
+
 impl BodyPart {
     fn of(body: &BodyMass) -> BodyPart {
         let at = |p: &[i32; 3]| p.map(|v| v as f32 * VOXEL);
@@ -147,31 +151,38 @@ impl BodyPart {
         let own = own_cells(body);
         let places: Vec<[f32; 3]> = own.iter().map(|(c, _)| at(c)).collect();
         let halves: Vec<f32> = own.iter().map(|(_, h)| f32::from(*h) / 2.0).collect();
-        let skin = match &body.skin {
-            // Only the faces the generator finds of the declared
-            // surfaces.
-            Some(water) => Skin::from_faces(&water.faces, water.entries),
-            // A body made by hand, of cells: their outer faces.
-            None => Skin::with_cuts(&places, &cuts(&body.solid)),
-        };
-        let (_, _, own_bounds) = walls_of(std::slice::from_ref(body));
+        // Its pieces grown into regions on their own, as each of the
+        // original's bodies has its own (`sub_1403B9660`, `sub_14038F6D0`):
+        // its solid voxels in order, then the cells the hull generator
+        // adds whole (`sub_14038D3B0`, the flooders').
+        let after: &[[i32; 3]] = body.skin.as_ref().map_or(&[], |w| &w.collision);
+        // (Beside its cells' and faces' trees, with a thread to spare.)
+        let (regions, (tree, skin)) = crate::par::join_if(
+            body.solid.len() >= WORTH_A_THREAD,
+            || crate::region::regions(&body.solid, &body.turns, after),
+            || {
+                let skin = match &body.skin {
+                    // Only the faces the generator finds of the declared
+                    // surfaces.
+                    Some(water) => Skin::from_faces(&water.faces, water.entries),
+                    // A body made by hand, of cells: their outer faces.
+                    None => Skin::with_cuts(&places, &cuts(&body.solid)),
+                };
+                (CellTree::weighted(&places, &halves), skin)
+            },
+        );
+        let own_bounds = bounds(body.solid.iter().map(|s| s.position));
         let water = BodyWater {
             body: 0,
             mass: f64::from(body.mass),
             centre: body.centre.map(f64::from),
-            tree: Arc::new(CellTree::weighted(&places, &halves)),
+            tree: Arc::new(tree),
             skin: Arc::new(skin),
             down: body.skin.as_ref().map_or(true, |w| w.down),
             compartments: Arc::new(body.skin.as_ref().map_or_else(Vec::new, |w| w.compartments.clone())),
             components: body.skin.as_ref().map_or(body.solid.len(), |w| w.components),
             bounds: (!body.solid.is_empty()).then_some(own_bounds),
         };
-        // Its pieces grown into regions on their own, as each of the
-        // original's bodies has its own (`sub_1403B9660`, `sub_14038F6D0`):
-        // its solid voxels in order, then the cells the hull generator
-        // adds whole (`sub_14038D3B0`, the flooders').
-        let after: Vec<[i32; 3]> = body.skin.as_ref().map_or_else(Vec::new, |w| w.collision.clone());
-        let regions = crate::region::regions(&body.solid, &body.turns, &after);
         BodyPart { own, water, regions }
     }
 }
@@ -212,7 +223,11 @@ impl Hull {
 
     fn with(bodies: &[&BodyMass], parts: &[&BodyPart]) -> Option<Hull> {
         let mass: f64 = bodies.iter().map(|b| f64::from(b.mass)).sum();
-        let (solid, _, mut bounds) = walls(bodies.iter().copied());
+        let mut bounds = bounds(bodies.iter().flat_map(|b| &b.solid).map(|s| s.position));
+        let mut solid = CellGrid::new(false);
+        for s in bodies.iter().flat_map(|b| &b.solid) {
+            solid.insert(s.position, true);
+        }
         if mass <= 0.0 || solid.is_empty() {
             return None;
         }
@@ -240,35 +255,49 @@ impl Hull {
         // All of them together, solid voxels first: for what is shown of
         // the hull (a cell two bodies have counts for each).
         let (cells, shares, solid_count) = {
-            let mut cells: Vec<([i32; 3], u8)> = parts.iter().flat_map(|p| p.own.iter().copied()).collect();
-            cells.sort_unstable_by_key(|(cell, _)| (!solid.contains(cell), *cell));
-            let solid_count = cells.iter().filter(|(cell, _)| solid.contains(cell)).count();
-            (cells.iter().map(|(c, _)| at(c)).collect::<Vec<_>>(), cells.iter().map(|(_, h)| f32::from(*h) / 2.0).collect::<Vec<_>>(), solid_count)
+            let mut cells: Vec<([i32; 3], u8, bool)> = parts.iter().flat_map(|p| p.own.iter().map(|&(cell, halves)| (cell, halves, !solid.contains(cell)))).collect();
+            cells.sort_unstable_by_key(|&(cell, _, beside)| (beside, cell));
+            let solid_count = cells.iter().filter(|(_, _, beside)| !beside).count();
+            (cells.iter().map(|(c, ..)| at(c)).collect::<Vec<_>>(), cells.iter().map(|(_, h, _)| f32::from(*h) / 2.0).collect::<Vec<_>>(), solid_count)
         };
         // Each body's pieces grown into regions on their own.
         let regions: Vec<Region> = parts.iter().flat_map(|p| p.regions.iter().cloned()).collect();
         let boxes = regions.iter().filter(|r| r.points.is_none()).map(|r| (r.lo, r.hi)).collect();
+        let (tree, skin) = if waters.len() == 1 {
+            (Arc::clone(&waters[0].tree), Arc::clone(&waters[0].skin))
+        } else {
+            crate::par::join_if(
+                cells.len() >= WORTH_A_THREAD,
+                || Arc::new(CellTree::weighted(&cells, &shares)),
+                || {
+                    Arc::new(match bodies.iter().map(|b| b.skin.as_ref()).collect::<Option<Vec<_>>>() {
+                        // Only the faces the original's generator finds of
+                        // the declared surfaces, of every body of the piece;
+                        // a cell two bodies have faces in has both.
+                        Some(waters) => {
+                            let mut faces: Vec<([i32; 3], u64)> = waters.iter().flat_map(|w| &w.faces).copied().collect();
+                            faces.sort_unstable_by_key(|(cell, _)| *cell);
+                            faces.dedup_by(|next, kept| {
+                                let same = next.0 == kept.0;
+                                kept.1 |= if same { next.1 } else { 0 };
+                                same
+                            });
+                            Skin::from_faces(&faces, waters.iter().map(|w| w.entries).sum())
+                        }
+                        // A hull made by hand, of cells: their outer faces.
+                        None => Skin::with_cuts(&cells, &cuts(&all)),
+                    })
+                },
+            )
+        };
         Some(Hull {
             mass,
             centre,
             regions,
             boxes,
             extra: bodies.iter().flat_map(|b| &b.boxes).copied().collect(),
-            tree: if waters.len() == 1 { Arc::clone(&waters[0].tree) } else { Arc::new(CellTree::weighted(&cells, &shares)) },
-            skin: if waters.len() == 1 { Arc::clone(&waters[0].skin) } else { Arc::new(match bodies.iter().map(|b| b.skin.as_ref()).collect::<Option<Vec<_>>>() {
-                // Only the faces the original's generator finds of the
-                // declared surfaces, of every body of the piece; a cell two
-                // bodies have faces in has both.
-                Some(waters) => {
-                    let mut faces: std::collections::BTreeMap<[i32; 3], u64> = std::collections::BTreeMap::new();
-                    for (cell, bits) in waters.iter().flat_map(|w| &w.faces) {
-                        *faces.entry(*cell).or_insert(0) |= bits;
-                    }
-                    Skin::from_faces(&faces.into_iter().collect::<Vec<_>>(), waters.iter().map(|w| w.entries).sum())
-                }
-                // A hull made by hand, of cells: their outer faces.
-                None => Skin::with_cuts(&cells, &cuts(&all)),
-            }) },
+            tree,
+            skin,
             down: bodies.iter().any(|b| b.skin.as_ref().map_or(true, |w| w.down)),
             waters,
             cells,
@@ -293,7 +322,7 @@ fn own_cells(body: &BodyMass) -> Vec<([i32; 3], u8)> {
     if let Some(displaced) = &body.displaced {
         return displaced.clone();
     }
-    let (solid, walls, bounds) = walls_of(std::slice::from_ref(body));
+    let (solid, walls, bounds) = walls_of(body);
     if solid.is_empty() {
         return Vec::new();
     }
@@ -303,20 +332,19 @@ fn own_cells(body: &BodyMass) -> Vec<([i32; 3], u8)> {
     cells.into_iter().map(|c| (c, 2)).collect()
 }
 
-/// The solid voxels of bodies, what keeps water out of them - the solid
+/// The lowest and the highest of some cells.
+fn bounds(cells: impl Iterator<Item = [i32; 3]>) -> ([i32; 3], [i32; 3]) {
+    cells.fold(([i32::MAX; 3], [i32::MIN; 3]), |(low, high), p| ([0, 1, 2].map(|i| low[i].min(p[i])), [0, 1, 2].map(|i| high[i].max(p[i]))))
+}
+
+/// The solid voxels of a body, what keeps water out of them - the solid
 /// voxels and the cells kept free for doors and the like - and the lowest
 /// and highest solid voxel.
-fn walls<'a>(bodies: impl Iterator<Item = &'a BodyMass> + Clone) -> (HashSet<[i32; 3]>, HashSet<[i32; 3]>, ([i32; 3], [i32; 3])) {
-    let solid: HashSet<[i32; 3]> = bodies.clone().flat_map(|b| &b.solid).map(|s| s.position).collect();
-    let mut bounds = ([i32::MAX; 3], [i32::MIN; 3]);
-    for p in &solid {
-        for i in 0..3 {
-            bounds.0[i] = bounds.0[i].min(p[i]);
-            bounds.1[i] = bounds.1[i].max(p[i]);
-        }
-    }
+fn walls_of(body: &BodyMass) -> (HashSet<[i32; 3]>, HashSet<[i32; 3]>, ([i32; 3], [i32; 3])) {
+    let solid: HashSet<[i32; 3]> = body.solid.iter().map(|s| s.position).collect();
+    let bounds = bounds(solid.iter().copied());
     let mut walls = solid.clone();
-    walls.extend(bodies.flat_map(|b| &b.reserved).copied());
+    walls.extend(body.reserved.iter().copied());
     (solid, walls, bounds)
 }
 
@@ -339,10 +367,6 @@ fn cuts(all: &[crate::mass::Solid]) -> crate::hash::HashMap<[i32; 3], [i32; 3]> 
     }
     cuts.retain(|cell, _| !whole.contains(cell));
     cuts
-}
-
-fn walls_of(bodies: &[BodyMass]) -> (HashSet<[i32; 3]>, HashSet<[i32; 3]>, ([i32; 3], [i32; 3])) {
-    walls(bodies.iter())
 }
 
 /// The cells within `bounds` that are not solid and that the air outside

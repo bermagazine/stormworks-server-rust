@@ -212,6 +212,8 @@ pub struct RadioRecord {
 /// What a receiving radio got.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Heard {
+    /// Whom it hears.
+    pub from: RadioKey,
     /// The transmitter's data; `None` when one of the two has no data
     /// link, which leaves what the receiver gives as it was.
     pub data: Option<Composite>,
@@ -289,7 +291,7 @@ pub fn match_radios(records: &mut [RadioRecord], heard: &mut Vec<(RadioKey, Hear
             }
             if let Some((b, s)) = best {
                 let data = (i.flags & REC_DATA != 0 && run[b].flags & REC_DATA != 0).then_some(run[b].data);
-                heard.push((i.key, Heard { data, strength: s }));
+                heard.push((i.key, Heard { from: run[b].key, data, strength: s }));
             }
         }
         start = end;
@@ -1009,8 +1011,7 @@ impl Radar {
         // front of all five
         // planes - no test of the reach - scores `(reach / 10000) * 1e7 /
         // d` whatever its strength, `(float)(r * 10000000.0) / d` as the
-        // original rounds it, and is a candidate above 0.025. (The list
-        // `+744` after it is not on this server.)
+        // original rounds it, and is a candidate above 0.025.
         let unit = (f64::from(reach) / 10000.0) as f32;
         for cloud in world.chaff() {
             if !(cloud.left > 0.0) {
@@ -1026,6 +1027,21 @@ impl Radar {
                 candidates.push((s, super::sensor::Target::chaff(cloud.position)));
             }
         }
+        // And the vehicles that are not loaded (the manager's list
+        // `+744`), the same way: no test of the reach nor of whose they
+        // are, and from then on a thing like a cloud, 5 m high and hidden
+        // by any hit but the radar's own vehicle.
+        for far in world.unloaded() {
+            let p = [0, 1, 2].map(|k| far.at[k] - apex[k]);
+            if !planes.iter().all(|(n, d)| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] > *d) {
+                continue;
+            }
+            let distance = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let s = (f64::from(unit * far.size) / distance) as f32;
+            if s > 0.025 {
+                candidates.push((s, super::sensor::Target::chaff(far.at)));
+            }
+        }
         // Strongest first, ties in the lists' order (the gnome sort swaps
         // only a weaker before a stronger), then each in turn until eight
         // are taken: no cap on the rays. A cloud outscores any body a
@@ -1037,7 +1053,7 @@ impl Radar {
             if self.count >= 8 {
                 break;
             }
-            if !(target.high > 1.0) {
+            if !target.over {
                 continue;
             }
             if !world.sees(apex, target, super::sensor::Sight::ADVANCED) {

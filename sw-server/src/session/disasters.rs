@@ -31,10 +31,10 @@
 //!   zeroes its countdown.
 //!
 //! Not ported (UNVERIFIED in their effect here, see the note): the
-//! tornado's debris (only seen; their draws of `rand()` are made), what an
-//! eruption does (`session::nature`), what a lightning strike does on a
-//! peer besides its flash (the call `game+2136` vt+296 in
-//! `sub_1405FAE70`, not read), the scale map of the waves (taken as 1).
+//! tornado's debris (only seen; their draws of `rand()` are made), what a
+//! lightning strike does on a peer besides its flash (the call `game+2136`
+//! vt+296 in `sub_1405FAE70`, not read). The volcanoes, request 64, are
+//! [`super::nature`]'s.
 
 use super::*;
 use sw_core::tornado::{Tornado, Under};

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use sw_core::worldgen::Dlc;
 use sw_proto::object::Body;
 use sw_proto::world::GameSettings;
-use sw_proto::{Event, Message, Object, PoolItem, Reader};
+use sw_proto::{Event, Message, Object, Pool, PoolItem, Reader};
 use sw_server::generate::{generate, Plan};
 use sw_server::replay::Replay;
 use sw_server::world::World;
@@ -116,7 +116,7 @@ fn made_for(rom: &Path, replay: &Replay) -> (sw_proto::ServerHandshake, World) {
     let theirs = World::from_replay(replay).unwrap_or_else(|e| panic!("{e}"));
     let wildlife = theirs.recorded(164) == Some(&[1]);
     let dlc = Dlc { arid: reply.dlc_flags & 2 != 0, space: reply.dlc_flags & 4 != 0 };
-    let world = generate(rom, &Plan { seed: reply.seed, dlc, settings, wildlife }).unwrap_or_else(|e| panic!("{e}"));
+    let world = generate(rom, &Plan { seed: reply.seed, dlc, settings, wildlife, mod_parts: Vec::new() }).unwrap_or_else(|e| panic!("{e}"));
     (reply.clone(), world)
 }
 
@@ -207,7 +207,7 @@ fn compare_save(rom: &Path, dir: &Path) -> Vec<String> {
     settings.base_island = attribute(tag("<game_mode_settings"), "base_island").unwrap_or("data/tiles/island12.xml").as_bytes().to_vec();
     let dlc = Dlc { arid: flags & 2 != 0, space: flags & 4 != 0 };
     let started = std::time::Instant::now();
-    let mut ours = generate(rom, &Plan { seed, dlc, settings, wildlife: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut ours = generate(rom, &Plan { seed, dlc, settings, wildlife: true, mod_parts: Vec::new() }).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("  made in {:?}: {}", started.elapsed(), ours.summary());
     let mut wrong = Vec::new();
 
@@ -360,7 +360,9 @@ fn met(rom: &Path, world: World) -> (Vec<sw_proto::world::AddVehicle>, Vec<u32>)
         }
         for m in out.iter().flat_map(|o| &o.messages) {
             let Message::Update(u) = m else { continue };
-            for e in u.events.events().expect("events that decode") {
+            // One at a time: of a recording's own some are not read here.
+            let Pool::Items(items) = &u.events else { panic!("events that decode") };
+            for e in items.iter().flat_map(|i| Pool::Items(vec![i.clone()]).events().unwrap_or_default()) {
                 match e {
                     Event::AddVehicle(v) => vehicles.push(v),
                     Event::AddObject { object_id, .. } => objects.push(object_id),

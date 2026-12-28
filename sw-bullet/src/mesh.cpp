@@ -54,8 +54,13 @@
 #include "LinearMath/btQuickprof.h"
 
 #include <algorithm>
+#include <functional>
+#include <vector>
 
 #include "compound.h"
+
+bool swb_pair_is_long();
+void swb_share_pair(btDispatcher* dispatcher, int count, const std::function<void(int)>& work);
 
 namespace {
 
@@ -572,6 +577,10 @@ ATTRIBUTE_ALIGNED16(class) SwCompoundMeshAlgorithm : public btActivatingCollisio
         int index;
     };
     btAlignedObjectArray<Leaf> m_near;
+    // The children of a long pair to go through, and those of each piece of
+    // them that got an algorithm (side_by_side).
+    btAlignedObjectArray<int> m_meet;
+    std::vector<btAlignedObjectArray<int> > m_new;
     btDbvtVolume m_near_box;
     bool m_near_kept;
     const btDbvtNode* m_tree_root;
@@ -744,11 +753,45 @@ ATTRIBUTE_ALIGNED16(class) SwCompoundMeshAlgorithm : public btActivatingCollisio
             m_near_box = box;
             m_near_kept = true;
         }
+        if (swb_pair_is_long()) {
+            m_meet.resize(0);
+            for (int k = 0; k < m_near.size(); k++) {
+                if (Intersect(m_near[k].volume, bounds)) m_meet.push_back(m_near[k].index);
+            }
+            if (m_meet.size() > PIECE) {
+                side_by_side(compoundShape, callback);
+                return;
+            }
+        }
         for (int k = 0; k < m_near.size(); k++) {
             if (Intersect(m_near[k].volume, bounds)) {
                 const int index = m_near[k].index;
                 callback.ProcessChildShape(compoundShape->getChildShape(index), index);
             }
+        }
+    }
+
+    // How many children one thread takes at a time.
+    enum { PIECE = 4 };
+
+    // The children m_meet on several threads. Each child has its own
+    // algorithm and manifold; what they share, the result handed from one
+    // to the next (which each sets up for itself) and the list of the new
+    // ones, each piece has its own of.
+    void side_by_side(const btCompoundShape* compoundShape, LeafCallback& callback) {
+        const int count = m_meet.size(), pieces = (count + PIECE - 1) / PIECE;
+        if ((int)m_new.size() < pieces) m_new.resize(pieces);
+        swb_share_pair(m_dispatcher, pieces, [&](int p) {
+            btManifoldResult result(*callback.m_resultOut);
+            btAlignedObjectArray<int>& made = m_new[p];
+            made.resize(0);
+            LeafCallback own(callback);
+            own.m_resultOut = &result;
+            own.m_active = &made;
+            for (int k = p * PIECE; k < btMin(count, (p + 1) * PIECE); k++) own.ProcessChildShape(compoundShape->getChildShape(m_meet[k]), m_meet[k]);
+        });
+        for (int p = 0; p < pieces; p++) {
+            for (int k = 0; k < m_new[p].size(); k++) m_active.push_back(m_new[p][k]);
         }
     }
 
@@ -943,12 +986,14 @@ SwCompoundMeshAlgorithm::SwappedCreateFunc mesh_compound;
 }  // namespace
 
 // What a shape keeps and would make on first use, made now (parallel.cpp,
-// before the pairs are collided side by side).
+// before the pairs are collided side by side). Every compound and every
+// mesh of a world is one of ours (swb_new_compound_shape,
+// swb_new_mesh_shape), and asking each of thousands of pairs costs time.
 void swb_prepare_shape(const btCollisionShape* shape) {
     if (shape->getShapeType() == COMPOUND_SHAPE_PROXYTYPE) {
-        if (const SwCompoundShape* sw = dynamic_cast<const SwCompoundShape*>(shape)) sw->flat_tree();
+        static_cast<const SwCompoundShape*>(shape)->flat_tree();
     } else if (shape->getShapeType() == TRIANGLE_MESH_SHAPE_PROXYTYPE) {
-        if (const SwMeshShape* sw = dynamic_cast<const SwMeshShape*>(shape)) sw->walkable();
+        static_cast<const SwMeshShape*>(shape)->walkable();
     }
 }
 

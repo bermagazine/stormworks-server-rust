@@ -133,94 +133,62 @@ pub struct Target {
     /// Its centre of mass, in the world.
     pub centre: [f64; 3],
     pub mass: f32,
-    /// How low and how high its box in the world reaches.
-    pub low: f64,
-    pub high: f64,
+    /// Whether its box in the world reaches below -1 m (a sonar's radar
+    /// asks it) and above 1 m.
+    pub under: bool,
+    pub over: bool,
 }
 
 impl Target {
+    /// The heights [`Target::under`] and [`Target::over`] go by.
+    pub const REACH: [f64; 2] = [-1.0, 1.0];
+
+    /// Whether a box from `low` to `high` reaches below and above those.
+    pub fn reaching(low: f64, high: f64) -> (bool, bool) {
+        (low < Target::REACH[0], high > Target::REACH[1])
+    }
+
     /// A chaff cloud as a radar's candidate: no object (`key` 0, which no
     /// body's key is) and no owner, its box 5 m below and above it (the
     /// candidate walks of `sub_1402CCBE0` and of `sub_1402D7680` case
     /// 0x32 take `pos.y - 5` and `pos.y + 5` for a candidate without an
     /// object).
     pub fn chaff(at: [f64; 3]) -> Target {
-        Target { vehicle: 0, key: 0, centre: at, mass: 0.0, low: at[1] - 5.0, high: at[1] + 5.0 }
+        let (under, over) = Target::reaching(at[1] - 5.0, at[1] + 5.0);
+        Target { vehicle: 0, key: 0, centre: at, mass: 0.0, under, over }
     }
 }
 
-/// One acoustic source in the manager's list at `+768`: a sonar
-/// jammer (170.0) or an active sonar ping (235.0). The original clears
-/// the list before all vehicles' step A, then passive sonars read it in
-/// step B (`sub_1402D74D0`, `sub_1402D22E0`, `sub_1402D2480`).
+/// One acoustic source in the manager's list at `+768` (v1.15.33; the
+/// list is cleared by `sub_14073B600`): an explosion of this tick, then
+/// what every vehicle's step A puts there (`sub_140422860`,
+/// [`super::Logic::acoustic_sources`]). The class-57 sonars listen to it
+/// in step B ([`super::sonar`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SonarSource {
     pub at: [f64; 3],
     pub strength: f32,
 }
 
-/// One source admitted to a passive sonar's candidate list by
-/// `sub_1402D2480`, before candidate merging, obstruction tests and the
-/// composite outputs. The original keeps its position, distance and the
-/// received strength in a 64-byte work record.
+/// A vehicle that is not loaded (record `V+12` other than 2, `V+210`
+/// `is_static` off), as the manager's list `+744` holds it: made anew
+/// every session tick (`sub_140702510`) of every record. An advanced
+/// radar and a sonar's ping get it as a thing without a body.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SonarEcho {
+pub struct Unloaded {
+    /// The record's place (`V+112`).
     pub at: [f64; 3],
-    pub distance: f32,
-    pub strength: f32,
-    /// Unit direction used by the original's close-bearing merge.
-    pub direction: [f32; 3],
+    /// The square of its box's diagonal times 100: what stands for a mass.
+    pub size: f32,
 }
 
-/// The source-backed passive-sonar candidate stage from `sub_1402D2480`.
-/// It keeps sources farther than one metre and weights each by
-/// `source_strength * radar_range * 0.000019999999 / distance`.
-/// This is only the candidate stage: the original subsequently merges
-/// nearby bearings, tests world-ray hits and writes noisy composite data.
-pub fn passive_sonar_echoes(
-    at: [f64; 3],
-    radar_range: f32,
-    sources: &[SonarSource],
-) -> Vec<SonarEcho> {
-    sources
-        .iter()
-        .filter_map(|source| {
-            let dx = at[0] - source.at[0];
-            let dy = at[1] - source.at[1];
-            let dz = at[2] - source.at[2];
-            let distance = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
-            (distance > 1.0).then(|| SonarEcho {
-                at: source.at,
-                distance,
-                strength: ((source.strength * radar_range) * 0.000019999999) / distance,
-                direction: [0, 1, 2].map(|i| ((source.at[i] - at[i]) / f64::from(distance)) as f32),
-            })
-        })
-        .collect()
-}
-
-/// Merges passive sonar candidates whose unit directions differ by less
-/// than the original squared threshold, then sorts strongest first. The
-/// weighted update is from the candidate loop in sub_1402D2480.
-pub fn merge_passive_sonar_echoes(echoes: &mut [SonarEcho]) {
-    for first in 0..echoes.len() {
-        for next in first + 1..echoes.len() {
-            let delta = [0, 1, 2].map(|i| echoes[next].direction[i] - echoes[first].direction[i]);
-            let apart = (delta[0] * delta[0] + delta[1] * delta[1]) + delta[2] * delta[2];
-            if apart < 0.0099999998 {
-                let left = echoes[first];
-                let right = echoes[next];
-                let weight = right.strength / (right.strength + left.strength);
-                for axis in 0..3 {
-                    echoes[first].at[axis] = (right.at[axis] - left.at[axis]) * f64::from(weight) + left.at[axis];
-                    echoes[first].direction[axis] = (right.direction[axis] - left.direction[axis]) * weight + left.direction[axis];
-                }
-                echoes[first].strength = left.strength + right.strength;
-                echoes[next].strength = 0.0;
-            }
-        }
+impl Unloaded {
+    /// Of a record with this box (`V+232`, min then max, in the vehicle's
+    /// own frame).
+    pub fn new(at: [f64; 3], bounds: [f64; 6]) -> Unloaded {
+        let d = [0, 1, 2].map(|k| bounds[k + 3] - bounds[k]);
+        Unloaded { at, size: (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32 * 100.0 }
     }
-    echoes.sort_by(|a, b| b.strength.total_cmp(&a.strength));
 }
 
 /// Where a laser distance sensor's beam ends (the original's list M+80).
@@ -284,6 +252,11 @@ pub trait Sensing {
     fn ray(&self, _from: [f64; 3], _direction: [f64; 3], _length: f64) -> Option<Hit> {
         None
     }
+    /// How far from `from` the first thing on the way to `to` is, the
+    /// ticked vehicle met as well (`sub_1401053D0`, group 127, mask 255).
+    fn nearest(&self, _from: [f64; 3], _to: [f64; 3]) -> Option<f64> {
+        None
+    }
     /// Where the segment from `from` to `to` first meets something, as the
     /// distance sensors look (0x140105980, group 127, mask 255): the
     /// ground and every vehicle, the sensor's own too; never the sea, which
@@ -333,16 +306,46 @@ pub trait Sensing {
     }
     /// Radiation put at a place (`sub_140277AD0`, v1.15.33).
     fn contaminate(&self, _at: [f64; 3], _amount: f32) {}
-    /// The oil on the sea at a place (`sub_1402788F0`, v1.15.33).
+    /// The oil on the sea at a place (`sub_1402788F0`, v1.15.33;
+    /// [`crate::oil_spill::OilSpill::at`]).
     fn oil_spill(&self, _at: [f64; 3]) -> f32 {
         0.0
     }
+    /// How foul the air is at a place, 0..1 ([`crate::volcano::smoke_at`]).
+    fn smoke(&self, _at: [f64; 3]) -> f32 {
+        0.0
+    }
     /// The vehicle lets oil out onto the sea there, or takes it in when
-    /// `amount` is below 0 (`sub_140278B00`, v1.15.33).
+    /// `amount` is below 0 (`sub_140278B00`, v1.15.33;
+    /// [`crate::oil_spill::OilSpill::add`]).
     fn spill_oil(&self, _at: [f64; 3], _amount: f32) {}
     /// The bodies a radar can see, collected this tick.
     fn targets(&self) -> &[Target] {
         &[]
+    }
+    /// Every body an active sonar's ping can come back from
+    /// (`sub_140326670` over six of the scene's lists: boxes, capsules,
+    /// compounds, convex meshes, cylinders, spheres), but a seated
+    /// character's: `mass` as its object has it, `vehicle` 0 for one whose
+    /// owner is not of kind 1. Asked for only when a sonar pings.
+    fn sonar_targets(&self, _each: &mut dyn FnMut(&Target)) {}
+    /// How low the world box of a body [`Sensing::sonar_targets`] told of
+    /// reaches now; `None` when it is gone.
+    fn body_low(&self, _key: u64) -> Option<f64> {
+        None
+    }
+    /// Whether nothing stands between a sonar and what it hears: every
+    /// thing the segment meets (`sub_140105570`, group 127, mask 255) has
+    /// an owner of a kind other than 0 - vehicles, characters and loose
+    /// objects do not stand in the way, the ground does. Here, without
+    /// every hit: the first one.
+    fn sonar_path_clear(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        let d = [0, 1, 2].map(|k| to[k] - from[k]);
+        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(length > 0.0) {
+            return true;
+        }
+        self.ray(from, d.map(|v| v / length), length).map_or(true, |hit| hit.vehicle.is_some())
     }
     /// The world's chaff clouds (the manager's list `+248`, made by event
     /// 118): what the radars take as candidates besides the bodies.
@@ -369,6 +372,25 @@ pub trait Sensing {
     }
     /// Where the players are, as the monitors go by.
     fn people(&self) -> &[[f64; 3]] {
+        &[]
+    }
+    /// Whom a radio heard as the radios were last matched, for the voice
+    /// that comes with it.
+    fn heard(&self, _key: super::signal::RadioKey) -> Option<super::signal::Heard> {
+        None
+    }
+    /// What is said in the world.
+    fn said(&self) -> &super::audio::Said {
+        &super::audio::SILENCE
+    }
+    /// A radio's audio input as the vehicle's tick left it, for the board
+    /// to have on the air next tick ([`super::audio::Said::on_air`]).
+    fn put_voice(&self, _radio: super::signal::RadioKey, _voice: super::audio::Voice) {}
+    /// A picture that comes in by an end is looked at, for the world to
+    /// hand to whom it comes from ([`super::screens`]).
+    fn put_wish(&self, _wish: super::screens::Wish) {}
+    /// The vehicles that are not loaded (the manager's list `+744`).
+    fn unloaded(&self) -> &[Unloaded] {
         &[]
     }
     /// The characters the player sensors count.
@@ -892,7 +914,7 @@ impl Gate {
             let u = d.map(|v| (v / distance) as f32);
             let (lx, ly, lz) = (dot(u, x) as f64 * distance, dot(u, y) as f64 * distance, dot(u, z) as f64 * distance);
             let inside = lz > 0.0 && lx.abs() <= lz * f64::from(half_h) && ly.abs() <= lz * f64::from(half_v) && lz <= f64::from(far);
-            let reaches = if st == 1 { t.low < -1.0 } else { t.high > 1.0 };
+            let reaches = if st == 1 { t.under } else { t.over };
             let s = t.mass / distance as f32;
             (inside && reaches && s > 0.25).then_some((s, distance, u))
         };
@@ -1408,7 +1430,8 @@ mod tests {
     }
 
     fn target(vehicle: u32, centre: [f64; 3], mass: f32) -> Target {
-        Target { vehicle, key: u64::from(vehicle), centre, mass, low: centre[1] - 1.0, high: centre[1] + 2.0 }
+        let (under, over) = Target::reaching(centre[1] - 1.0, centre[1] + 2.0);
+        Target { vehicle, key: u64::from(vehicle), centre, mass, under, over }
     }
 
     #[test]
@@ -1554,27 +1577,5 @@ mod tests {
         assert!(!impact.bools[2]);
         impact.tick(&moving(14.0), &Quiet);
         assert!(impact.bools[2]);
-    }
-}
-
-#[cfg(test)]
-mod passive_sonar_tests {
-    use super::{passive_sonar_echoes, SonarSource};
-
-    #[test]
-    fn passive_sonar_admits_and_weights_sources_at_the_original_threshold() {
-        let sources = [
-            SonarSource { at: [0.0, 0.0, 1.0], strength: 235.0 },
-            SonarSource { at: [0.0, 0.0, 100.0], strength: 235.0 },
-            SonarSource { at: [2.0, 0.0, 0.0], strength: 170.0 },
-        ];
-        let echoes = passive_sonar_echoes([0.0; 3], 750.0, &sources);
-        assert_eq!(echoes.len(), 2, "the original requires distance > 1 m");
-        assert_eq!(echoes[0].at, sources[1].at);
-        assert_eq!(echoes[0].distance, 100.0);
-        assert!((echoes[0].strength - 0.035249997).abs() < 1e-8);
-        assert_eq!(echoes[1].at, sources[2].at);
-        assert_eq!(echoes[1].distance, 2.0);
-        assert!((echoes[1].strength - 1.2749999).abs() < 1e-6);
     }
 }

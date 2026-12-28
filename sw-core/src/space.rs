@@ -42,6 +42,7 @@ mod moving_ground;
 pub mod rods;
 pub mod characters;
 pub mod movables;
+pub mod npcs;
 mod pads;
 mod trees;
 pub use characters::CharacterBodies;
@@ -150,6 +151,12 @@ impl BodyId {
     pub fn key(self) -> u64 {
         let (index, generation) = self.0.into_raw_parts();
         ((u64::from(generation) << 32) | u64::from(index)) + 1
+    }
+
+    /// The body of a [`BodyId::key`], which may be gone by now; none for 0.
+    pub fn of_key(key: u64) -> Option<BodyId> {
+        let raw = key.checked_sub(1)?;
+        Some(BodyId(RigidBodyHandle::from_raw_parts(raw as u32, (raw >> 32) as u32)))
     }
 }
 
@@ -976,6 +983,11 @@ impl std::fmt::Debug for Space {
     }
 }
 
+/// How far from the middle of the world [`Space::dry`] answers: the map of
+/// the waves' heights ends at 128 km and is extrapolated beyond
+/// ([`crate::waves::WaveScale::at`]).
+const DRY_WITHIN: f64 = 120_000.0;
+
 impl Space {
     /// What the world's contacts pushed a body with in the last step, for
     /// tests and prints: for each collider of it that touches something,
@@ -1374,6 +1386,23 @@ impl Space {
             });
         }
         bounds
+    }
+
+    /// Whether a body's [`Space::bounds`] go below `below` and above
+    /// `above`: known without the box itself, which takes a walk through
+    /// all the solid parts of a large body.
+    pub fn reaches(&self, body: BodyId, below: f64, above: f64) -> Option<(bool, bool)> {
+        if self.bullet.is_some() {
+            return self.bullet_reaches(body, below, above);
+        }
+        self.bounds(body).map(|(low, high)| (low[1] < below, high[1] > above))
+    }
+
+    /// Whether a place is so high that no water, waves and all, comes
+    /// within a metre under it: what asks only how wet it is there need not
+    /// look the sea up.
+    pub fn dry(&self, at: [f64; 3]) -> bool {
+        at[1] > self.sea.as_ref().map_or(0.0, |sea| sea.highest()) + 1.0 && at[0].abs().max(at[2].abs()) < DRY_WITHIN
     }
 
     /// How high the water stands at a place: on the waves of the sea
@@ -2627,6 +2656,52 @@ mod tests {
         let end = run(&mut space, body, &stone, 3000);
         assert!(end.position[1] > -312.0 && end.position[1] < -297.0, "{end:?}");
         assert!(end.velocity.iter().all(|v| v.abs() < 0.05), "{end:?}");
+    }
+
+    /// Over the waves, on the map's scale of them too, no water comes
+    /// within a metre under a place that is said to be dry.
+    #[test]
+    fn a_dry_place_has_no_water_near_it() {
+        let mut space = Space::new();
+        assert!(space.dry([0.0, 1.1, 0.0]) && !space.dry([0.0, 0.9, 0.0]));
+        let mut sea = Ocean::new(29_718);
+        sea.set_params([0.0, 0.4, 5.0e-5]);
+        sea.set_scale(Some(std::sync::Arc::new(crate::waves::WaveScale::of_host([(0, 0), (20, -3)]))));
+        for tick in 1..300 {
+            sea.advance(tick);
+        }
+        space.set_sea(Some(sea));
+        let mut highest = 0.0f64;
+        for k in 0..20_000 {
+            let far = if k % 2 == 0 { 119_000.0 } else { 900.0 };
+            let (x, z) = ((f64::from(k) * 0.713).sin() * far, (f64::from(k) * 1.319).cos() * far);
+            let water = space.water_height(x, z);
+            highest = highest.max(water);
+            assert!(!space.dry([x, water + 0.99, z]), "{x} {z}: {water}");
+        }
+        assert!(highest > 0.5 && space.dry([5.0, space.sea().unwrap().highest() + 1.01, 5.0]), "{highest}");
+        assert!(!space.dry([DRY_WITHIN, 1e4, 0.0]) && !space.dry([0.0, f64::NAN, 0.0]));
+    }
+
+    /// `sub_140458460`: what carries a body is counted in components
+    /// (`+1024`), not in cells: a big plain box with few of them does not
+    /// carry a small thing with many.
+    #[test]
+    fn a_body_is_carried_by_one_with_more_components() {
+        let room: Vec<([i32; 3], u32)> = (1..7).flat_map(|x| (1..7).flat_map(move |y| (1..7).map(move |z| ([x, y, z], 0)))).collect();
+        let of = |components: usize, lo: i32, hi: i32, compartments: Vec<([i32; 3], u32)>| {
+            let solid: Vec<Solid> = (lo..=hi).flat_map(|x| (lo..=hi).flat_map(move |y| (lo..=hi).map(move |z| [x, y, z]))).filter(|c| c.iter().any(|v| *v == lo || *v == hi)).map(|position| Solid { position, shape: 0 }).collect();
+            let skin = crate::state::Water { compartments, components, ..Default::default() };
+            Hull::of(&[BodyMass { mass: 500.0, centre: [(lo + hi) as f32 * 0.125; 3], solid, wheels: Vec::new(), reserved: Vec::new(), displaced: None, skin: Some(skin), carried: Vec::new(), boxes: Vec::new(), turns: Vec::new() }]).unwrap()
+        };
+        for (box_has, thing_has, want) in [(20, 5, true), (5, 20, false), (5, 5, false)] {
+            let mut space = Space::new();
+            let still = [0.0, 0.0, 0.0, 1.0];
+            let holder = space.add_vehicle(&of(box_has, 0, 7, room.clone()), [0.0, 500.0, 0.0], still, false);
+            let thing = space.add_vehicle(&of(thing_has, 3, 4, Vec::new()), [0.0, 500.0, 0.0], still, false);
+            space.step();
+            assert_eq!((space.carried(holder), space.carried(thing)), (false, want), "{box_has} {thing_has}");
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::definition::{Catalog, ComponentDefinition, CLASS_MICROPROCESSOR};
 
 /// What passes torque: `trans_type` of a face, and the kind of a node.
 const TORQUE_FACE: u32 = 1;
-const TORQUE_NODE: u32 = 2;
+pub(crate) const TORQUE_NODE: u32 = 2;
 /// A round face.
 const ROUND: u32 = 3;
 /// Classes that are no parts of networks (blocks), that have no slots,

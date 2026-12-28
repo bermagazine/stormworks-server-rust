@@ -368,6 +368,11 @@ pub trait Host {
     fn players(&self) -> Vec<Player> {
         Vec::new()
     }
+    /// The one of them with that id: addons ask for it thousands of times
+    /// in a tick.
+    fn player(&self, peer_id: u16) -> Option<Player> {
+        self.players().into_iter().find(|p| p.peer_id == peer_id)
+    }
     /// A chat line under `name`, to one peer or everybody.
     fn announce(&mut self, _name: &str, _message: &str, _peer: Option<u16>) {}
     /// A notification, to one peer or everybody.
@@ -390,6 +395,11 @@ pub trait Host {
     fn vehicle_transform(&self, _vehicle_id: u32) -> Option<Matrix> {
         None
     }
+    /// Where a voxel of a vehicle is, on the body that has it
+    /// (`sub_1405FE630`); the vehicle's own place where none has.
+    fn vehicle_voxel(&self, vehicle_id: u32, _voxel: [i32; 3]) -> Option<Matrix> {
+        self.vehicle_transform(vehicle_id)
+    }
     /// Of a vehicle there is: whether it has its container (it is loaded
     /// or being loaded) and whether it is simulated (`sub_1405AA390`).
     /// `None` for one there is not. A host that does not stream its
@@ -409,6 +419,14 @@ pub trait Host {
     fn place_vehicle(&mut self, vehicle_id: u32, at: Matrix, _moving: bool, _safe: bool) -> Option<Matrix> {
         self.set_vehicle_transform(vehicle_id, at).then_some(at)
     }
+    /// `server.setGroupPos` and `moveGroup` and their `Safe` ones (the
+    /// host's vt+144 `sub_1405FD7C0` and vt+160 `sub_1405FC650` of
+    /// v1.15.33): the group goes as one, its first vehicle to `at`; the
+    /// matrix a `Safe` one gives back, if there is that group. A host that
+    /// has nothing more puts each vehicle at `at`.
+    fn place_group(&mut self, group_id: u32, at: Matrix, moving: bool, safe: bool) -> Option<Matrix> {
+        self.group_vehicles(group_id).into_iter().filter_map(|id| self.place_vehicle(id, at, moving, safe)).last()
+    }
     /// Stores and broadcasts the tooltip; the result says whether the vehicle exists.
     fn set_vehicle_tooltip(&mut self, _vehicle_id: u32, _text: &[u8]) -> bool {
         false
@@ -418,8 +436,9 @@ pub trait Host {
         Vec::new()
     }
     /// Spawns the vehicle file `name` (`data/vehicles/<name>.xml` of the
-    /// game) for addon `addon`: its id and group.
-    fn spawn_vehicle(&mut self, _addon: usize, _name: &str, _at: Matrix) -> Option<(u32, u32)> {
+    /// game) for addon `addon`: the ids of the vehicles it is cut into and
+    /// their group.
+    fn spawn_vehicle(&mut self, _addon: usize, _name: &str, _at: Matrix) -> Option<(Vec<u32>, u32)> {
         None
     }
     /// `server.spawnAddonVehicle`: spawns the vehicle file of an addon's
@@ -537,10 +556,18 @@ pub trait Host {
     /// original writes it) to one peer in the game or, with `None`, to
     /// every one (the ring at `game+1088`).
     fn tell_item(&mut self, _peer: Option<u16>, _type_id: u32, _body: Vec<u8>) {}
+    /// The callbacks the function just run brought about that the original
+    /// calls from inside it, in every addon, before it returns.
+    fn take_called(&mut self) -> Vec<(&'static str, Vec<Arg>)> {
+        Vec::new()
+    }
     /// The zones of the world (the ring at `game+763032`), in their order.
     fn zones(&self) -> &[crate::playlist::Zone] {
         &[]
     }
+    /// A zone fixed to a vehicle is looked at: it is where the vehicle is
+    /// now (`sub_14052D830` of 1.15.33).
+    fn look_at_zone(&mut self, _index: usize) {}
     /// `server.getVehicleData` (host vt+216 `sub_1405AA6B0`): the record,
     /// if there is one with that id.
     fn vehicle_data(&self, _vehicle_id: u32) -> Option<VehicleData> {
@@ -1074,6 +1101,7 @@ pub struct AddonLog {
 }
 
 /// Start of the original's wall-clock measurement for the current call.
+#[derive(Debug)]
 struct CallbackClock {
     started: AtomicU32,
     #[cfg(test)]
@@ -1128,12 +1156,50 @@ struct Ctx<'a> {
     stubs: &'a mut BTreeMap<&'static str, u64>,
     /// The calling addon's lines for the server's log.
     log: Arc<Mutex<LogBuffer>>,
+    /// Every addon, for the callbacks called from inside a function.
+    callees: &'a [Callee],
+    /// What those came to, until it is in the addons' books.
+    nested: &'a mut Vec<Nested>,
+}
+
+/// How deep an addon's callbacks are called one from inside another: a
+/// `?deep` of `onCustomCommand` that gives itself with `server.command` got
+/// 198 deep on the original, whose Lua then refuses (its 200 C calls).
+const DEEPEST: u32 = 198;
+/// And how deep in all, so that addons that command each other in a ring do
+/// not use up the stack. The original has no such limit of its own.
+const DEEPEST_OF_ALL: u32 = 1000;
+/// The stack a thread that runs addons needs for [`DEEPEST_OF_ALL`] (some
+/// 4 KB for each in an optimised build).
+pub const STACK: usize = 32 << 20;
+
+/// What a call from inside a function of `server` needs of an addon.
+#[derive(Debug)]
+struct Callee {
+    lua: Lua,
+    slot: Table,
+    clock: Arc<CallbackClock>,
+    place: usize,
+    off: bool,
+    log: Arc<Mutex<LogBuffer>>,
+    /// How many of its callbacks are being called from inside a function.
+    deep: AtomicU32,
+}
+
+/// What such a call of an addon's callback came to.
+struct Nested {
+    addon: usize,
+    callback: &'static str,
+    error: Option<mlua::Error>,
+    stubs: BTreeMap<&'static str, u64>,
 }
 
 /// The addons a server runs.
 #[derive(Debug, Default)]
 pub struct Addons {
     list: Vec<Addon>,
+    /// Beside [`Addons::list`].
+    callees: Vec<Callee>,
     infos: Vec<AddonInfo>,
     tutorial: bool,
     /// The `g_savedata` of each addon of a saved world, by its path,
@@ -1157,7 +1223,17 @@ impl Addons {
     pub fn add_playlist(&mut self, info: AddonInfo, source: &[u8]) -> usize {
         let index = self.list.len();
         self.infos.push(info.clone());
-        self.list.push(Addon { place: index, ..Addon::new(info, source) });
+        let addon = Addon { place: index, ..Addon::new(info, source) };
+        self.callees.push(Callee {
+            lua: addon.lua.clone(),
+            slot: addon.slot.clone(),
+            clock: addon.clock.clone(),
+            place: index,
+            off: addon.off.is_some(),
+            log: addon.log.clone(),
+            deep: AtomicU32::new(0),
+        });
+        self.list.push(addon);
         index
     }
 
@@ -1180,6 +1256,7 @@ impl Addons {
                 (addon.info.path, addon.info.file_store) = (path, 1);
             }
             addon.place = place;
+            self.callees[k].place = place;
             infos.push(addon.info.clone());
         }
         self.infos = infos;
@@ -1221,6 +1298,7 @@ impl Addons {
                 }
                 note
             }));
+            self.callees[index].off = self.list[index].off.is_some();
             self.saved = saved;
         }
         notes
@@ -1240,13 +1318,40 @@ impl Addons {
     }
 
     /// Lends the host to one addon for one call.
-    fn lend(&mut self, index: usize, host: &mut dyn Host, call: impl FnOnce(&mut Addon, &mut dyn Host, &mut Ctx) -> Option<Note>) -> Option<Note> {
+    fn lend(&mut self, index: usize, host: &mut dyn Host, call: impl FnOnce(&mut Addon, &mut dyn Host, &mut Ctx) -> Option<Note>) -> Vec<Note> {
         let addon = &mut self.list[index];
         let mut stubs = std::mem::take(&mut addon.stubs);
-        let mut ctx = Ctx { index: addon.place, infos: &self.infos, tutorial: &mut self.tutorial, stubs: &mut stubs, log: addon.log.clone() };
+        let mut nested = Vec::new();
+        let mut ctx = Ctx {
+            index: addon.place,
+            infos: &self.infos,
+            tutorial: &mut self.tutorial,
+            stubs: &mut stubs,
+            log: addon.log.clone(),
+            callees: &self.callees,
+            nested: &mut nested,
+        };
         let note = call(addon, host, &mut ctx);
         addon.stubs = stubs;
-        note.map(|note| Note { addon: index, ..note })
+        let mut notes: Vec<Note> = note.map(|note| Note { addon: index, ..note }).into_iter().collect();
+        for call in nested {
+            let addon = &mut self.list[call.addon];
+            addon.calls += 1;
+            for (name, count) in call.stubs {
+                *addon.stubs.entry(name).or_default() += count;
+            }
+            if let Some(e) = call.error {
+                // The call this one was made from ended after it: a failure
+                // of its own stands.
+                let after = addon.standing;
+                let note = addon.call_failed(call.callback, &e);
+                if after != Standing::Runs {
+                    addon.standing = after;
+                }
+                notes.push(Note { addon: call.addon, ..note });
+            }
+        }
+        notes
     }
 
     /// The saved `g_savedata` of a world being loaded, by addon path, for
@@ -1458,35 +1563,25 @@ impl Addon {
         };
         self.calls += 1;
         self.clock.started.store(crate::monotonic_millis(), Relaxed);
-        let lua = &self.lua;
-        let values: mlua::Result<Vec<Value>> = args
-            .iter()
-            .map(|a| {
-                Ok(match a {
-                    Arg::Int(n) => Value::Integer(*n),
-                    Arg::Num(n) => Value::Number(*n),
-                    Arg::Text(t) => Value::String(lua.create_string(t)?),
-                    Arg::Bytes(t) => Value::String(lua.create_string(t)?),
-                    Arg::Bool(b) => Value::Boolean(*b),
-                    Arg::Matrix(m) => matrix_value(lua, m)?,
-                })
-            })
-            .collect();
-        let called = values.and_then(|values| with_host(lua, &self.slot, host, ctx, || function.call::<()>(MultiValue::from_vec(values))));
-        let Err(e) = called else { return None };
-        let why = crate::reason(&e);
+        let called = arguments(&self.lua, args).and_then(|values| with_host(&self.lua, &self.slot, host, ctx, || function.call::<()>(values)));
+        called.err().map(|e| self.call_failed(callback, &e))
+    }
+
+    /// Marks a failed callback and words it for the log.
+    fn call_failed(&mut self, callback: &str, e: &mlua::Error) -> Note {
+        let why = crate::reason(e);
         let count = self.errors.entry(callback.to_owned()).or_default();
         *count += 1;
         let first = *count == 1;
         if first {
             self.first_errors.insert(callback.to_owned(), why.clone());
         }
-        self.failed(if callback == "onTick" { Standing::TickFailed } else { Standing::CallFailed }, &e);
+        self.failed(if callback == "onTick" { Standing::TickFailed } else { Standing::CallFailed }, e);
         let mut text = format!("{callback} failed: {why}");
         if callback == "onTick" {
             text += "; its onTick is not called again";
         }
-        Some(self.note(callback, text, first, false))
+        self.note(callback, text, first, false)
     }
 
     fn note(&self, callback: &str, text: String, first: bool, switched_off: bool) -> Note {
@@ -1503,9 +1598,62 @@ fn message(error: &mlua::Error) -> String {
     format!("{space}{}", crate::reason(error))
 }
 
+/// A callback's arguments as the script gets them.
+fn arguments(lua: &Lua, args: &[Arg]) -> mlua::Result<MultiValue> {
+    args.iter()
+        .map(|a| {
+            Ok(match a {
+                Arg::Int(n) => Value::Integer(*n),
+                Arg::Num(n) => Value::Number(*n),
+                Arg::Text(t) => Value::String(lua.create_string(t)?),
+                Arg::Bytes(t) => Value::String(lua.create_string(t)?),
+                Arg::Bool(b) => Value::Boolean(*b),
+                Arg::Matrix(m) => matrix_value(lua, m)?,
+            })
+        })
+        .collect()
+}
+
+/// Calls, in every addon in order, the callbacks a function of `server`
+/// brought about, from inside it (`sub_14052FF40` of `despawnVehicle`,
+/// `sub_14052F1D0` of `command` and their kin, 1.15.33); the calling addon's
+/// own too. One that fails ends itself only.
+fn call_at_once(host: &mut dyn Host, ctx: &mut Ctx) {
+    for (callback, args) in host.take_called() {
+        for (addon, callee) in ctx.callees.iter().enumerate().filter(|(_, callee)| !callee.off) {
+            let Ok(Value::Function(function)) = callee.lua.globals().get::<Value>(callback) else { continue };
+            callee.clock.started.store(crate::monotonic_millis(), Relaxed);
+            let mut stubs = BTreeMap::new();
+            let all: u32 = ctx.callees.iter().map(|c| c.deep.load(Relaxed)).sum();
+            let called = if callee.deep.load(Relaxed) >= DEEPEST || all >= DEEPEST_OF_ALL {
+                Err(mlua::Error::runtime("C stack overflow"))
+            } else {
+                let mut inner = Ctx {
+                    index: callee.place,
+                    infos: ctx.infos,
+                    tutorial: ctx.tutorial,
+                    stubs: &mut stubs,
+                    log: callee.log.clone(),
+                    callees: ctx.callees,
+                    nested: ctx.nested,
+                };
+                callee.deep.fetch_add(1, Relaxed);
+                let called = arguments(&callee.lua, &args).and_then(|values| with_host(&callee.lua, &callee.slot, host, &mut inner, || function.call::<()>(values)));
+                callee.deep.fetch_sub(1, Relaxed);
+                called
+            };
+            ctx.nested.push(Nested { addon, callback, error: called.err(), stubs });
+        }
+    }
+}
+
 /// Runs `call` with the host lent to the functions of `server`: they find
 /// it in `slot` for that time only.
 fn with_host<R>(lua: &Lua, slot: &Table, host: &mut dyn Host, ctx: &mut Ctx, call: impl FnOnce() -> mlua::Result<R>) -> mlua::Result<R> {
+    // Which of the functions are not in `IMPLEMENTED`, by place, and none.
+    static STUBS: std::sync::LazyLock<Vec<bool>> =
+        std::sync::LazyLock::new(|| SERVER.iter().map(|name| !IMPLEMENTED.contains(name)).chain([true]).collect());
+    let stub = &STUBS[..];
     lua.scope(|scope| {
         let work = scope.create_function_mut(|lua, mut args: MultiValue| {
             let id = match args.pop_front() {
@@ -1513,11 +1661,18 @@ fn with_host<R>(lua: &Lua, slot: &Table, host: &mut dyn Host, ctx: &mut Ctx, cal
                 _ => return Ok(MultiValue::new()),
             };
             let name = SERVER.get(id.wrapping_sub(1)).copied().unwrap_or("");
-            server(lua, host, ctx, name, args.into_vec())
+            if stub[id.wrapping_sub(1).min(SERVER.len())] {
+                *ctx.stubs.entry(name).or_default() += 1;
+            }
+            let result = server(lua, host, ctx, name, args.into_vec());
+            call_at_once(host, ctx);
+            result
         })?;
+        // From inside a function of this addon's there is one already.
+        let outer = slot.raw_get::<Value>(1)?;
         slot.raw_set(1, work)?;
         let result = call();
-        slot.raw_set(1, Value::Nil)?;
+        slot.raw_set(1, outer)?;
         result
     })
 }
@@ -1599,7 +1754,7 @@ fn sandbox(clock: &Arc<CallbackClock>, source_path: &str, log: &Arc<Mutex<LogBuf
 // ---------------------------------------------------------------------
 // Arguments and results as the original's functions take and give them.
 
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     !matches!(value, Value::Nil | Value::Boolean(false))
 }
 
@@ -1621,7 +1776,7 @@ fn wrong_count(lua: &Lua) -> mlua::Error {
     mlua::Error::runtime(format!("{}: Wrong number of args", line(lua)))
 }
 
-fn arity(lua: &Lua, given: usize, counts: &[usize]) -> mlua::Result<()> {
+pub(crate) fn arity(lua: &Lua, given: usize, counts: &[usize]) -> mlua::Result<()> {
     if counts.contains(&given) {
         Ok(())
     } else {
@@ -1638,7 +1793,7 @@ fn arity_range(lua: &Lua, given: usize, fewest: usize, most: usize) -> mlua::Res
 }
 
 /// A number as the original reads one: what converts, else 0.
-fn num(lua: &Lua, value: &Value) -> f64 {
+pub(crate) fn num(lua: &Lua, value: &Value) -> f64 {
     match value {
         Value::Integer(n) => *n as f64,
         Value::Number(n) => *n,
@@ -1648,7 +1803,7 @@ fn num(lua: &Lua, value: &Value) -> f64 {
 }
 
 /// A whole number as the original reads one: what converts exactly, else 0.
-fn int(lua: &Lua, value: &Value) -> i64 {
+pub(crate) fn int(lua: &Lua, value: &Value) -> i64 {
     match value {
         Value::Integer(n) => *n,
         Value::Number(_) | Value::String(_) => lua.coerce_integer(value.clone()).ok().flatten().unwrap_or(0),
@@ -1679,7 +1834,7 @@ fn c_int(v: f64) -> i32 {
     }
 }
 
-fn text_bytes(lua: &Lua, value: &Value) -> Vec<u8> {
+pub(crate) fn text_bytes(lua: &Lua, value: &Value) -> Vec<u8> {
     let raw = match value {
         Value::String(s) => s.as_bytes().to_vec(),
         Value::Integer(_) | Value::Number(_) => lua.coerce_string(value.clone()).ok().flatten()
@@ -1708,21 +1863,28 @@ fn peer(lua: &Lua, value: &Value) -> Option<u16> {
 /// A matrix argument (`sub_14011F100`): a table whose keys, written out as
 /// text, are read as whole numbers 1 to 16. The original leaves what is not
 /// there as whatever was in its memory; here it is 0.
-fn matrix_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<Matrix> {
+pub(crate) fn matrix_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<Matrix> {
     let table = match value {
         Some(Value::Table(t)) => t,
         Some(Value::Nil) => return Err(fault(lua, "matrix was nil")),
         _ => return Err(fault(lua, "bad matrix input type")),
     };
     let mut m = [0.0; 16];
-    for pair in table.clone().pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        let written = text(lua, &key);
-        let digits: String = written.trim_start().chars().take_while(char::is_ascii_digit).collect();
-        let index = digits.parse::<u64>().unwrap_or(0).wrapping_sub(1);
-        if index >= 16 {
-            return Err(fault(lua, &format!("matrix index out of range: {written}")));
-        }
+    table.for_each(|key: Value, value: Value| {
+        // Scripts give thousands of these in a tick: the usual keys are not
+        // written out.
+        let index = match key {
+            Value::Integer(k @ 1..=16) => k as u64 - 1,
+            _ => {
+                let written = text(lua, &key);
+                let digits: String = written.trim_start().chars().take_while(char::is_ascii_digit).collect();
+                let index = digits.parse::<u64>().unwrap_or(0).wrapping_sub(1);
+                if index >= 16 {
+                    return Err(fault(lua, &format!("matrix index out of range: {written}")));
+                }
+                index
+            }
+        };
         let number = match &value {
             Value::Integer(n) => *n as f64,
             Value::Number(n) => *n,
@@ -1730,17 +1892,14 @@ fn matrix_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<Matrix> {
             _ => return Err(fault(lua, "bad value in matrix")),
         };
         m[index as usize] = number;
-    }
+        Ok(())
+    })?;
     Ok(m)
 }
 
 /// A matrix as the original gives one (`sub_14011F5A0`).
-fn matrix_value(lua: &Lua, m: &Matrix) -> mlua::Result<Value> {
-    let table = lua.create_table_with_capacity(16, 0)?;
-    for (i, v) in m.iter().enumerate() {
-        table.raw_set(i + 1, *v)?;
-    }
-    Ok(Value::Table(table))
+pub(crate) fn matrix_value(lua: &Lua, m: &Matrix) -> mlua::Result<Value> {
+    Ok(Value::Table(lua.create_sequence_from(m.iter().copied())?))
 }
 
 fn many(values: Vec<Value>) -> mlua::Result<MultiValue> {
@@ -1757,9 +1916,6 @@ fn texts(lua: &Lua, s: &str) -> mlua::Result<Value> {
 
 /// One function of `server`.
 fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, args: Vec<Value>) -> mlua::Result<MultiValue> {
-    if !IMPLEMENTED.contains(&name) {
-        *ctx.stubs.entry(name).or_default() += 1;
-    }
     let a = &args[..];
     let n = |i: usize| a.get(i).map_or(0.0, |v| num(lua, v));
     let i = |k: usize| a.get(k).map_or(0, |v| int(lua, v));
@@ -1793,13 +1949,13 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             arity(lua, a.len(), &[0])?;
             let list = lua.create_table()?;
             for (k, p) in host.players().iter().enumerate() {
-                let entry = lua.create_table()?;
-                entry.set("id", I(i64::from(p.peer_id)))?;
-                entry.set("name", texts(lua, &p.name)?)?;
-                entry.set("admin", p.admin)?;
-                entry.set("auth", p.auth)?;
-                entry.set("steam_id", I(p.steam_id as i64))?;
-                entry.set("object_id", p.object_id.map_or(Nil, |o| I(i64::from(o))))?;
+                let entry = lua.create_table_with_capacity(0, 6)?;
+                entry.raw_set("id", I(i64::from(p.peer_id)))?;
+                entry.raw_set("name", texts(lua, &p.name)?)?;
+                entry.raw_set("admin", p.admin)?;
+                entry.raw_set("auth", p.auth)?;
+                entry.raw_set("steam_id", I(p.steam_id as i64))?;
+                entry.raw_set("object_id", p.object_id.map_or(Nil, |o| I(i64::from(o))))?;
                 list.raw_set(k + 1, entry)?;
             }
             many(vec![Value::Table(list)])
@@ -1807,7 +1963,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getPlayerName" => {
             arity(lua, a.len(), &[1])?;
             let id = int(lua, &a[0]) as u16;
-            match host.players().into_iter().find(|p| p.peer_id == id) {
+            match host.player(id) {
                 Some(p) => many(vec![texts(lua, &p.name)?, B(true)]),
                 None => many(vec![texts(lua, "")?, B(false)]),
             }
@@ -1815,7 +1971,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getPlayerPos" => {
             arity(lua, a.len(), &[1])?;
             let id = int(lua, &a[0]) as u16;
-            match host.players().into_iter().find(|p| p.peer_id == id).and_then(|p| p.position) {
+            match host.player(id).and_then(|p| p.position) {
                 Some(at) => many(vec![matrix_value(lua, &translation(at))?, B(true)]),
                 None => many(vec![matrix_value(lua, &IDENTITY)?, B(false)]),
             }
@@ -1830,7 +1986,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getPlayerCharacterID" => {
             arity(lua, a.len(), &[1])?;
             let id = int(lua, &a[0]) as u16;
-            match host.players().into_iter().find(|p| p.peer_id == id).and_then(|p| p.object_id) {
+            match host.player(id).and_then(|p| p.object_id) {
                 Some(object) => many(vec![I(i64::from(object)), B(true)]),
                 None => many(vec![I(-1), B(false)]),
             }
@@ -1896,13 +2052,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "spawnVehicle" | "spawnVehicleSavefile" => {
             arity(lua, a.len(), &[2])?;
             let at = matrix_arg(lua, a.first())?;
-            match host.spawn_vehicle(ctx.index, &t(1), at) {
-                Some((id, group)) => {
-                    let ids = lua.create_sequence_from([id as f64])?;
-                    many(vec![I(i64::from(id)), B(true), Value::Table(ids), I(i64::from(group))])
-                }
-                None => many(vec![I(-1), B(false), Nil, I(-1)]),
-            }
+            spawned_vehicles(lua, host.spawn_vehicle(ctx.index, &t(1), at))
         }
         "spawnAddonVehicle" => {
             // `sub_1404A9A70` -> host vt+128 `sub_1405A3F60`: the first
@@ -1930,16 +2080,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
                 }
                 _ => None,
             };
-            match spawned {
-                Some((ids, group)) if !ids.is_empty() => {
-                    let list = lua.create_table()?;
-                    for (k, id) in ids.iter().enumerate() {
-                        list.raw_set(k + 1, I(i64::from(*id)))?;
-                    }
-                    many(vec![I(i64::from(ids[0])), B(true), Value::Table(list), I(i64::from(group))])
-                }
-                _ => many(vec![I(-1), B(false), Nil, I(-1)]),
-            }
+            spawned_vehicles(lua, spawned)
         }
         "despawnVehicle" => {
             arity(lua, a.len(), &[2])?;
@@ -1957,7 +2098,12 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         }
         "getVehiclePos" => {
             arity(lua, a.len(), &[1, 4])?;
-            match id32(0).and_then(|id| host.vehicle_transform(id)) {
+            let voxel = if a.len() == 4 { Some([i(1) as i32, i(2) as i32, i(3) as i32]) } else { None };
+            let at = id32(0).and_then(|id| match voxel {
+                Some(voxel) => host.vehicle_voxel(id, voxel),
+                None => host.vehicle_transform(id),
+            });
+            match at {
                 Some(m) => many(vec![matrix_value(lua, &m)?, B(true)]),
                 None => many(vec![matrix_value(lua, &IDENTITY)?, B(false)]),
             }
@@ -1984,17 +2130,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             let (moving, safe) = (name.starts_with("move"), name.ends_with("Safe"));
             let placed = match (name.contains("Group"), id32(0)) {
                 (_, None) => None,
-                (true, Some(group)) => {
-                    let ids = host.group_vehicles(group);
-                    let mut last = None;
-                    let mut all = !ids.is_empty();
-                    for id in ids {
-                        let put = host.place_vehicle(id, at, moving, safe);
-                        all &= put.is_some();
-                        last = put.or(last);
-                    }
-                    if all { last } else { None }
-                }
+                (true, Some(group)) => host.place_group(group, at, moving, safe),
                 (false, Some(id)) => host.place_vehicle(id, at, moving, safe),
             };
             if safe {
@@ -2361,6 +2497,9 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
                 // back what is on the top of the stack, the argument.
                 return many(vec![other.clone()]);
             }
+            for index in fixed_zones(host) {
+                host.look_at_zone(index);
+            }
             let list = lua.create_table()?;
             let zones = host.zones();
             let mut k = 0;
@@ -2391,6 +2530,11 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             let at = position(&matrix_arg(lua, a.first())?);
             let wanted = text_bytes(lua, &a[1]);
             let (mut inside, mut found) = (false, false);
+            for index in fixed_zones(host) {
+                if host.zones()[index].name.as_bytes() == wanted.as_slice() {
+                    host.look_at_zone(index);
+                }
+            }
             for zone in host.zones().iter().filter(|z| z.name.as_bytes() == wanted.as_slice()) {
                 found = true;
                 inside |= zone.contains(at);
@@ -3214,7 +3358,7 @@ fn placement(host: &mut dyn Host, location: &crate::playlist::Location, at: Matr
 
 /// A vehicle component's file (`sub_1405AE120`: the addon's path, "/",
 /// `vehicle_<id>.xml`).
-fn vehicle_file(info: &AddonInfo, component: &crate::playlist::Component) -> Option<std::path::PathBuf> {
+pub fn vehicle_file(info: &AddonInfo, component: &crate::playlist::Component) -> Option<std::path::PathBuf> {
     if component.kind != 3 {
         return None;
     }
@@ -3227,8 +3371,9 @@ fn vehicle_file(info: &AddonInfo, component: &crate::playlist::Component) -> Opt
 /// fires and buttons (types 0, 5, 7, 10) whose `vehicle_parent_id` names a
 /// vehicle component of the location fixed to the first vehicle it made.
 /// The placement, when the location could be placed.
-fn spawn_location(host: &mut dyn Host, ctx: &Ctx, addon: usize, location: usize, at: Matrix) -> Option<Matrix> {
-    let info = ctx.infos.get(addon)?;
+fn spawn_location(host: &mut dyn Host, ctx: &mut Ctx, addon: usize, location: usize, at: Matrix) -> Option<Matrix> {
+    let infos = ctx.infos;
+    let info = infos.get(addon)?;
     let location = info.locations.get(location)?;
     let placed = placement(host, location, at)?;
     let mut vehicles: Vec<(u32, u32)> = Vec::new();
@@ -3245,6 +3390,7 @@ fn spawn_location(host: &mut dyn Host, ctx: &Ctx, addon: usize, location: usize,
             parent_vehicle: 0,
         };
         let spawned = host.spawn_component(&spawn);
+        call_at_once(host, ctx);
         if component.kind == 3 {
             if let Some(first) = spawned.as_ref().and_then(|s| s.vehicle_ids.first()) {
                 vehicles.push((component.id, *first));
@@ -3370,6 +3516,21 @@ fn vehicle_components_table(lua: &Lua, data: &VehicleComponents) -> mlua::Result
     Ok(table)
 }
 
+/// What `server.spawnVehicle` and `server.spawnAddonVehicle` give (v1.15.33
+/// `sub_1404FE260`, `sub_1404FDE40`): the first vehicle's id, true, the ids
+/// of all of them (floats, unlike the first), the group's id; or -1, false,
+/// nil, -1.
+fn spawned_vehicles(lua: &Lua, spawned: Option<(Vec<u32>, u32)>) -> mlua::Result<MultiValue> {
+    let values = match spawned {
+        Some((ids, group)) if !ids.is_empty() => {
+            let list = lua.create_sequence_from(ids.iter().map(|id| f64::from(*id)))?;
+            vec![Value::Integer(i64::from(ids[0])), Value::Boolean(true), Value::Table(list), Value::Integer(i64::from(group))]
+        }
+        _ => vec![Value::Integer(-1), Value::Boolean(false), Value::Nil, Value::Integer(-1)],
+    };
+    Ok(MultiValue::from_vec(values))
+}
+
 /// The table `server.spawnAddonComponent` gives (`sub_1405AE120`), in its
 /// order: tags_full, tags, display_name, type, transform (the placement,
 /// not moved by the component's own), id, object_id (both the record's id:
@@ -3468,7 +3629,7 @@ fn in_box(point: &Matrix, area: &Matrix, size: [f64; 3]) -> bool {
 // ---------------------------------------------------------------------
 // `matrix`
 
-fn matrix_library(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn matrix_library(lua: &Lua) -> mlua::Result<Table> {
     let m = lua.create_table()?;
     m.set(
         "multiply",
@@ -3552,6 +3713,11 @@ fn matrix_library(lua: &Lua) -> mlua::Result<Table> {
         })?,
     )?;
     Ok(m)
+}
+
+/// The zones that are fixed to a vehicle.
+fn fixed_zones(host: &dyn Host) -> Vec<usize> {
+    host.zones().iter().enumerate().filter(|(_, z)| z.parent_vehicle_id != 0).map(|(k, _)| k).collect()
 }
 
 /// `matrix.multiply`, in the original's order of operations.
@@ -3693,12 +3859,12 @@ mod tests {
         fn group_vehicles(&self, group: u32) -> Vec<u32> {
             self.vehicles.iter().filter(|(v, _)| *v == group).map(|(v, _)| *v).collect()
         }
-        fn spawn_vehicle(&mut self, _addon: usize, name: &str, at: Matrix) -> Option<(u32, u32)> {
-            (name == "boat").then(|| {
-                let id = 10 + self.vehicles.len() as u32;
-                self.vehicles.push((id, at));
-                (id, id)
-            })
+        fn spawn_vehicle(&mut self, _addon: usize, name: &str, at: Matrix) -> Option<(Vec<u32>, u32)> {
+            // A rocket's document is cut into two vehicles.
+            let count = ["boat", "rocket"].iter().position(|n| *n == name)? as u32 + 1;
+            let id = 10 + self.vehicles.len() as u32;
+            self.vehicles.extend((0..count).map(|k| (id + k, at)));
+            Some(((id..id + count).collect(), id))
         }
         fn despawn_vehicle(&mut self, id: u32, _instant: bool) -> bool {
             let before = self.vehicles.len();
@@ -4105,6 +4271,53 @@ mod tests {
         assert!(t.get::<bool>("fresh").unwrap());
     }
 
+    /// `server.command` calls every addon before it returns, as seen on the
+    /// original: two addons ask and answer within one call; one that fails
+    /// ends itself only; one that gives itself the same command gets 198
+    /// deep.
+    #[test]
+    fn a_command_is_answered_before_it_returns() {
+        #[derive(Default)]
+        struct Commands(Vec<(&'static str, Vec<Arg>)>);
+        impl Host for Commands {
+            fn custom_command(&mut self, text: &str) {
+                self.0.push(("onCustomCommand", vec![Arg::Text(text.to_owned())]));
+            }
+            fn take_called(&mut self) -> Vec<(&'static str, Vec<Arg>)> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let asks = "got = 'none' deep = 0 after = 0 pings = 0\n\
+                    function onTick() server.command('?ask') before = got server.command('?bad') after = after + 1 server.command('?deep') server.command('?ping') end\n\
+                    function onCustomCommand(text)\n\
+                      if text == '?answer' then got = 'answer' end\n\
+                      if text == '?deep' then deep = deep + 1 server.command('?deep') end\n\
+                      if text == '?ping' then pings = pings + 1 server.command('?pong') end\n\
+                    end";
+        let answers = "function onCustomCommand(text) if text == '?ask' then server.command('?answer') end if text == '?bad' then local x = nil x.y = 1 end if text == '?pong' then server.command('?ping') end end";
+        let run = move || {
+            let (mut addons, mut host) = (Addons::new(), Commands::default());
+            addons.add("asks", "missions/asks", asks.as_bytes());
+            addons.add("answers", "missions/answers", answers.as_bytes());
+            assert_eq!(addons.load(&mut host, true), []);
+            let (notes, _) = addons.tick(&mut host, 0, 1);
+            let failed: Vec<(usize, bool)> = notes.iter().map(|n| (n.addon, n.text.contains("stack overflow"))).collect();
+            assert_eq!(failed[..2], [(1, false), (0, true)]);
+            assert!(failed[2..].iter().all(|(_, deep)| *deep), "{failed:?}");
+            let text = |name: &str| addons.list()[0].global(name).and_then(|v| v.as_string().map(|s| s.to_string_lossy()));
+            assert_eq!(text("before").as_deref(), Some("answer"));
+            assert_eq!(["after", "deep"].map(|n| addons.list()[0].global_number(n)), [Some(1.0), Some(198.0)]);
+            // Two that give each other commands: each as deep.
+            assert_eq!(addons.list()[0].global_number("pings"), Some(198.0));
+            // Its bad line, and the 199th call it was given.
+            assert_eq!(addons.list()[1].errors().get("onCustomCommand"), Some(&2));
+            // The slot is its own again: the next call is taken as ever.
+            addons.tick(&mut host, 0, 1);
+            assert_eq!(addons.list()[0].global_number("after"), Some(2.0));
+        };
+        std::thread::Builder::new().stack_size(STACK).spawn(run).unwrap().join().unwrap();
+    }
+
     /// The original's way with failures (`sub_1404FAE30`, 1.15.33), as it
     /// was seen on it: alone every failure of a callback is forgiven; with a
     /// player in the game the second one ends `onTick`, the other callbacks
@@ -4287,6 +4500,19 @@ mod tests {
         assert!(notes[0].text.contains("Wrong number of args"), "{:?}", notes[0].text);
     }
 
+    /// v1.15.33 `sub_1404FE260` (seen of `spawnAddonVehicle` too,
+    /// `sub_1404FDE40`): the first id is an integer, the table's are floats.
+    #[test]
+    fn a_spawn_names_every_vehicle_it_is_cut_into() {
+        let (addons, _, notes) = one(
+            "local id, ok, ids, group = server.spawnVehicle(matrix.identity(), 'rocket')\n\
+             told = tostring(id) .. ' ' .. tostring(ok) .. ' ' .. table.concat(ids, ' ') .. ' ' .. tostring(group)",
+        );
+        assert_eq!(notes, []);
+        let Value::String(told) = global(&addons, "told") else { panic!("nothing told") };
+        assert_eq!(told.to_string_lossy(), "10 true 10.0 11.0 10");
+    }
+
     #[test]
     fn the_functions_give_what_the_original_gives() {
         let (addons, _, notes) = one(
@@ -4310,7 +4536,7 @@ mod tests {
              zones = #server.getZones()\n\
              data, data_ok = server.getVehicleData(1)\n\
              char_id, char_ok = server.spawnCharacter(matrix.identity())\n\
-             server.getVolcanos()\n\
+             volcanos = next(server.getVolcanos()) == nil and server.spawnVolcano(matrix.identity()) == false\n\
              count, index, addon_name = server.getAddonCount(), server.getAddonIndex(), server.getAddonData(0).name\n\
              dev = server.isDev()\n\
              server.httpGet(80, '/x')",
@@ -4339,7 +4565,7 @@ mod tests {
         assert_eq!((global(&addons, "data"), truth("data_ok")), (Value::Integer(1), false));
         assert_eq!((n("char_id"), truth("char_ok")), (-1.0, false));
         assert_eq!((n("count"), n("index"), text("addon_name")), (1.0, 0.0, "test".into()));
-        assert!(truth("dev"));
+        assert!(truth("dev") && truth("volcanos"));
         let stubs = &addons.list()[0].stubs;
         assert_eq!(stubs.keys().copied().collect::<Vec<_>>(), [""; 0]);
         // Every name the original registers is there, each once.

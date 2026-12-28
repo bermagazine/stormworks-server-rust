@@ -242,7 +242,7 @@ pub fn nozzle(p: &NozzleParams, state: &mut NozzleState, trigger: bool, inside: 
     // DLC (0x14034A3DF..0x14034A467).
     let mut force = body.turn(p.direction).map(|d| burnt as f32 * d * THRUST);
     if !space_dlc {
-        let thin = air(body.centre[1]);
+        let thin = air(body.mass_height());
         force = force.map(|f| thin * f);
     }
     Some(Push { force: limited(force, THRUST_MOST, body.mass), at: body.point(body.turn(p.position)), wake: Wake::Always })
@@ -575,6 +575,21 @@ mod tests {
         assert_eq!((booster.per_tick, Island::new(1.0, [(3, 3); 7]).fuel_capacity.div_ceil(booster.per_tick)), (901, 4196));
         // The fuel factor scales the capacity, and so the time.
         assert_eq!(Island::new(0.5, [(1, 1); 2]).fuel_capacity, 20_000);
+    }
+
+    /// The air is as thin as at the body's centre of mass (`a5+128`,
+    /// `sub_14039DDD0`), not where the frame stands: a rocket dart of the
+    /// lab, its centre 1.77 m under the grid's origin, was 0.02 % too slow.
+    #[test]
+    fn the_air_thins_by_the_height_of_the_centre_of_mass() {
+        let p = nozzle_of(1, 1, 1.0);
+        let push = |frame: &BodyFrame| {
+            let mut island = Island::new(1.0, [(1, 1); 2]);
+            nozzle(&p, &mut NozzleState::default(), true, false, &mut island, frame, false).unwrap().force[1]
+        };
+        let hung = BodyFrame { mass_centre: [0.0, -4000.0, 0.0], ..body(5000.0, 1e6) };
+        assert_eq!(push(&hung), push(&body(1000.0, 1e6)));
+        assert!(push(&hung) > push(&body(5000.0, 1e6)));
     }
 
     #[test]

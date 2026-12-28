@@ -7,7 +7,9 @@
 //!   compartment (0x140384450; the zone's shape 0x140274050). So are a warm
 //!   heater (0x140354490) and a firebox or furnace of more than 100 degrees
 //!   (0x140373450). The tiles' heated rooms are boxes of 40 degrees, for the
-//!   places in no compartment (0x1404C4350).
+//!   places in no compartment (0x1404C4350), and so is what a mod's script
+//!   gives out, a ball or a box (0x14029FF90 makes it and never names a
+//!   compartment).
 //! * A reacting one is a radiation source, which to another compartment
 //!   counts 200 m further away.
 //! * A damaged one that loses fuel contaminates its place, for as long as
@@ -21,11 +23,15 @@
 //!   0x1403F60E0, 0x1403F78C0).
 //!
 //! The rods' and the burning cells' are as the last tick left them, as the
-//! original's lists are for whoever ticks before the rod. Left out: burning
-//! trees (0x1404B98B0; no forest burns on this server), the effects near a
-//! place (the list `+4568`, whose maker was not found: beside a lit fire the
-//! original read what the fire alone gives) and that a vehicle's fire
-//! counts only within 6 m of the box about its bodies.
+//! original's lists are for whoever ticks before the rod. So does a burning
+//! tree, up to 16 m around it (0x1404B98B0).
+//! * What smokes on the effects' list `+4568` warms any place within 5 m of
+//!   it, in whatever compartment, by up to 40 degrees: a flare from its fuse
+//!   on (0x1402732A0, which puts itself there, 0x1402737B0) and an explosive
+//!   fire about to go off (0x1404532C0).
+//!
+//! Left out: that a vehicle's fire counts only within 6 m of the box about
+//! its bodies.
 
 use crate::drive::BodyFrame;
 use crate::nuclear::{Nuclear, Part, FUEL_ROD, NONE};
@@ -57,14 +63,44 @@ impl Hall {
         Hall { inverse: crate::tile_scene::inverse(world), size }
     }
 
-    /// 0x140274050, the first half: 1 in the box, nothing 5 m from it.
-    fn value(&self, at: [f64; 3]) -> f32 {
+    /// 0x140274050, the first half: how far a place is from the box along
+    /// the furthest of its axes.
+    fn far(&self, at: [f64; 3]) -> f32 {
         let m = &self.inverse;
-        let far = (0..3).fold(0.0f32, |far, k| {
+        (0..3).fold(0.0f32, |far, k| {
             let along = at[0] * m[k] + at[1] * m[4 + k] + at[2] * m[8 + k] + m[12 + k];
             far.max(along.abs() as f32 - self.size[k] * 0.5)
-        });
-        1.0 - unit(far / (ZONE_HEAT * 0.125))
+        })
+    }
+
+    /// How many degrees it adds at a place.
+    pub fn heat(&self, at: [f64; 3]) -> f32 {
+        left(self.far(at), ZONE_HEAT) * ZONE_HEAT
+    }
+}
+
+/// Where a script's heat is (0x1402A1E40, 0x1402A1F40).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shape {
+    Ball { at: [f64; 3], radius: f32 },
+    Box(Hall),
+}
+
+/// The heat a mod's script gives out (`+1688` of its part): it stays in the
+/// world where the script last put it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptHeat {
+    pub shape: Shape,
+    /// `+276` and `+280`: `heaterSetFactor`'s first number, its second is
+    /// not read (0x1402A1FD0); `heaterSetTemperature`'s (0x1402A1FB0).
+    pub factor: f32,
+    pub heat: f32,
+}
+
+impl Default for ScriptHeat {
+    /// 0x140275FC0.
+    fn default() -> Self {
+        ScriptHeat { shape: Shape::Ball { at: [0.0; 3], radius: 0.0 }, factor: 0.0, heat: ZONE_HEAT }
     }
 }
 
@@ -104,11 +140,26 @@ pub struct Flame {
     pub magnitude: f32,
 }
 
+/// What smokes on the effects' list (`+56`, `+148`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Smoke {
+    pub at: [f64; 3],
+    pub strength: f32,
+}
+
 /// The burning cells of a vehicle's body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Burning {
     pub frame: BodyFrame,
     pub cells: Vec<[i32; 3]>,
+}
+
+/// The radiation of a place in no compartment with what the contaminated
+/// places add to it.
+pub fn contaminated(radiation: f32, spots: &[Contamination], at: [f64; 3]) -> f32 {
+    // Not held above 0: past its radius, in the corners of its box, one
+    // takes away. The original's.
+    spots.iter().filter(|spot| spot.holds(at)).fold(radiation, |sum, spot| sum + (1.0 - squared(at, spot.at).sqrt() as f32 / spot.radius) * spot.amount)
 }
 
 /// How wide a contaminated place is (0x140277AD0).
@@ -117,6 +168,9 @@ const CONTAMINATION_RADIUS: f32 = 200.0;
 /// (0x1404532C0).
 const CONTAMINATION_KEPT: f32 = 0.99989998;
 const CONTAMINATION_LEAST: f32 = 0.001;
+/// How far a tree that burns wholly warms (the argument 0x1404B98B0 gives to
+/// 0x1404BCBF0).
+pub const TREE_REACH: f32 = 16.0;
 /// How far from a burning cell, in voxels, it is felt (0x1403F78C0).
 const BURNING_REACH: i32 = 24;
 /// How wide a heater's zone is (0x140354490).
@@ -134,8 +188,13 @@ pub struct Hazards {
     pub zones: Vec<HeatZone>,
     /// The heated rooms of the active tiles.
     pub halls: Vec<Hall>,
+    /// What the scripts of mods' parts give out.
+    pub scripts: Vec<ScriptHeat>,
     pub sources: Vec<Source>,
     pub flames: Vec<Flame>,
+    pub smokes: Vec<Smoke>,
+    /// The burning trees, while the parts look at the temperature.
+    pub groves: Vec<crate::forest::Grove>,
     pub burning: Vec<Burning>,
     /// The contaminated places, which stay from tick to tick: the session's,
     /// lent for the tick as the oil deposits are.
@@ -188,6 +247,11 @@ fn unit(x: f32) -> f32 {
     x.max(0.0).min(1.0)
 }
 
+/// What is left of a zone of so many degrees so far from it (0x140274050).
+fn left(far: f32, heat: f32) -> f32 {
+    1.0 - unit(far / (heat * 0.125))
+}
+
 /// What `heat` ([`Hazards::heat`]) makes of a place's temperature (the last
 /// line of 0x140278100).
 pub fn heated(base: f32, (add, fire): (f32, f32)) -> f32 {
@@ -202,16 +266,34 @@ impl Hazards {
         let mut add = 0.0f32;
         for zone in self.zones.iter().filter(|z| z.room == room) {
             let far = squared(at, zone.at).sqrt() as f32 - zone.radius;
-            add = add.max((1.0 - unit(far / (zone.heat * 0.125))) * zone.intensity * zone.heat);
+            add = add.max(left(far, zone.heat) * zone.intensity * zone.heat);
         }
         if room.is_none() {
-            add = self.halls.iter().fold(add, |add, hall| add.max(hall.value(at) * ZONE_HEAT));
+            add = self.halls.iter().fold(add, |add, hall| add.max(hall.heat(at)));
+            for script in &self.scripts {
+                let far = match &script.shape {
+                    Shape::Ball { at: middle, radius } => squared(at, *middle).sqrt() as f32 - radius,
+                    Shape::Box(hall) => hall.far(at),
+                };
+                add = add.max(left(far, script.heat) * script.factor * script.heat);
+            }
+        }
+        for smoke in &self.smokes {
+            add = add.max((1.0 - unit(squared(at, smoke.at).sqrt() as f32 / 5.0)) * smoke.strength * ZONE_HEAT);
         }
         let mut fire = 0.0f32;
         for flame in &self.flames {
             let far = squared(at, flame.at).sqrt() as f32 - flame.size;
             fire = fire.max((1.0 - unit(far / 5.0)) * flame.magnitude);
         }
+        fire = self.groves.iter().fold(fire, |fire, grove| fire.max(grove.heat(at, TREE_REACH)));
+        (add, fire.max(self.burns(at)))
+    }
+
+    /// How near the burning cells of the vehicles are, 0 to 1 (0x1403F60E0,
+    /// 0x1403F78C0).
+    pub fn burns(&self, at: [f64; 3]) -> f32 {
+        let mut fire = 0.0f32;
         for body in &self.burning {
             let d = [0, 1, 2].map(|k| at[k] - body.frame.centre[k]);
             let cell = body.frame.axes.map(|a| {
@@ -226,7 +308,7 @@ impl Hazards {
                 }
             }
         }
-        (add, fire)
+        fire
     }
 
     /// The radiation at a place, in a compartment with its own (`+140`) or
@@ -254,16 +336,7 @@ impl Hazards {
         }
         match room {
             Some((_, own)) => sum + own,
-            None => {
-                for spot in &self.contamination {
-                    if spot.holds(at) {
-                        // Not held above 0: past its radius, in the corners
-                        // of its box, it takes away. The original's.
-                        sum += (1.0 - squared(at, spot.at).sqrt() as f32 / spot.radius) * spot.amount;
-                    }
-                }
-                sum
-            }
+            None => contaminated(sum, &self.contamination, at),
         }
     }
 
@@ -287,6 +360,7 @@ impl Hazards {
     /// contaminated places fade.
     pub fn turn(&mut self) {
         self.zones.clear();
+        self.scripts.clear();
         self.sources.clear();
         self.burning.clear();
         self.contamination.retain_mut(|spot| {
@@ -359,6 +433,17 @@ mod tests {
         // Half of it, half as much; a fire is felt in any compartment.
         h.flames[0].magnitude = 0.5;
         assert!(close(h.heat([0.0; 3], Some((1, 0))).1, 0.5));
+    }
+
+    /// 0x140278100's list `+4568`: a flare 2.5 m off is 20 degrees, in a
+    /// compartment too, and the warmest of all counts, not their sum.
+    #[test]
+    fn a_flare_warms_any_place_within_5_m() {
+        let zone = HeatZone { at: [0.0; 3], radius: 1.0, intensity: 0.25, heat: 40.0, room: Some((1, 0)) };
+        let h = Hazards { zones: vec![zone], smokes: vec![Smoke { at: [0.0; 3], strength: 1.0 }], ..Default::default() };
+        assert!(close(heated(17.0, h.heat([0.0, 2.5, 0.0], None)), 37.0));
+        assert!(close(h.heat([0.0, 0.5, 0.0], Some((1, 0))).0, 36.0));
+        assert_eq!(h.heat([0.0, 5.0, 0.0], None), (0.0, 0.0));
     }
 
     #[test]

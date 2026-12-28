@@ -176,9 +176,6 @@ impl Sessions {
     /// in whatever slot, and a hose that is on, in the hand and on a rope.
     /// Its charge is its owner's client's to count. Who sprays nothing
     /// leaves the stream.
-    ///
-    /// Not ported: the push an extinguisher gives (the client moves its
-    /// character).
     pub(super) fn hand_spray_step(&mut self) {
         // Whose, whether it is a hose, and what an extinguisher throws.
         let mut holders = Vec::new();
@@ -204,6 +201,9 @@ impl Sessions {
         let mut rand = sw_core::fish::crt_rand;
         let mut spraying = Vec::new();
         for (id, hose, thrown) in holders {
+            if let Some(physics) = self.physics.as_mut().filter(|_| !hose) {
+                physics.extinguisher_kicks(id);
+            }
             if let Some((at, velocity)) = if hose { self.hose_lets_out(id) } else { thrown } {
                 self.spraying.hands.emit(id, at, velocity, &mut rand);
                 spraying.push(id);
@@ -239,7 +239,7 @@ impl Sessions {
         let physics = self.physics.as_ref()?;
         let (vehicle, index) = physics.hose_of(character)?;
         let field = self.sky.weather.field(0.0, 0.0);
-        let mut around = outside(0.0, physics.water_height(0.0, 0.0), air_temperature(field, 0.0), sea_temperature(field, 0.0));
+        let mut around = outside(0.0, physics.water_height(0.0, 0.0), air_temperature(field, 0.0), sea_temperature(field, 0.0), self.oil_spill.at([0.0; 3]));
         let room = physics.character_position(character).and_then(|at| self.room_at(at));
         let vehicles = self.world.as_mut()?.spawned_mut();
         if let Some(inside) = room.and_then(|room| volume_of(vehicles, room)) {

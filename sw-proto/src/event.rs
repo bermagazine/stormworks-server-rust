@@ -152,6 +152,10 @@ pub enum Event {
     /// 57, `update_map_vehicle`: where a vehicle of the map is now, once a
     /// second. From the code alone.
     UpdateMapVehicle { vehicle_id: u32, position: [f32; 3], rotation: [f32; 4] },
+    /// 140, `update_map_addon_zone`: a zone of the addons shown on the map
+    /// (`sub_140538AF0`, by its index among the world's zones). `kind` is 1
+    /// for one with the tag `hospital`, 2 with `type=cargo_terminal`, else 0.
+    UpdateMapAddonZone { position: [f64; 3], name: Vec<u8>, zone: u32, kind: u32 },
     /// 62, `load_tree_states`: the content of the server's `tree_state.bin`,
     /// `u32 n; n * { i32 x; i32 y; u32 k; k * u16 }`.
     LoadTreeStates { data: Vec<u8> },
@@ -420,6 +424,7 @@ impl Event {
             Event::AddMapVehicle { .. } => 55,
             Event::RemoveMapVehicle { .. } => 56,
             Event::UpdateMapVehicle { .. } => 57,
+            Event::UpdateMapAddonZone { .. } => 140,
             Event::LoadTreeStates { .. } => 62,
             Event::LoadEnvState { .. } => 65,
             Event::LoadOilSpillStates { .. } => 66,
@@ -556,6 +561,7 @@ impl Event {
             134 => "update_transponder_locator",
             135 => "sync_creative_menu_settings",
             138 => "set_ocean_wave_params",
+            140 => "update_map_addon_zone",
             149 => "set_vehicle_tooltip",
             164 => "set_wildlife_enabled",
             169 => "update_workbench_inventory",
@@ -816,6 +822,12 @@ impl Event {
                 w.u32(*vehicle_id);
                 w.vec3f(*position);
                 rotation.iter().for_each(|v| w.f32(*v));
+            }
+            Event::UpdateMapAddonZone { position, name, zone, kind } => {
+                w.vec3d(*position);
+                w.string(name)?;
+                w.u32(*zone);
+                w.u32(*kind);
             }
             Event::RespawnCharacter { peer_id, position } => {
                 w.u16(*peer_id);
@@ -1092,6 +1104,12 @@ impl Event {
             },
             100 => Event::KillCharacter { object_id: r.u32().unwrap_or(0) },
             105 => Event::DespawnFish { fish_id: r.u32().unwrap_or(0) },
+            140 => Event::UpdateMapAddonZone {
+                position: r.vec3d().unwrap_or_default(),
+                name: r.string(),
+                zone: r.u32().unwrap_or(0),
+                kind: r.u32().unwrap_or(0),
+            },
             172 => Event::SyncMineralDeposit { index: r.u16().unwrap_or(0), count: r.u32().unwrap_or(0) },
             175 => Event::UpdateDrillRodConstraints {
                 rod_id: r.u32().unwrap_or(0),
@@ -1734,7 +1752,7 @@ mod tests {
         let decodable: Vec<u32> =
             (0..256).filter(|t| Event::decode_body(*t, &mut Reader::new(&[])).is_some()).collect();
         assert_eq!(named, decodable);
-        assert_eq!(named.len(), 83);
+        assert_eq!(named.len(), 84);
         for t in named {
             let event = Event::decode_body(t, &mut Reader::new(&[])).unwrap();
             assert_eq!(event.type_id(), t);

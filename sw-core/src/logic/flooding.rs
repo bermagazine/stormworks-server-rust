@@ -24,7 +24,7 @@
 
 use super::Logic;
 use crate::drive::{train, BodyFrame, Surroundings, Waters};
-use crate::fluid::flood::{door_areas, exchange, End, Outside, Passed, Pressure, HOLE_AREA, HOLE_MIXING};
+use crate::fluid::flood::{door_areas, exchange, older, End, Outside, Passed, Pressure, HOLE_AREA, HOLE_MIXING};
 use crate::fluid::net::{compartment_heights, Compartment};
 
 /// Whose a way's door object is, for whether it is open (`D+122`).
@@ -70,6 +70,8 @@ pub struct Flooding {
     /// Some room's pressure is still above its gas' after the last opening
     /// was mended.
     pressed: bool,
+    /// Its doors go by v1.15.26's rule ([`Logic::flood_as_before`]).
+    older: bool,
 }
 
 /// Two different ones of a list.
@@ -134,6 +136,20 @@ impl Rooms<'_> {
                 Passed { oil: -passed.oil, ..passed }
             }
             // The same on both sides: nothing goes anywhere.
+            _ => Passed::default(),
+        }
+    }
+
+    /// The same through a door by v1.15.26's rule.
+    fn exchange_as_before(&mut self, a: Option<u32>, b: Option<u32>, outside: &mut Option<Outside>, [low, high]: [f32; 2], area: f32, openings: [f32; 2]) -> Passed {
+        match (a, b, outside) {
+            (Some(a), Some(b), _) if a != b => {
+                let (i, j) = (a as usize, b as usize);
+                let (heights, (la, lb), (ka, kb)) = (self.heights, two(self.list, i, j), two(self.kept, i, j));
+                older::exchange(&mut End::room(&mut la.v, ka, heights[i]), &mut End::room(&mut lb.v, kb, heights[j]), low, high, area, openings)
+            }
+            (Some(a), None, Some(outside)) => older::exchange(&mut self.end(a), &mut outside.end(), low, high, area, openings),
+            (None, Some(b), Some(outside)) => older::exchange(&mut outside.end(), &mut self.end(b), low, high, area, openings),
             _ => Passed::default(),
         }
     }
@@ -302,7 +318,7 @@ impl Logic {
         let _timed = crate::prof::zone(crate::prof::Zone::Flooding);
         let (seals, doors) = (&self.misc.seals, &self.moving.doors);
         let looked = self.damage.is_breached() || self.flooding.ways.iter().any(|way| way.gate.is_open(seals, doors));
-        let Flooding { ways, kept, heights, rooms, boxes, pressed, .. } = &mut self.flooding;
+        let Flooding { ways, kept, heights, rooms, boxes, pressed, older: before, .. } = &mut self.flooding;
         let list = &mut self.drive.fluids.compartments;
         let mut all = Passed::default();
         let mut at = 0;
@@ -324,7 +340,12 @@ impl Logic {
                 let mut beyond = (way.a.is_none() || way.b.is_none()).then(|| shore.get_or_insert_with(|| Shoreline::of(around, frame, boxes[body])).outside(middle, reach));
                 let clean = beyond.map_or(0.0, |beyond| beyond.v.rad);
                 let mut rooms = Rooms { list: &mut list[..], kept: &mut kept[..], heights: &heights[..] };
-                let passed = rooms.exchange(way.a, way.b, &mut beyond, reach, way.areas);
+                let passed = if *before {
+                    let openings = |room: Option<u32>| ways.iter().filter(|w| room.is_some() && (w.a == room || w.b == room)).count() as f32;
+                    rooms.exchange_as_before(way.a, way.b, &mut beyond, reach, way.areas[1], [openings(way.a), openings(way.b)])
+                } else {
+                    rooms.exchange(way.a, way.b, &mut beyond, reach, way.areas)
+                };
                 if let Some(beyond) = &beyond {
                     leave(around, middle, &passed, clean, beyond);
                 }
@@ -380,7 +401,13 @@ impl Logic {
     /// there is next to none (`sub_1403F3700`).
     pub fn compartment_level(&self, body: u32, room: u32, frame: &BodyFrame) -> Option<f32> {
         let (first, end) = *self.flooding.rooms.get(body as usize)?;
-        let c = self.drive.fluids.compartments[..end as usize].get((first + room) as usize)?;
+        self.level_of((first + room) as usize, frame).filter(|_| first + room < end)
+    }
+
+    /// [`Logic::compartment_level`] of a compartment by its place among all
+    /// of the vehicle's.
+    pub fn level_of(&self, index: usize, frame: &BodyFrame) -> Option<f32> {
+        let c = self.drive.fluids.compartments.get(index)?;
         let (low, high) = compartment_heights(frame, c.walls[0], c.walls[1]);
         let share = if c.v.total > 0.0 { c.v.liquid() / c.v.cap } else { 0.0 };
         Some(if share < 0.001 { low - 10.0 } else { (high - low) * share + low })
@@ -391,6 +418,13 @@ impl Logic {
     #[doc(hidden)]
     pub fn forget_openings(&mut self) {
         self.flooding.ways.clear();
+    }
+
+    /// Its doors let water through as v1.15.26 and 27 had it, for the
+    /// comparison with recordings of those versions.
+    #[doc(hidden)]
+    pub fn flood_as_before(&mut self) {
+        self.flooding.older = true;
     }
 
     /// The compartments' weights were worked out from what they hold now.

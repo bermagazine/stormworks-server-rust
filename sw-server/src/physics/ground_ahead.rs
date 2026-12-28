@@ -276,7 +276,7 @@ fn work(rom: &Path, shared: &Shared) {
         drop(s);
         // A tile that cannot be made here is not made: the tick that wants
         // it makes it, as without this thread.
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(rom, &job.name, job.at.0, job.at.1, job.way)));
+        let made = sw_core::caught::catch(|| make(rom, &job.name, job.at.0, job.at.1, job.way));
         s = shared.lock();
         s.making = None;
         if let Ok(made) = made {

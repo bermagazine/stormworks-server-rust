@@ -48,12 +48,31 @@ struct Pose {
     rot: [f32; 4],
 }
 
+impl Pose {
+    /// The pose a share of the way to another one, turning the short way.
+    fn toward(&self, to: &Pose, share: f64) -> Pose {
+        let dot: f32 = (0..4).map(|i| self.rot[i] * to.rot[i]).sum();
+        let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+        let mut rot = [0, 1, 2, 3].map(|i| self.rot[i] + (sign * to.rot[i] - self.rot[i]) * share as f32);
+        let length = rot.iter().map(|c| c * c).sum::<f32>().sqrt();
+        rot = if length > 0.0 { rot.map(|c| c / length) } else { self.rot };
+        if share <= 0.0 {
+            rot = self.rot;
+        }
+        Pose { at: [0, 1, 2].map(|i| self.at[i] + (to.at[i] - self.at[i]) * share), rot }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Input {
     Seat { body: u32, voxel: [i32; 3] },
     Unseat,
     Press { voxel: [i32; 3], pressed: bool },
     Buttons { words: [u64; 2], keys: String },
+    /// What a script told a seat with `server.setVehicleSeat`: its first
+    /// four axes and the hotkeys held. Nobody sits in it. The seat is that
+    /// of any of the vehicles the document is cut into.
+    Axes { voxel: [i32; 3], axes: [f32; 4], keys: u64 },
     /// The character moved this far from the vehicle (0: back beside it).
     Away(f64),
     /// Rain, fog, wind set (all 0: back to calm).
@@ -121,6 +140,10 @@ struct Truth {
     other_motion: usize,
     said: Vec<(u32, Said)>,
     states: Vec<RecordedState>,
+    /// States of which only the change was recorded (`state_change`, words
+    /// as `state_vehicle`, the bytes the event's own): what a client that
+    /// never asked for the whole one is told ([`from_changes`]).
+    changes: Vec<RecordedState>,
     /// What the original was run with: infinite batteries (`setting`).
     infinite_batteries: bool,
     /// The original handshake setting, when captured.
@@ -130,6 +153,15 @@ struct Truth {
     /// message 7 has them so (2026-11-16..21, a player's included).
     ceasefire: Option<bool>,
     infinite_ammo: Option<bool>,
+}
+
+impl Truth {
+    /// How many ticks after its `n`th pose the original meant to send the
+    /// next one.
+    fn due_after(&self, n: usize) -> i64 {
+        let tick = self.motion[n].0;
+        self.dues.iter().find(|(t, _)| *t == tick).map_or(5, |(t, due)| i64::from(*due) - i64::from(*t))
+    }
 }
 
 fn parse(text: &str) -> Result<Truth, String> {
@@ -178,9 +210,9 @@ fn parse(text: &str) -> Result<Truth, String> {
             }
             // The extractor has already applied the event's delta to the
             // message-12 state block, so the last word is the complete block.
-            "state" | "state_vehicle" => {
+            "state" | "state_vehicle" | "state_change" => {
                 let tick = int(1)? as u32;
-                let (vehicle_id, delta_bytes, event, hex) = if words[0] == "state_vehicle" {
+                let (vehicle_id, delta_bytes, event, hex) = if words[0] != "state" {
                     (Some(int(2)? as u32), int(3)?, int(4)? as u32, *words.get(5).ok_or_else(bad)?)
                 } else {
                     (None, int(2)?, int(3)? as u32, *words.get(4).ok_or_else(bad)?)
@@ -192,7 +224,8 @@ fn parse(text: &str) -> Result<Truth, String> {
                 for i in (0..hex.len()).step_by(2) {
                     block.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| bad())?);
                 }
-                t.states.push(RecordedState { tick, event, vehicle_id, block });
+                let states = if words[0] == "state_change" { &mut t.changes } else { &mut t.states };
+                states.push(RecordedState { tick, event, vehicle_id, block });
                 if event != 45 {
                     t.said.push((tick, Said::State(delta_bytes as u32)));
                 }
@@ -215,6 +248,11 @@ fn parse(text: &str) -> Result<Truth, String> {
                     "buttons" => Input::Buttons {
                         words: [words[3].parse().map_err(|_| bad())?, words[4].parse().map_err(|_| bad())?],
                         keys: words.get(5).unwrap_or(&"-").to_string(),
+                    },
+                    "axes" => Input::Axes {
+                        voxel: voxel(3)?,
+                        axes: [num(6)? as f32, num(7)? as f32, num(8)? as f32, num(9)? as f32],
+                        keys: int(10)? as u64,
                     },
                     "away" => Input::Away(num(3)?),
                     "weather" => Input::Weather([num(3)?, num(4)?, num(5)?]),
@@ -301,17 +339,30 @@ impl Track {
         self.0[tick.clamp(0, self.0.len() as i64 - 1) as usize]
     }
 
-    /// The original's: each event's pose holds until the next, as the
-    /// original sends none while a body keeps still.
-    fn held(events: &[(i64, Pose)], ticks: usize) -> Track {
+    /// The original's: (tick, how many ticks later the next event is due,
+    /// pose). It sends none while a body keeps still, so a pose holds until
+    /// one due time before the next event, and goes straight to that one
+    /// from there. The due time grows with the distance from the player
+    /// (`5 + (distance - 100) / 10` ticks, `sub_1405C5F20`): held to the
+    /// next event instead, a craft 1100 m away stands for 105 ticks and
+    /// jumps them all at once, which reads as nearly twice its speed over
+    /// one second.
+    fn told(events: &[(i64, i64, Pose)], ticks: usize) -> Track {
         let mut out = Vec::with_capacity(ticks);
         let mut next = 0;
-        let mut pose = events[0].1;
         for tick in 0..ticks as i64 {
             while next < events.len() && events[next].0 <= tick {
-                pose = events[next].1;
                 next += 1;
             }
+            let (Some(&(_, due, from)), to) = (events.get(next.max(1) - 1), events.get(next)) else { break };
+            let pose = match to {
+                Some(&(at, _, to)) if next > 0 => {
+                    let since = events[next - 1].0.max(at - due.max(1));
+                    let share = (tick - since).max(0) as f64 / (at - since) as f64;
+                    from.toward(&to, share)
+                }
+                _ => from,
+            };
             out.push(pose);
         }
         Track(out)
@@ -873,6 +924,19 @@ fn group_trace(name: &str, tick: u32, vehicles: &[Vehicle], physics: &Physics) {
     }
 }
 
+/// The scene's vehicles as message 18 tells them, a line each: tick, id,
+/// reference body, its place and then the others' in its frame.
+fn told_bodies(vehicles: &[Vehicle], tick: u32) -> String {
+    let numbers = |q: &[f32; 4], at: [f64; 3]| format!(" {} {} {} {} {} {} {}", q[0], q[1], q[2], q[3], at[0], at[1], at[2]);
+    let mut text = String::new();
+    for told in vehicles.iter().filter_map(|v| v.motion_poses(0, &[]).told(v.id)) {
+        text += &format!("told {tick} {} {}{}", told.vehicle_id, told.reference, numbers(&told.place.0, told.place.1));
+        told.others.iter().for_each(|(q, at)| text += &numbers(q, at.map(f64::from)));
+        text.push('\n');
+    }
+    text
+}
+
 fn wheel_trace(name: &str, tick: u32, vehicle: &Vehicle, physics: &Physics, pose: &Pose, elements: &[Element]) {
     joint_trace(name, tick, vehicle, physics, pose, elements);
     let Some(every) = std::env::var("SW_WHEEL_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) else { return };
@@ -1001,9 +1065,30 @@ fn world_tiles(truth: &Truth) -> Vec<(i32, i32, String)> {
     tiles
 }
 
+/// Whether the recordings are of today's version (`SW_TRUTH_VERSION=1.15.33`)
+/// and not of v1.15.26 and 27.
+fn of_today() -> bool {
+    std::env::var("SW_TRUTH_VERSION").is_ok_and(|v| v == "1.15.33")
+}
+
+/// The game's component definitions as the recorded version had them.
+/// v1.15.33 changed four, the compressed gas tanks: with their new surfaces
+/// they displace water, and a rocket that sank at 16 m/s hangs in the sea.
+/// The older files, `<name>.xml`, are taken from `SW_OLD_DEFINITIONS`.
+fn definitions(rom: impl AsRef<Path>) -> sw_core::definition::Catalog {
+    let mut catalog = sw_core::definition::Catalog::new(rom.as_ref().join("data/definitions"));
+    let older = std::env::var("SW_OLD_DEFINITIONS").ok().filter(|_| !of_today()).and_then(|folder| std::fs::read_dir(folder).ok());
+    for path in older.into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "xml")) {
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else { continue };
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        catalog.insert(name, sw_core::definition::ComponentDefinition::parse(&text).unwrap_or_else(|e| panic!("{name}: {e}")));
+    }
+    catalog
+}
+
 fn vehicle_file(file: &str, rom: &Path, beside: &Path) -> Result<Vec<Definition>, String> {
     let text = vehicle_text(file, rom, beside)?;
-    let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+    let mut catalog = definitions(rom);
     Definition::cut(&text, Some(&mut catalog))
 }
 
@@ -1031,14 +1116,14 @@ fn beside_file(file: &str, beside: &Path) -> std::path::PathBuf {
 /// `sw_core::mass::weigh` has them.
 fn weighed_file(file: &str, rom: &Path, beside: &Path) -> Result<Vec<sw_core::mass::BodyMass>, String> {
     let text = first_text(file, rom, beside)?;
-    let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+    let mut catalog = definitions(rom);
     sw_core::mass::weigh(&sw_core::blueprint::Blueprint::parse(&text)?, &mut catalog)
 }
 
 /// The document of the first vehicle a vehicle file is cut into.
 fn first_text(file: &str, rom: &Path, beside: &Path) -> Result<String, String> {
     let text = vehicle_text(file, rom, beside)?;
-    let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+    let mut catalog = definitions(rom);
     let plan = sw_core::blueprint::Blueprint::parse(&text)?;
     let cut = sw_core::cut::Cut::of(&plan, &mut catalog);
     if cut.count <= 1 {
@@ -1103,33 +1188,75 @@ fn ran_on_infinite_batteries(truth: &Truth, definition: &Definition) -> bool {
     true
 }
 
+/// How many ticks after its stamp a recorded input reached the original
+/// (the way there and the original's queue). Measured, not read: with 14
+/// the starter boat keeps to the original's track for a whole drive (0.27
+/// and 0.18 m apart in the mean of two), the sailboat to 0.06 m, a tractor
+/// on open ground to 0.5 m; with 0 it is 6.7, 2.5, 0.33 and 1.8 m, and with
+/// 10 or with 16 more than with 14 in all four.
+const INPUT_LAG: i64 = 14;
+
+/// The states whose changes alone were recorded, each change applied to
+/// the state before it and the first to `blocks`, what each vehicle of the
+/// group had at its load, which every client works out itself: here ours.
+fn from_changes(truth: &Truth, mut blocks: Vec<Vec<u8>>) -> Vec<RecordedState> {
+    let mut states = truth.states.clone();
+    for change in &truth.changes {
+        let group = change.vehicle_id.and_then(|id| id.checked_sub(truth.vehicle)).map_or(usize::MAX, |k| k as usize);
+        let Some(block) = blocks.get_mut(group) else { continue };
+        if let Some(after) = sw_proto::delta::apply(block, &change.block) {
+            block.clone_from(&after);
+            states.push(RecordedState { block: after, ..change.clone() });
+        }
+    }
+    states.sort_by_key(|s| s.tick);
+    states
+}
+
+/// How many units each solid rocket of the recording's vehicle `group` was
+/// filled with (`r_island`, the u32 at 4), from the first state recorded of
+/// it. A spawn that pays gets what the tile's store has (`sub_1404E45B0`,
+/// `Sessions::fill_from_stock`), but every rocket recorded so far was full,
+/// those of the fire scenes too (75 groups of vehicles; the space rocket's
+/// 3780000 twice, the missiles' 140000), with nothing burnt. Their fuel
+/// weighs: 8.5 kN on a boat of 2.2 t.
+fn rocket_fuel(truth: &Truth, layout: &sw_core::state::Layout, group: usize) -> Option<Vec<u32>> {
+    let state = truth.states.iter().find(|s| s.block.len() == layout.block.len() && state_id_matches_group(s.vehicle_id, group, truth.vehicle))?;
+    let rockets = layout.islands.iter().filter(|i| i.kind == sw_core::state::Network::Rocket);
+    rockets.map(|i| state.block.get(i.at + 4..i.at + 8).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect()
+}
+
 /// The weapons' world settings the original ran with, as the session
 /// hands them to every vehicle's logic each tick: `infinite_ammo` (a
 /// breech fed from a belt leaves the belt its round, `sub_14033E2B0`),
 /// `ceasefire`, and the host's part of the weapon tick (the recordings are
-/// of a dedicated server, the host).
+/// of a dedicated server, the host). It gets the fuel of its solid rockets
+/// too ([`rocket_fuel`]), and its state, as a spawn gives it one
+/// (`World::spawn_group`): the weapons have their rounds from there, and
+/// rounds weigh.
 fn armed(vehicle: &mut Vehicle, truth: &Truth) {
+    let group = vehicle.id.checked_sub(truth.vehicle).map_or(usize::MAX, |k| k as usize);
+    let fuel = vehicle.definition.state.as_ref().and_then(|layout| rocket_fuel(truth, layout, group));
     if let Some(logic) = vehicle.logic.as_mut() {
+        for (island, capacity) in logic.drive_mut().islands.iter_mut().zip(fuel.into_iter().flatten()) {
+            island.fuel_capacity = capacity;
+        }
         logic.set_infinite_ammo(truth.infinite_ammo.unwrap_or(true));
         logic.set_weapon_fire_gates(truth.ceasefire.unwrap_or(true), false);
         logic.set_weapon_host(true);
+        // The recordings are v1.15.26's and 27's, which let less water
+        // through a door; `SW_TRUTH_VERSION=1.15.33` for one of today's.
+        if !of_today() {
+            logic.flood_as_before();
+        }
     }
+    vehicle.state = vehicle.definition.state.clone().map(|layout| crate::vehicle::VehicleState::new(layout, vehicle.logic.as_ref()));
 }
 
 fn placed(mut definition: Definition, spawn: &[f64], id: u32, infinite_batteries: bool) -> Vehicle {
     let mut logic = definition.logic.take();
     if infinite_batteries {
         logic.iter_mut().for_each(|l| l.set_infinite_batteries(true));
-    }
-    // The recordings were made by a player's spawns on a server without
-    // infinite money or resources: the original fills a solid rocket from
-    // the tile's store, which had none (`Sessions::fill_from_stock`; the
-    // recorded states of the fire scenarios have every rocket island at
-    // capacity 0).
-    if let Some(logic) = logic.as_mut() {
-        for island in &mut logic.drive_mut().islands {
-            island.fill_from_store(0);
-        }
     }
     let matrix: [f32; 16] = std::array::from_fn(|i| spawn[i] as f32);
     let transform = Transform { pos: [spawn[12], spawn[13], spawn[14]], rot: quaternion(&matrix) };
@@ -1256,9 +1383,13 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
         sw_core::space::backend::FORCES_OFF.store(bits, std::sync::atomic::Ordering::Relaxed);
     }
     // `SW_BULLET_RATE=60|120|180`: Bullet's sub-steps for the comparison.
-    if let Some(rate) = std::env::var("SW_BULLET_RATE").ok().and_then(|v| v.parse().ok()) {
+    // `180,1800:120,2700:60` changes them at those ticks of the recording,
+    // as the original does by itself when it is slow (`physics::Pace`).
+    let rates = std::env::var("SW_BULLET_RATE").unwrap_or_default();
+    if let Some(rate) = rates.split(',').next().and_then(|v| v.parse().ok()) {
         sw_core::space::backend::BULLET_RATE.store(rate, std::sync::atomic::Ordering::Relaxed);
     }
+    let rates: Vec<(u32, u32)> = rates.split(',').filter_map(|v| v.split_once(':')).filter_map(|(at, rate)| Some((at.parse().ok()?, rate.parse().ok()?))).collect();
     let mut physics = Physics::new(Some(rom.to_path_buf()), world_tiles(&truth));
     if let Some(infinite) = truth.infinite_fuel {
         physics.board_mut().rules.infinite_fuel = infinite;
@@ -1353,9 +1484,6 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
         }
         vehicle.group_id = truth.vehicle;
         armed(&mut vehicle, truth);
-        if compare_states {
-            vehicle.state = vehicle.definition.state.clone().map(|layout| crate::vehicle::VehicleState::new(layout, vehicle.logic.as_ref()));
-        }
         if !physics.add(&mut vehicle) && n == 0 {
             return Err(format!("{}: our physics did not take the vehicle", truth.name));
         }
@@ -1373,6 +1501,7 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
     }
     let ours_now = |vehicles: &[Vehicle], tick: u32| reference(&vehicles[0].motion(tick, parts)).expect("an event with a reference body");
     let mut our_elements = vec![elements_of(&sent(&vehicles[0], &physics, base))];
+    let (dump_bodies, mut bodies_text) = (std::env::var("SW_DUMP_BODIES").is_ok(), String::new());
 
     // The original's first event is matched to ours by the start of the
     // motion: its tick T0 is our tick 1 + `shift`, `shift` being what puts
@@ -1419,10 +1548,17 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
         // The packet's network tick can be offset from it (two ticks in
         // these captures); the motion step still uses the packet tick.
         physics.tick_logic(vehicles, weather_clock.map_or(tick, |clock| clock.elapsed));
+        physics.move_characters(vehicles);
         physics.step(vehicles, tick)
     }
-    while tick < MATCH_TICKS {
+    // `SW_MATCH_TICKS=n`: a recording told tick by tick needs no matching,
+    // so its inputs can start sooner than after [`MATCH_TICKS`].
+    let match_ticks = std::env::var("SW_MATCH_TICKS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(MATCH_TICKS);
+    while tick < match_ticks {
         tick += 1;
+        if let Some((_, rate)) = rates.iter().find(|(at, _)| *at == recorded_zero + tick) {
+            physics.fix_rate(*rate);
+        }
         step(&mut vehicles, &mut physics, base + tick, seat, &block, params(tick), clock_at(weather_anchor, base + tick), body_weather.as_mut().map(|b| (b, recorded_zero + tick)));
         if compare_states {
             for vehicle in &mut vehicles[..main_count] {
@@ -1433,38 +1569,54 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
         ours.push(ours_now(&vehicles, base + tick));
         our_elements.push(elements_of(&sent(&vehicles[0], &physics, base + tick)));
         wheel_trace(&truth.name, tick, &vehicles[0], &physics, ours.last().unwrap(), our_elements.last().unwrap());
+        if dump_bodies && tick % 5 == 0 {
+            bodies_text += &told_bodies(&vehicles, tick);
+            for rope in physics.ropes_told() {
+                bodies_text += &format!("rope {tick} {rope}\n");
+            }
+        }
         group_trace(&truth.name, base + tick, &vehicles, &physics);
     }
     let (shift, matched) = {
-        let early: Vec<&(u32, Pose)> = truth.motion.iter().filter(|(t, _)| *t - first <= 120).collect();
+        // The first half second when it is told densely enough: later a
+        // tumbling craft's error says more about chance than about the shift.
+        let within = |ticks: u32| -> Vec<&(u32, Pose)> { truth.motion.iter().filter(|(t, _)| *t - first <= ticks).collect() };
+        let early = Some(within(30)).filter(|e| e.len() >= 10).unwrap_or_else(|| within(120));
         let error = |shift: i64| -> f64 {
-            early.iter().map(|(t, p)| distance(p.at, ours[(i64::from(*t - first) + 1 + shift).min(MATCH_TICKS as i64) as usize].at)).sum::<f64>()
+            early.iter().map(|(t, p)| distance(p.at, ours[(i64::from(*t - first) + 1 + shift).clamp(0, match_ticks as i64) as usize].at)).sum::<f64>()
                 / early.len() as f64
         };
-        let shift = (0..=20).min_by(|a, b| error(*a).total_cmp(&error(*b))).unwrap_or(0);
-        (shift, error(shift))
+        // From -2: the original may tell a vehicle's pose first as spawned,
+        // before its first step.
+        let shift = (-2..=20).min_by(|a, b| error(*a).total_cmp(&error(*b))).unwrap_or(0);
+        if match_ticks < MATCH_TICKS {
+            (0, error(0))
+        } else {
+            (shift, error(shift))
+        }
     };
     let to_ours = |t: u32| i64::from(t) - i64::from(first) + 1 + shift;
     let last = truth.end_tick.max(truth.motion.last().unwrap().0);
     let state_end = truth.states.iter().map(|state| i64::from(state.tick) - i64::from(recorded_base)).max().unwrap_or(0);
-    let end = to_ours(last).max(if compare_states { state_end } else { 0 }).max(MATCH_TICKS as i64 + 1) as u32;
+    let end = to_ours(last).max(if compare_states { state_end } else { 0 }).max(match_ticks as i64 + 1) as u32;
 
-    // Diagnostics: `SW_INPUT_LAG=n` gives every input n ticks after the
-    // tick the recording stamps it with (the scripted client's last update
-    // before it sent it), for the time the request took to reach the
-    // original.
-    let input_lag = std::env::var("SW_INPUT_LAG").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    // The recording stamps an input with the scripted client's last update
+    // before it sent it; the original acts on it [`INPUT_LAG`] ticks later.
+    // `SW_INPUT_LAG=n` takes another number. What a script did it did in
+    // that very tick.
+    let input_lag = std::env::var("SW_INPUT_LAG").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(INPUT_LAG);
     let mut inputs: Vec<(u32, &Input)> = truth.inputs.iter().map(|(t, i)| {
+        let input_lag = if matches!(i, Input::Axes { .. }) { 0 } else { input_lag };
         let tick = input_lag + if compare_states { i64::from(*t) - i64::from(recorded_base) } else { to_ours(*t) };
         (tick.max(0) as u32, i)
     }).collect();
     inputs.sort_by_key(|(t, _)| *t);
-    if inputs.iter().find(|(_, i)| !matches!(i, Input::Weather(_))).is_some_and(|(t, _)| *t <= MATCH_TICKS) {
-        notes.push(format!("inputs from our tick {} given at {}", inputs[0].0, MATCH_TICKS + 1));
+    if inputs.iter().find(|(_, i)| !matches!(i, Input::Weather(_))).is_some_and(|(t, _)| *t <= match_ticks) {
+        notes.push(format!("inputs from our tick {} given at {}", inputs[0].0, match_ticks + 1));
     }
     let mut next = 0;
     let with_character = std::env::var("SW_TRUTH_NO_CHARACTER").is_err();
-    let mut seat_catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+    let mut seat_catalog = definitions(rom);
     while tick < end {
         tick += 1;
         while next < inputs.len() && inputs[next].0 <= tick {
@@ -1482,16 +1634,22 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
                             // `SW_TRUTH_NO_CHARACTER=1` leaves it out.
                             if with_character {
                                 if let Some(at) = crate::physics::seat_at_of(&vehicles[0], *body, *voxel, &mut seat_catalog) {
+                                    // It has been on dry land before, and
+                                    // so is not afloat (`+608`).
+                                    let [x, y, z] = vehicles[0].transform.pos;
                                     let live = crate::physics::CharacterLive {
                                         id: TRUTH_CHARACTER,
-                                        position: vehicles[0].transform.pos,
+                                        position: [x, y.max(100.0), z],
                                         male: true,
                                         look: [0.0; 2],
                                         seated: false,
                                         dead: false,
                                         keys: Default::default(),
+                                        outfit: 0,
+                                        npc: false,
                                     };
                                     physics.keep_characters(&[live]);
+                                    physics.move_characters(&vehicles);
                                     physics.seat_character(&vehicles, TRUTH_CHARACTER, &at);
                                 }
                             }
@@ -1512,12 +1670,30 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
                     }
                 }
                 (Input::Buttons { words, .. }, _) => block.buttons = *words,
+                (Input::Axes { voxel, axes, keys }, _) => {
+                    let input = vehicles[..main_count].iter_mut().find_map(|v| {
+                        let bodies = v.definition.bodies.len() as u32;
+                        let logic = v.logic.as_mut()?;
+                        let seat = (0..bodies).find_map(|b| logic.seat_at(b, *voxel))?;
+                        logic.seat_input(seat)
+                    });
+                    match input {
+                        Some(input) => {
+                            input.axis_input[..4].copy_from_slice(axes);
+                            input.key_in = *keys;
+                        }
+                        None => notes.push(format!("no seat at {voxel:?}")),
+                    }
+                }
                 // Where the character is and the weather are not ours to
                 // simulate (the sea here is flat).
                 (Input::Away(_) | Input::Weather(_), _) => {}
                 (input, None) => notes.push(format!("{input:?}: the vehicle has no logic")),
             }
             next += 1;
+        }
+        if let Some((_, rate)) = rates.iter().find(|(at, _)| *at == recorded_zero + tick) {
+            physics.fix_rate(*rate);
         }
         step(&mut vehicles, &mut physics, base + tick, seat, &block, params(tick), clock_at(weather_anchor, base + tick), body_weather.as_mut().map(|b| (b, recorded_zero + tick)));
         if compare_states {
@@ -1529,24 +1705,34 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
         ours.push(ours_now(&vehicles, base + tick));
         our_elements.push(elements_of(&sent(&vehicles[0], &physics, base + tick)));
         wheel_trace(&truth.name, tick, &vehicles[0], &physics, ours.last().unwrap(), our_elements.last().unwrap());
+        if dump_bodies && tick % 5 == 0 {
+            bodies_text += &told_bodies(&vehicles, tick);
+            for rope in physics.ropes_told() {
+                bodies_text += &format!("rope {tick} {rope}\n");
+            }
+        }
         group_trace(&truth.name, base + tick, &vehicles, &physics);
     }
     let ticks = ours.len();
     // Diagnostics: `SW_DUMP_OURS=<folder>` writes our reference body's
     // track as the recording's `motion` lines (at the original's ticks),
-    // one file per scenario and library.
+    // one file per scenario and library; with `SW_DUMP_BODIES=1` also where
+    // all bodies of all the scene's vehicles are, every 5 ticks as message
+    // 18 tells it, and the ropes between them.
     if let Ok(folder) = std::env::var("SW_DUMP_OURS") {
         let mut text = format!("spawn_tick {}\n", truth.spawn_tick);
         for (t, p) in ours.iter().enumerate() {
             let at = i64::from(first) + t as i64 - 1 - shift;
             text += &format!("motion {at} {at} 1 1 {} {} {} {} {} {} {}\n", p.rot[0], p.rot[1], p.rot[2], p.rot[3], p.at[0], p.at[1], p.at[2]);
         }
+        text += &bodies_text;
         let file = Path::new(&folder).join(format!("{}-{:?}.ours", truth.name, sw_core::space::backend::backend()));
         let _ = std::fs::write(file, text);
     }
     let ours = Track(ours);
     let events: Vec<(i64, Pose)> = truth.motion.iter().map(|(t, p)| (to_ours(*t), *p)).collect();
-    let orig = Track::held(&events, ticks);
+    let told: Vec<(i64, i64, Pose)> = events.iter().enumerate().map(|(n, (t, p))| (*t, truth.due_after(n), *p)).collect();
+    let orig = Track::told(&told, ticks);
     let end = ticks as i64 - 1;
 
     let name = &format!("{}{}{}", truth.name, if waves { " on waves" } else { "" }, if skin { " with skin forces" } else { "" });
@@ -1830,7 +2016,7 @@ fn compare_inner(truth: &Truth, rom: &Path, beside: &Path, waves: bool, skin: bo
         if vehicles[0].definition.state.is_some() {
             lines.extend(state_field_report(
                 &truth.name,
-                &truth.states,
+                &from_changes(truth, state_history.first().cloned().unwrap_or_default()),
                 &state_history,
                 // `SW_STATE_LAG=n` compares each block with ours n ticks
                 // earlier (diagnostics of the alignment).
@@ -2015,7 +2201,7 @@ fn held_raw(events: &[(i64, &Vec<Element>)], at: i64) -> Vec<Option<Pose>> {
 /// Those of the first vehicle the file is cut into.
 fn element_names(file: &str, rom: &Path, beside: &Path) -> Result<Vec<String>, String> {
     let text = first_text(file, rom, beside)?;
-    let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+    let mut catalog = definitions(rom);
     let plan = sw_core::blueprint::Blueprint::parse(&text)?;
     let pairs = sw_core::joint::pairs(&plan, &mut catalog);
     let mut names: Vec<String> = (0..plan.bodies.len())
@@ -2242,6 +2428,44 @@ fn a_scenes_world_has_the_islands_far_from_it() {
     assert!(tiles.contains(&(-3, 6, "data/tiles/test_tile.xml".to_owned())));
 }
 
+/// What a recording's solid rockets were filled with is in the first state
+/// block recorded of the vehicle; without one they stay full.
+#[test]
+fn solid_rockets_have_the_recordings_fuel() {
+    use sw_core::state::{Island, Layout, Network};
+    let islands = vec![
+        Island { kind: Network::Torque, at: 0, len: 4 },
+        Island { kind: Network::Rocket, at: 4, len: 8 },
+        Island { kind: Network::Rocket, at: 12, len: 8 },
+    ];
+    let mut layout = Layout::default();
+    (layout.block, layout.islands) = (vec![0; 20], islands);
+    let mut truth = Truth { vehicle: 9, ..Truth::default() };
+    assert_eq!(rocket_fuel(&truth, &layout, 0), None);
+    let state = |id, fuel: [u8; 2]| {
+        let mut block = vec![0; 20];
+        (block[8], block[16]) = (fuel[0], fuel[1]);
+        RecordedState { tick: 1, event: 45, vehicle_id: Some(id), block }
+    };
+    truth.states = vec![state(10, [1, 2]), state(9, [0, 60]), state(9, [5, 5])];
+    assert_eq!(rocket_fuel(&truth, &layout, 0), Some(vec![0, 60]));
+    assert_eq!(rocket_fuel(&truth, &layout, 1), Some(vec![1, 2]));
+    // Of another vehicle, or a block of another length.
+    assert_eq!(rocket_fuel(&truth, &layout, 2), None);
+    layout.block = vec![0; 24];
+    assert_eq!(rocket_fuel(&truth, &layout, 0), None);
+}
+
+/// A state recorded as changes is put together from the one at the load.
+#[test]
+fn changes_make_whole_states() {
+    let text = "sw-groundtruth 1\nscenario s\nkind float\nfile a\nspawn 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\nspawn_tick 1\nvehicle 9\n\
+                motion 1 2 1 1 0 0 0 1 0 0 0\nstate_change 5 9 8 46 0002000000010100000009\nstate_change 6 9 8 46 010100000001\nstate_change 7 10 8 46 010100000001\n";
+    let truth = parse(text).unwrap();
+    let states = from_changes(&truth, vec![vec![7; 8]]);
+    assert_eq!(states.iter().map(|s| (s.tick, s.block.clone())).collect::<Vec<_>>(), [(5, vec![7, 7, 9, 7, 7, 7, 7, 7]), (6, vec![1, 7, 9, 7, 7, 7, 7, 7])]);
+}
+
 #[test]
 fn trajectory_files_read() {
     let text = "sw-groundtruth 1\nscenario t_drop\nkind drop\nfile data/t.xml\nspawn 1 0 0 0 0 1 0 0 0 0 1 0 -50.5 27.9 -0.5 1\n\
@@ -2309,11 +2533,16 @@ fn trajectory_files_read() {
     assert_eq!((held.len(), held[1].map(|p| p.at[0])), (3, Some(1.0)));
     assert!(parse("sw-groundtruth 1\nwhat 1\n").is_err());
     assert!(parse("sw-groundtruth 1\nscenario x\n").is_err());
-    // A track holds each pose until the next.
+    // A track holds a pose while the body keeps still - no event for longer
+    // than was due - and goes straight to the next one from there.
     let p = |y: f64| Pose { at: [0.0, y, 0.0], rot: [0.0, 0.0, 0.0, 1.0] };
-    let track = Track::held(&[(2, p(1.0)), (5, p(2.0))], 8);
-    assert_eq!(track.0.iter().map(|p| p.at[1]).collect::<Vec<_>>(), [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
-    assert_eq!(track.settled(7), 5);
+    let track = Track::told(&[(2, 2, p(1.0)), (6, 2, p(2.0))], 8);
+    assert_eq!(track.0.iter().map(|p| p.at[1]).collect::<Vec<_>>(), [1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0]);
+    assert_eq!(track.settled(7), 6);
+    // A climb of 60 m/s told every 100 ticks reads as 60 m/s, not as the
+    // 100 m of one step.
+    let climbing = Track::told(&(0..5).map(|k| (100 * k, 100, p(100.0 * k as f64))).collect::<Vec<_>>(), 401);
+    assert!((climbing.climb(0, 400) - 60.0).abs() < 1e-9);
     // A quarter turn about y is 90 degrees of heading.
     let s = std::f32::consts::FRAC_1_SQRT_2;
     assert!((heading([0.0, s, 0.0, s]) - 90.0).abs() < 1e-4);
@@ -2328,24 +2557,35 @@ fn our_physics_against_the_originals_recordings() {
         eprintln!("SW_TRUTH and SW_GAME_ROM are not both set: nothing compared");
         return;
     };
+    // One recording of the folder, by its file's name without `.traj`.
+    let only = std::env::var("SW_TRUTH_FILE").ok();
+    let aside: Vec<f64> = std::env::var("SW_SPAWN_ASIDE").ok().map(|v| v.split(',').map(|v| v.parse().unwrap()).collect()).unwrap_or_default();
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
         .unwrap_or_else(|e| panic!("{folder}: {e}"))
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "traj"))
+        .filter(|p| only.as_deref().is_none_or(|only| p.file_stem().is_some_and(|n| n == only)))
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no .traj files in {folder}");
+    if !of_today() && std::env::var("SW_OLD_DEFINITIONS").is_err() {
+        eprintln!("physics: SW_OLD_DEFINITIONS is not set: v1.15.33's gas tanks float vehicles recorded before it");
+    }
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let truth = match parse(&text) {
+        let mut truth = match parse(&text) {
             Ok(truth) => truth,
             Err(e) => {
                 eprintln!("physics: {name}: not read: {e}");
                 continue;
             }
         };
+        // How much ours scatters by itself: spawned this many metres aside.
+        for (at, by) in truth.spawn.iter_mut().skip(12).zip(&aside) {
+            *at += by;
+        }
         let started = std::time::Instant::now();
         // A scenario the recording has no motion for, or that cannot be
         // run here, is said and left: the others are still compared.
@@ -2353,11 +2593,13 @@ fn our_physics_against_the_originals_recordings() {
         // original's recordings are on waves).
         // And with the forces on the hull's faces, and without.
         for (waves, skin) in [(false, false), (false, true), (true, false), (true, true)] {
-            if waves && truth.kind != "float" && truth.kind != "drive" {
+            let afloat = truth.kind == "float" || truth.kind == "drive";
+            if waves && !afloat {
                 continue;
             }
-            // `SW_LIVE_ONLY=1`: only as a live server runs (waves, skin).
-            if std::env::var("SW_LIVE_ONLY").is_ok() && !(waves && skin) {
+            // `SW_LIVE_ONLY=1`: only as a live server runs (skin, and
+            // waves for what is on the sea).
+            if std::env::var("SW_LIVE_ONLY").is_ok() && (waves != afloat || !skin) {
                 continue;
             }
             let compared = match compare(&truth, Path::new(&rom), Path::new(&folder), waves, skin) {
@@ -2410,7 +2652,7 @@ fn the_vehicles_a_spawn_makes_against_the_originals() {
         if !done.insert((document.len(), lengths.clone())) {
             continue;
         }
-        let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+        let mut catalog = definitions(rom);
         let started = std::time::Instant::now();
         let Ok(cut) = Definition::cut(&document, Some(&mut catalog)) else {
             eprintln!("physics: cut {name}: does not read");
@@ -3140,7 +3382,7 @@ fn groundtruth_state_fields() {
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         let Ok(truth) = parse(&text) else { continue };
-        if truth.states.is_empty() {
+        if truth.states.is_empty() && truth.changes.is_empty() {
             continue;
         }
         scenarios += 1;
@@ -3185,7 +3427,7 @@ fn groundtruth_air_states() {
             p
         };
         let doc = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
-        let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+        let mut catalog = definitions(rom);
         let plan = sw_core::blueprint::Blueprint::parse(&doc).unwrap();
         let layout = match sw_core::state::Layout::of(&doc, &plan, &mut catalog) {
             Ok(layout) => layout,

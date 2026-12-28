@@ -41,6 +41,7 @@ fn main() {
     files.push(root.join("src/compound.cpp"));
     files.push(root.join("src/mesh.cpp"));
     files.push(root.join("src/parallel.cpp"));
+    files.push(root.join("src/islands.cpp"));
     files.push(root.join("src/trees.cpp"));
     let mut build = cc::Build::new();
     build
@@ -71,6 +72,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/mesh.cpp");
     println!("cargo:rerun-if-changed=src/compound.h");
     println!("cargo:rerun-if-changed=src/parallel.cpp");
+    println!("cargo:rerun-if-changed=src/islands.cpp");
     println!("cargo:rerun-if-changed=src/trees.cpp");
     println!("cargo:rerun-if-changed=src/trees.h");
     println!("cargo:rerun-if-changed=vendor");

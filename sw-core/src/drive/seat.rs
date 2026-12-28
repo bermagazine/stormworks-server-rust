@@ -14,6 +14,8 @@
 
 use std::f32::consts::PI;
 
+use crate::chip::Composite;
+
 /// Bits of the first button word of the input block (`drive_chain.md`,
 /// 1.1; the client's `sub_1407593F0` sets them, `sub_1403F2780` reads
 /// them).
@@ -79,6 +81,14 @@ pub struct SeatInput {
     pub key_in: u64,
 }
 
+impl SeatInput {
+    /// Everything held is let go and the look is straight ahead, the trims
+    /// stay (v1.15.33 `sub_140446F30`; `analog` is `block+64`).
+    pub fn let_go(&mut self, analog: bool) {
+        *self = SeatInput { trim: self.trim, direct: analog, ..SeatInput::default() };
+    }
+}
+
 /// A trim's step in a tick of trim mode: both keys bring it back toward 0
 /// by at most 0.05, one key moves it by 0.005.
 fn trim_step(down: bool, up: bool, trim: f32) -> f32 {
@@ -101,8 +111,9 @@ fn wrapped(angle: f32) -> f32 {
 /// definition gives its first axis or its first hotkey a node
 /// ([`SeatParams::takes_input`]; `sub_1403F1D10`).
 ///
-/// `remote` is for a character whose handheld remote control is in use
-/// (`entity+0x2880 == entity`): the look is then not passed on.
+/// `remote` is for the seat in a character's handheld remote control
+/// (`entity+0x2880 == entity`, v1.15.33 `+10496`): the look is then not
+/// passed on.
 pub fn feed(block: &InputBlock, remote: bool, seat: &mut SeatInput) {
     let b = block.buttons[0];
     let held = |bit: u64| b & bit != 0;
@@ -192,6 +203,21 @@ impl Default for SeatParams {
 }
 
 impl SeatParams {
+    /// A seat as its definition makes it, before a builder sets anything:
+    /// the nodes of its on/off outputs are "occupied", the trigger and the
+    /// hotkeys, those of its numbers the two looks and the axes.
+    pub fn of(definition: &crate::definition::ComponentDefinition) -> SeatParams {
+        let count = |kind| definition.nodes.iter().filter(|n| n.is_output && n.kind == kind).count();
+        let (switches, numbers) = (count(0), count(1));
+        SeatParams {
+            hotkey_nodes: (1u64 << switches.saturating_sub(2).min(HOTKEYS)) - 1,
+            axis_node: numbers > 2,
+            trigger_node: switches > 1,
+            seated_node: switches > 0,
+            ..SeatParams::default()
+        }
+    }
+
     /// Whether a character's tick feeds this seat (`sub_1403F1D10`): only
     /// one whose "Axis 1" or "Hotkey 1" has a node. The passenger seats
     /// have neither.
@@ -226,6 +252,14 @@ impl SeatState {
     /// outputs and the two looks.
     pub fn composite(&self) -> u32 {
         (self.hotkeys & 0x3FFF_FFFF) as u32 | u32::from(self.trigger) << 30 | u32::from(self.seated) << 31
+    }
+
+    /// Its composite output: the switches, the eight outputs, the looks.
+    pub fn data(&self) -> Composite {
+        let mut data = Composite { bools: self.composite(), ..Composite::default() };
+        data.numbers[..8].copy_from_slice(&self.output);
+        data.numbers[8..10].copy_from_slice(&self.look);
+        data
     }
 
     /// The occupant gets up (`sub_14044A400`): nothing is held any more.

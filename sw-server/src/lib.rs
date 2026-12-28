@@ -10,7 +10,12 @@ pub mod character;
 #[cfg(test)]
 mod spawn_tests;
 #[cfg(test)]
+mod tick_bench;
+#[cfg(test)]
 mod original_addon_tests;
+#[cfg(test)]
+mod scene_tests;
+pub mod component_files;
 pub mod config;
 #[cfg(test)]
 mod drive_trace;
@@ -26,10 +31,13 @@ mod aircraft_files;
 mod flood_tests;
 #[cfg(test)]
 mod fluid_tests;
+#[cfg(test)]
+mod lab_tests;
 pub mod generate;
 pub mod handshake;
 pub mod http;
 pub mod log;
+mod mod_files;
 pub mod motion;
 pub mod physics;
 pub mod platform;

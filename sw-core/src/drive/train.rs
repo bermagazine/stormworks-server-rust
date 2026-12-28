@@ -61,7 +61,14 @@ pub struct Seat {
     pub numbers: u32,
     pub bools: u32,
     pub composite: u32,
+    /// Its fluid slot (`+4128`), where it has one, and the oxygen it has
+    /// taken from there for who sits in it (`+5680`).
+    pub pipe: u32,
+    pub air: crate::fluid::Volume,
 }
+
+/// How much a seat's own volume holds (`sub_1402ADC70`, `+5688`).
+pub const SEAT_AIR: f32 = 0.001;
 
 /// A motor or a generator (class 31): its throttle's place among the
 /// numbers, and its torque slot.
@@ -323,6 +330,38 @@ pub struct Joint {
     /// The bodies are to be roused for what the motor was last told.
     pub wake: bool,
     pub electric: u32,
+    /// Its fluid connection and its other half's, when it passes fluid
+    /// (`sub_14026B300`, v1.15.33 `sub_1402BFB90`).
+    pub pipe: Option<[u32; 2]>,
+}
+
+/// The pump in an oil rig's pump jack (class 7 with flag 0x4000,
+/// `sub_1402BFB90`): a volume of its own (`+928`) that has the more room
+/// the farther its slider is out, 10 at the end of it, and presses what
+/// is over that out of its fluid connection. The swivel it stands on
+/// fills it ([`Train::lift_oil`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Jack {
+    pub joint: u32,
+    /// Its fluid connection.
+    pub slot: u32,
+    /// -1 when the component is mirrored along y.
+    pub sign: f32,
+    /// `constraint_range_of_motion` and `pump_pressure`.
+    pub range: f32,
+    pub pressure: f32,
+    pub volume: crate::steam::Volume,
+    /// Where its slider is all this tick (`+1016`): as the joint's step C
+    /// of the last one saw it.
+    pub x: f32,
+}
+
+impl Jack {
+    /// How much it holds with its slider where it is.
+    fn room(&self) -> f32 {
+        let (low, high) = (-self.range * 0.5, self.range * 0.5);
+        crate::fluid::bounded((self.sign * self.x - low) / (high - low), 0.0, 1.0) * 10.0
+    }
 }
 
 /// A clutch, gearbox, torque meter or crank (class 33): its two torque
@@ -378,6 +417,8 @@ pub struct Train {
     pub rudders: Vec<Rudder>,
     pub gears: Vec<Gear>,
     pub joints: Vec<Joint>,
+    /// The pump jacks among them.
+    pub jacks: Vec<Jack>,
     pub rotors: Vec<Rotor>,
     pub gyros: Vec<Gyro>,
     pub jet_parts: Vec<JetPart>,
@@ -402,9 +443,6 @@ pub struct Train {
     /// The fluids: tanks, ports, valves, pumps, compartments
     /// (`crate::fluid::net`).
     pub fluids: crate::fluid::net::Fluids,
-    /// The joints' halves that pass fluid to their partners' connections:
-    /// own slot, partner's (`sub_14026B300`).
-    pub fluid_joints: Vec<[u32; 2]>,
     /// What the rope hooks' step C of the last tick passed along their
     /// ropes (`sub_1402C93B0`): own slot, partner's, opening.
     pub fluid_ropes: Vec<([u32; 2], f32)>,
@@ -665,13 +703,8 @@ impl Train {
             self.net.solve();
             self.power.begin();
             self.modular.begin();
-            // Fluid through the joints (class 7's vt+848, which
-            // `sub_1403CE920` calls for every component before the island
-            // solve `sub_1403DAC10`, 0x1403CE9FE..0x1403CEA2C): no head,
-            // open, both ways (0x14026B51F). What they ask is granted by
-            // this tick's solve.
-            for &[a, b] in &self.fluid_joints {
-                crate::fluid::between(&mut self.fluids.slots, &mut self.fluids.islands, a, b, 0.0, 1.0, false, crate::fluid::ALL);
+            for jack in &mut self.jacks {
+                jack.x = self.joints[jack.joint as usize].state.prev_rotation;
             }
             // Along the hooks' ropes, as their step C of the last tick
             // passed it (after that tick's solve, before this one's).
@@ -681,6 +714,19 @@ impl Train {
             self.fluids.begin();
         } else {
             self.fluid_ropes.clear();
+        }
+    }
+
+    /// A swivel gives the pump jack on it the oil that its well head has
+    /// drawn, as much as the jack has room for (`sub_1403B6400` case 4).
+    pub fn lift_oil(&mut self, jack: u32, drawn: &mut crate::steam::Volume) {
+        let Some(jack) = self.jacks.get_mut(jack as usize) else { return };
+        let oil = (jack.room() - jack.volume.total).min(drawn.vol[5]);
+        if oil > 0.0 {
+            jack.volume.vol[5] += oil;
+            drawn.vol[5] -= oil;
+            jack.volume.recount();
+            drawn.recount();
         }
     }
 
@@ -907,7 +953,7 @@ impl Train {
         let flooded = self.rules.vehicle_damage
             && place.is_some_and(|(frame, world)| {
                 let at = frame.point(frame.turn(self.jets[j.chain as usize].params[j.part as usize].mount.position));
-                world.water(at[0], at[2]) > at[1]
+                !world.dry(at) && world.water(at[0], at[2]) > at[1]
             });
         let mut input = PartInput {
             on: bools[j.on as usize],
@@ -920,9 +966,14 @@ impl Train {
             inside: j.inside,
             flooded,
             vehicle_damage: self.rules.vehicle_damage,
-            // The world's list of point sources an intake reads
-            // (`sub_140223330`) is not on this server: clear air.
-            smoke: 0.0,
+            // What the volcanoes smoke.
+            smoke: place.map_or(0.0, |(frame, world)| {
+                let part = &self.jets[j.chain as usize].params[j.part as usize];
+                if part.kind != crate::flight::attributes::JET_INTAKE {
+                    return 0.0;
+                }
+                world.sensing().smoke(frame.point(frame.turn(part.mount.position)))
+            }),
             // Filled from the exhaust buffer after its fluid exchange.
             held: 0.0,
             damaged: hurt(&self.damaged.jet_parts, index) != 0,
@@ -1008,7 +1059,8 @@ impl Train {
         let r = &mut self.rockets[index as usize];
         let frame = place.map_or(&NOWHERE, |(frame, _)| frame);
         let at = frame.point(frame.turn(r.position));
-        let height = place.map_or(f32::INFINITY, |(_, world)| (at[1] - world.water(at[0], at[2])) as f32);
+        // (Only the fins ask it, and only how wet they are.)
+        let height = place.filter(|(_, world)| r.fins.is_some() && !world.dry(at)).map_or(f32::INFINITY, |(_, world)| (at[1] - world.water(at[0], at[2])) as f32);
         let air = place.map_or([0.0; 3], |(frame, world)| wind(world, frame));
         let mut pushed: [Option<Push>; 3] = [None; 3];
         match &mut r.kind {
@@ -1067,12 +1119,46 @@ impl Train {
         self.add_pushes(body, pushed.into_iter().flatten());
     }
 
+    /// Fluid through a joint or a winch, no head, open, both ways: the step
+    /// B of the half that has the pipe, at its turn among the components
+    /// (class 7: `sub_14026B300`, vt+856, 0x14026B51F; v1.15.33
+    /// `sub_1402BFB90`, vt+840). What it asks for is granted by the next
+    /// tick's solve.
+    pub fn pass_fluid(&mut self, [a, b]: [u32; 2]) {
+        if self.ticked {
+            crate::fluid::between(&mut self.fluids.slots, &mut self.fluids.islands, a, b, 0.0, 1.0, false, crate::fluid::ALL);
+        }
+    }
+
+    /// The step B of a joint with a pump (`sub_1402BFB90`): what its volume
+    /// holds over its room goes into its pipe. More goes than is over
+    /// (up to 1.7 times it): the swivel under it, which has the same room
+    /// to look at, fills that up only if its turn comes later.
+    fn press_jack(&mut self, joint: u32) {
+        use crate::steam::Pipes;
+        for jack in self.jacks.iter_mut().filter(|j| j.joint == joint) {
+            let mut pipes = crate::fluid::net::SteamPipes::new(&mut self.fluids);
+            if !pipes.joined(jack.slot) {
+                continue;
+            }
+            let room = jack.room();
+            jack.volume.cap = room;
+            let over = crate::fluid::bounded(jack.volume.total - room, 0.0, 1.0);
+            pipes.to_volume(jack.slot, &mut jack.volume, jack.pressure, over, false, true, crate::fluid::ALL);
+        }
+    }
+
     /// A joint's tick (`sub_14026B540`): what its motor is to be told,
-    /// from its inputs and where it is, and what its output gives.
+    /// from its inputs and where it is, and what its output gives; before
+    /// it the fluid it passes or pumps.
     pub fn joint(&mut self, index: u32, bools: &[bool], numbers: &mut [f32]) {
         if !self.ticked {
             return;
         }
+        if let Some(pipe) = self.joints[index as usize].pipe {
+            self.pass_fluid(pipe);
+        }
+        self.press_jack(index);
         let j = &mut self.joints[index as usize];
         let [down, up] = j.bools.map(|b| bools[b as usize]);
         let tick = joint::tick(&j.params, &mut j.state, numbers[j.input as usize], down, up, self.power.level(j.electric));
@@ -1097,6 +1183,7 @@ impl Train {
         // Only an undamaged seat works its axes (vt+856 `sub_140259FE0`).
         if hurt(&self.damaged.seats, index) == 0 {
             seat::tick(&s.params, &mut s.state, s.occupied);
+            self.fluids.breathe_in(s.pipe, &mut s.air);
         }
         let (n, b) = (s.numbers as usize, s.bools as usize);
         numbers[n..n + 2].copy_from_slice(&s.state.look);
@@ -1182,9 +1269,8 @@ impl Train {
                 }
             }
             // A solar panel: the sun of the world's clock (the fraction of
-            // the day, 0x140313C46), the weather at the body's origin
-            // `a5+15` - the centre of mass the frame's `centre` is
-            // (0x140313D2C) - and the planets' shadow at the part
+            // the day, 0x140313C46), the weather at the body's centre of mass
+            // (`a5+15`, 0x140313D2C) and the planets' shadow at the part
             // (`sub_1401D66A0`, `sub_1401D6BF0`, 0x140313C7A..0x140313CC0).
             5 => {
                 if c.damaged {
@@ -1194,7 +1280,7 @@ impl Train {
                 let frame = place.map_or(&NOWHERE, |(frame, _)| frame);
                 let clock = world.clock();
                 let day = clock.time_of_day as f32 / clock.day_ticks.max(1) as f32;
-                let at = frame.centre;
+                let at = frame.point(frame.mass_point());
                 let weather = crate::logic::sensor::weather(world.weather_here(at[0], at[2]), at[1]);
                 let sun = power::sun(day);
                 let shade = power::shade(frame.point(frame.turn(c.position)), sun);
@@ -1338,7 +1424,9 @@ impl Train {
         let (pushed, keel, in_air) = match place {
             Some((frame, world)) => {
                 let at = rudder::place(&r.params, frame);
-                let height = (at[1] - world.water(at[0], at[2])) as f32;
+                // Of the height only how wet the plate is matters, and a
+                // vehicle may have thousands of them.
+                let height = if world.dry(at) { f32::INFINITY } else { (at[1] - world.water(at[0], at[2])) as f32 };
                 let pushed = rudder::tick(&r.params, &mut r.state, input, damaged, frame, height, r.inside, &mut Tap { grid: &mut self.power, slot: r.electric });
                 // A keel's weight and couple, in the same tick.
                 let keel = rudder::keel(&r.params, &mut r.state, frame, height, r.inside);

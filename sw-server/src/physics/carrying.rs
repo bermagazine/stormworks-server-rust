@@ -151,6 +151,15 @@ impl Physics {
         }
     }
 
+    /// A creature's mouth holds an object, or no more.
+    pub(super) fn hold_object(&mut self, object: u32) {
+        self.carrying.held.push(object);
+    }
+
+    pub(super) fn release_object(&mut self, object: u32) {
+        self.carrying.held.retain(|o| *o != object);
+    }
+
     /// Whether a hand holds the object (`movable+889`): it is not told by
     /// event 80 then (`sub_14053D7D0`).
     pub(crate) fn object_is_held(&self, object: u32) -> bool {
@@ -174,8 +183,17 @@ impl Physics {
         lost
     }
 
+    /// The characters that carry an object.
+    pub(super) fn object_carriers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.carrying.list.iter().filter(|c| c.object.is_some()).map(|c| c.character)
+    }
+
+    /// Whether an object keeps the character's hands (`+652 == 3`).
+    pub(super) fn pulls(&self, character: u32) -> bool {
+        self.carrying.list.iter().any(|c| c.character == character && c.pulled && c.object.is_some())
+    }
+
     /// What the character carries.
-    #[cfg(test)]
     pub(crate) fn carried_by(&self, character: u32) -> Option<u32> {
         self.carrying.list.iter().find(|c| c.character == character)?.object.map(|o| o.0)
     }
@@ -243,7 +261,7 @@ impl Physics {
             c.charge = if c.throwing { c.charge.saturating_add(1) } else { 0 };
             if body.seated {
                 c.pulled = false;
-            } else if c.object.is_some() || c.hands.iter().any(Option::is_some) {
+            } else if !body.taken && (c.object.is_some() || c.hands.iter().any(Option::is_some)) {
                 c.grip.turn(body.buttons);
             }
             let c = c.clone();
@@ -338,7 +356,7 @@ mod tests {
     #[test]
     fn a_throw_is_charged_in_a_seat_too() {
         let mut physics = Physics::new(None, Vec::new());
-        let mut live = Live { id: 7, position: [0.0, 50.0, 0.0], male: true, look: [0.0; 2], seated: false, dead: false, keys: Keys::default() };
+        let mut live = Live { id: 7, position: [0.0, 50.0, 0.0], male: true, look: [0.0; 2], seated: false, dead: false, keys: Keys::default(), outfit: 0, npc: false };
         physics.keep_characters(&[live]);
         let mut at = [0.0; 16];
         (0..4).for_each(|i| at[i * 5] = 1.0);

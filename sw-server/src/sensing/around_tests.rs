@@ -141,6 +141,22 @@ fn radars_see_people_on_foot() {
         } else {
             assert!((seen[0][0] - 5.041).abs() < 0.002 && (seen[0][1] - 4.96).abs() < 0.01, "{seen:?}");
         }
+        // An NPC, whose bodies the server moves, weighs what they do.
+        physics.stand_npc(2, at);
+        let seen = look(&mut physics, &mut vehicles);
+        if own.is_some() {
+            assert_eq!(seen.len(), 3, "{seen:?}");
+        } else {
+            assert!((seen[0][0] - 5.041).abs() < 0.002 && (seen[0][1] - 4.96).abs() < 0.01, "{seen:?}");
+        }
+        let heights = |physics: &mut Physics| physics.board_mut().targets.iter().filter(|t| t.vehicle == 0).map(|t| t.centre[1]).collect::<Vec<_>>();
+        let stood = heights(&mut physics);
+        for tick in 100..110 {
+            physics.step(&mut vehicles, tick);
+        }
+        look(&mut physics, &mut vehicles);
+        let fell = heights(&mut physics);
+        assert!(stood.len() == 3 && stood.iter().zip(&fell).all(|(a, b)| a - b > 0.05), "{stood:?} {fell:?}");
         physics.put_person(1, at, false);
         if own.is_some() {
             let mut beside = vehicle(&mut catalog, 2, [0.9, 520.25, 6.2], false, "");
@@ -241,6 +257,59 @@ fn a_player_sensor_counts_the_people_of_its_room() {
     };
     assert_eq!(counts(&mut physics, [5.0, 5.0, 5.0], 1), [1.0, 0.0], "in the room");
     assert_eq!(counts(&mut physics, [-6.0, 5.0, 5.0], 2), [0.0, 1.0], "outside");
+}
+
+/// An NPC is pushed as its body is, from where it is (`sub_1400F7C60`,
+/// `sub_14049E9D0`); a player's capsule stays with its client.
+#[test]
+fn a_blow_moves_an_npc_and_no_player() {
+    for npc in [true, false] {
+        let mut physics = Physics::new(None, Vec::new());
+        if !physics.is_bullet() {
+            return;
+        }
+        let from = [0.0, 501.0, 0.0];
+        if npc {
+            physics.stand_npc(1, from);
+        } else {
+            physics.stand(1, from);
+        }
+        for tick in 0..20 {
+            physics.step(&mut [], tick);
+        }
+        let at = physics.character_at(1, true).unwrap();
+        assert_eq!((at.mass, at.capsule[1] < from[1] - 0.2), (12.5, npc));
+        // 1500 N for a tick on 12.5 kg with the other two bodies' 37.5 on it:
+        // half a metre a second.
+        physics.push_character(1, [1500.0, 0.0, 0.0], at.capsule);
+        for tick in 20..25 {
+            physics.step(&mut [], tick);
+        }
+        let moved = physics.character_at(1, true).unwrap().capsule[0];
+        assert!(if npc { (moved - 0.5 * 5.0 / 60.0).abs() < 0.01 } else { moved == 0.0 }, "{npc}: {moved}");
+    }
+}
+
+/// `sensor_type` (`+2152`): 0 counts everybody, 1 the players, 2 the NPCs
+/// (0x140630780, `character+648`).
+#[test]
+fn a_player_sensor_tells_players_from_npcs() {
+    let mut catalog = signal_catalog();
+    insert(&mut catalog, "player_sensor", 16, 47, vec![node(true, 1), node(true, 0)], |_| {});
+    let sensor = |x: i32, kind: i32| format!("<c d=\"player_sensor\"><o r=\"{UP}\" sensor_mode=\"0\" sensor_type=\"{kind}\"><vp x=\"{x}\" y=\"1\" z=\"0\"/></o></c>");
+    let mut vehicles = vec![vehicle(&mut catalog, 1, [0.0, 500.0, 0.0], true, &(sensor(-1, 0) + &sensor(0, 1) + &sensor(1, 2)))];
+    let sensors: Vec<_> = vehicles[0].logic.as_ref().unwrap().gates().iter().filter(|g| g.gate_type == 47).copied().collect();
+    let mut physics = Physics::new(None, Vec::new());
+    assert!(physics.add(&mut vehicles[0]));
+    let mut counts = |physics: &mut Physics, tick: u32| {
+        physics.tick_logic(&mut vehicles, tick);
+        let logic = vehicles[0].logic.as_ref().unwrap();
+        [0, 1, 2].map(|k| logic.number(sensors[k].numbers + 3))
+    };
+    physics.stand(1, [0.0, 501.0, 0.5]);
+    assert_eq!(counts(&mut physics, 1), [1.0, 1.0, 0.0]);
+    physics.stand_npc(2, [0.0, 501.0, 0.5]);
+    assert_eq!(counts(&mut physics, 2), [1.0, 0.0, 1.0]);
 }
 
 /// Beside a damaged fuel rod a radiation detector reads what the rod loses in

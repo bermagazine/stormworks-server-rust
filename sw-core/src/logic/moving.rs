@@ -136,6 +136,9 @@ pub struct Winch {
     pub down: u32,
     pub output: u32,
     pub electric: u32,
+    /// Its fluid connection and its hook's, when both are there: it passes
+    /// fluid between them (`sub_1402F6530`).
+    pub pipe: Option<[u32; 2]>,
 }
 
 /// A ski (class 40, [`crate::drive::ski`]): its "Steering" input, the body
@@ -292,6 +295,14 @@ impl Moving {
         self.discs.is_empty() && self.doors.is_empty() && self.winches.is_empty() && self.skis.is_empty() && self.plates.is_empty()
     }
 
+    /// The fluid connections a winch passes fluid between.
+    pub fn winch_pipe(&self, which: Which) -> Option<[u32; 2]> {
+        match which {
+            Which::Winch(i) => self.winches[i as usize].pipe,
+            _ => None,
+        }
+    }
+
     /// Takes a pressure plate in (`Logic::of`, for a class-16 component of
     /// `logic_gate_type` 58).
     pub fn add_plate(&mut self, plate: Plate) {
@@ -347,6 +358,7 @@ impl Moving {
                     down: places[1],
                     output: places[2],
                     electric: wire,
+                    pipe: None,
                 });
                 Some(Which::Winch(self.winches.len() as u32 - 1))
             }

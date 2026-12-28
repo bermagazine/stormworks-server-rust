@@ -10,6 +10,10 @@ use crate::replay::Replay;
 use crate::session::{Outgoing, Sessions};
 use crate::world::World;
 
+/// Bytes waiting for a client below which it is given more of the mods'
+/// files: a connection with 256 MB waiting is closed, as in the original.
+const MODS_AHEAD: usize = 4 << 20;
+
 pub struct Server<L: Link, V: TicketVerifier> {
     pub config: ServerConfig,
     link: L,
@@ -32,6 +36,10 @@ pub struct Server<L: Link, V: TicketVerifier> {
     /// to the thread that writes them, and that thread.
     lists_changed: bool,
     lists_writer: Option<std::thread::JoinHandle<Result<(), String>>>,
+    /// The mods of the configuration, and the clients that are being sent
+    /// their files.
+    mods: Vec<crate::mod_files::Mod>,
+    downloads: Vec<(u16, std::sync::mpsc::Receiver<Vec<u8>>)>,
 }
 
 /// Puts the lists of `config` into the configuration's file, leaving the
@@ -53,7 +61,9 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
         sessions.no_respawning = !config.respawning;
         sessions.space_dlc = config.dlc_space;
         sessions.arid_dlc = config.dlc_arid;
+        sessions.patient = true;
         sessions.weapon_dlc_enabled = config.dlc_weapons;
+        sessions.component_mods = config.component_mods;
         Server {
             config,
             link,
@@ -69,7 +79,42 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
             config_file: None,
             lists_changed: false,
             lists_writer: None,
+            mods: Vec::new(),
+            downloads: Vec::new(),
         }
+    }
+
+    /// Where the configuration's mods are: each path taken from
+    /// `server_dir`. Without this clients are sent none of their files.
+    pub fn set_mods(&mut self, server_dir: &std::path::Path) {
+        self.mods = self.config.mods.iter().map(|path| (server_dir.join(path), path.clone())).collect();
+    }
+
+    /// Sends the mods' files to the clients that asked for them
+    /// ([`crate::mod_files`]).
+    fn send_mod_files(&mut self) {
+        for peer_id in self.sessions.take_mod_requests() {
+            self.downloads.retain(|d| d.0 != peer_id);
+            match crate::mod_files::start(self.mods.clone()) {
+                Ok(from) => self.downloads.push((peer_id, from)),
+                Err(e) => {
+                    self.log.push(Entry::new(Level::Error, format!("peer {peer_id}: no thread to read the mods' files on: {e}")));
+                    self.host.send(peer_id, sw_net::CHANNEL_BULK, crate::mod_files::complete());
+                }
+            }
+        }
+        let host = &mut self.host;
+        self.downloads.retain(|(peer_id, from)| loop {
+            match host.queued_bytes(*peer_id) {
+                None => return false,
+                Some(waiting) if waiting >= MODS_AHEAD => return true,
+                Some(_) => {}
+            }
+            match from.try_recv() {
+                Ok(packet) => drop(host.send(*peer_id, sw_net::CHANNEL_BULK, packet)),
+                Err(e) => return e == std::sync::mpsc::TryRecvError::Empty,
+            }
+        });
     }
 
     pub fn sessions(&self) -> &Sessions {
@@ -222,8 +267,8 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
 
     /// Adds a player that is not a client to the world, for tests with one
     /// game. Does nothing without a world.
-    pub fn add_ghost(&mut self) {
-        self.sessions.add_ghost();
+    pub fn add_ghost(&mut self, around: Option<[f64; 3]>) {
+        self.sessions.add_ghost(around);
     }
 
     /// Writes what clients send to `recorder`. See [`crate::record`].
@@ -326,6 +371,7 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
         let out = self.sessions.end_tick();
         self.log.extend(self.sessions.take_log());
         self.deliver(out);
+        self.send_mod_files();
         // What admins' commands and the addons' admin functions did: the
         // configuration's lists changed, in its file too (`sub_1401C06F0`,
         // 1.15.33), and the peers kicked disconnected.
@@ -546,6 +592,55 @@ mod tests {
         s.finish_access_lists();
         assert_eq!(log_lines(&mut s).len(), 1, "no writing past what is in the way");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A client of a server with mods is told so and gets their files, each
+    /// once and in the list's order, while it loads (v1.15.33
+    /// `sub_1406EB230` cases 1 and 15).
+    #[test]
+    fn a_client_downloads_the_mods_files_once() {
+        let root = std::env::temp_dir().join(format!("sw-mod-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let long: Vec<u8> = (0..3_000_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for (at, data) in [("a/mod.xml", &b"<mod/>"[..]), ("a/data/tiles/t.xml", b"<definition/>"), ("a/empty.txt", b""), ("a/notes.md", b"no"), ("b/x.mesh", &long)] {
+            let path = root.join(at);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        let (mut s, _) = server();
+        s.config.mods = vec!["a".into(), "gone".into(), "b".into()];
+        s.set_mods(&root);
+        s.link_mut().deliver(ALICE, CONTROL_CHANNEL, &[control::CONNECT]);
+        s.tick(0);
+        let ask = Message::RequestModFileDownload { index: 0, flag_14: false };
+        s.link_mut().deliver_buffer(ALICE, 0, &handshake_packet("v1.15.33"));
+        send(&mut s, ALICE, &[ask.clone(), ask.clone()]);
+        let mut got = Vec::new();
+        for n in 1..500 {
+            s.tick(n * 16);
+            got.extend(received(&mut s, ALICE).1);
+            if got.contains(&Message::DownloadsComplete) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Message::ServerHandshake(reply) = &got[0] else { panic!("{:?}", got[0]) };
+        assert!(reply.has_mods);
+        let files: Vec<(&str, &str, Vec<u8>)> = got
+            .iter()
+            .filter_map(|m| if let Message::ModFileDownload(f) = m { Some(f) } else { None })
+            .map(|f| (std::str::from_utf8(&f.name).unwrap(), std::str::from_utf8(&f.str_20).unwrap(), sw_proto::pack::unpack(&f.data).unwrap()))
+            .collect();
+        assert_eq!(files.iter().map(|f| (f.0, f.1, f.2.len())).collect::<Vec<_>>(), [("0", "/data/tiles/t.xml", 13), ("0", "/mod.xml", 6), ("2", "/x.mesh", 3_000_000)]);
+        assert!(files[2].2 == long && files[1].2 == b"<mod/>");
+        assert_eq!(got.last(), Some(&Message::DownloadsComplete));
+        send(&mut s, ALICE, &[ask]);
+        for n in 500..510 {
+            s.tick(n * 16);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!received(&mut s, ALICE).1.iter().any(|m| matches!(m, Message::ModFileDownload(_) | Message::DownloadsComplete)));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

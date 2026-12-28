@@ -48,11 +48,11 @@
 //! Damage: a damaged connector neither attracts nor sends its release
 //! (`sub_1402E6C20`: `comp+8 != 0`).
 //!
-//! Not worked out: video. The original copies the 544-byte video value of
-//! a connected end's "Video Data Send" (`+1040`) into its partner's
-//! "Video Data Receive" (`+1608`, `sub_1401FE940`), but this server
-//! carries no video values at all (no video slot, link or chip value), and
-//! no state record or event of the original's server holds them.
+//! Not here: video. The original copies the 544-byte video value of a
+//! connected end's "Video Data Send" (`+1040`) into its partner's "Video
+//! Data Receive" (`+1608`, `sub_1401FE940`); this server carries no video
+//! values, and no state record or event of the original's holds them. Whose
+//! scripts draw a picture is found by its way ([`super::screens`]).
 
 use crate::blueprint::ComponentPlan;
 use crate::chip::Composite;
@@ -402,6 +402,11 @@ impl Connector {
         }
     }
 
+    /// Whether its tick launches what it holds: a hardpoint body told to.
+    fn launches(&self, bools: &[bool]) -> bool {
+        self.kind == types::HARDPOINT_BODY && bools[self.slots.input_bool as usize]
+    }
+
     /// Step B (`sub_1402E6C20`), less what the world does with the
     /// partner. `power` is its electric slot's level
     /// ([`crate::drive::power::Grid::held_level`]: 1 under infinite
@@ -412,7 +417,7 @@ impl Connector {
     pub fn tick(&mut self, bools: &mut [bool], power: f32, damaged: bool) -> bool {
         let before = (self.is_attracting, self.cooldown, bools[self.slots.connected as usize], self.held.to_bits());
         let mut a = bools[self.slots.on_off as usize];
-        self.launching = self.kind == types::HARDPOINT_BODY && bools[self.slots.input_bool as usize];
+        self.launching = self.launches(bools);
         if self.launching {
             a = true;
         }
@@ -806,6 +811,13 @@ impl Logic {
         if let Some(c) = self.connectors.get_mut(connector as usize).filter(|c| c.kind == types::HARDPOINT_ATTACHMENT) {
             c.is_launch = true;
         }
+    }
+
+    /// Whether a connector's next tick launches what it holds: its input
+    /// has what the links brought at the last tick's end, and nothing
+    /// changes it before that tick.
+    pub fn connector_launches(&self, connector: u32) -> bool {
+        self.connectors.get(connector as usize).is_some_and(|c| c.launches(&self.bools))
     }
 
     /// The world says whether a connector is connected. A new connection

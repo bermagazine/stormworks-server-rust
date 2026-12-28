@@ -24,6 +24,28 @@ pub type Fixed = BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 /// `std::collections::HashMap` with the fixed hasher.
 pub type HashMap<K, V> = std::collections::HashMap<K, V, Fixed>;
 
+/// Things by an id of the game's: looked up many times a tick.
+pub type IdMap<V> = std::collections::HashMap<u32, V, BuildHasherDefault<Id>>;
+
+/// A hasher for ids, which are numbers already.
+#[derive(Default)]
+pub struct Id(u64);
+
+impl std::hash::Hasher for Id {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u32(u32::from(*byte));
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        let mixed = (u64::from(value) ^ self.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
 /// `std::collections::HashSet` with the fixed hasher.
 pub type HashSet<K> = std::collections::HashSet<K, Fixed>;
 

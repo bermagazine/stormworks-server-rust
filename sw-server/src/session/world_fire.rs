@@ -32,32 +32,11 @@ fn fire_object(o: &Object) -> FireObject {
 }
 
 impl Sessions {
-    /// The streamer's pass for the fire objects (`sub_1404DFCE0`,
-    /// `vehicle_streamer.md` 2): one not loaded is loaded within 1900 m
-    /// of a player with a character or a loaded keep-active vehicle
-    /// (`sub_1404E9CE0`), and makes its record then (`sub_140446830` ->
-    /// `sub_140441F10`); a loaded one is let go - its record with it -
-    /// unless within 2100 m or 1.1 times the square it was loaded at, and
-    /// within 2500 m. The original streams every object so; only the
-    /// fires' records matter here (the other objects are always there).
-    pub(super) fn stream_fire_objects(&mut self, viewers: &[crate::streamer::Viewer], records: &[crate::streamer::Record]) {
-        use crate::streamer::{nearest, FAR, KEEP, LOAD};
-        for o in self.loose.iter().filter(|o| o.kind() == FIRE) {
-            let d2 = nearest([o.transform[12], o.transform[13], o.transform[14]], viewers, records);
-            match self.world_fires.of_object(o.id).map(|f| f.load_d2) {
-                None if d2 < LOAD * LOAD => {
-                    let mut fire = Fire::of_object(&fire_object(o));
-                    fire.load_d2 = d2;
-                    self.world_fires.fires.push(fire);
-                }
-                Some(at) => {
-                    let keep = (d2 <= KEEP * KEEP || f64::from(d2) <= (f64::from(at) * 1.1) as f32 as f64) && d2 <= FAR * FAR;
-                    if !keep {
-                        self.world_fires.remove_object(o.id);
-                    }
-                }
-                None => {}
-            }
+    /// A fire object just loaded makes its record in the fire manager
+    /// (`sub_14049A440` -> `sub_140495A90`); let go, it loses it.
+    pub(super) fn fire_loaded(&mut self, object: &Object) {
+        if object.kind() == FIRE && self.world_fires.of_object(object.id).is_none() {
+            self.world_fires.fires.push(Fire::of_object(&fire_object(object)));
         }
     }
 
@@ -96,8 +75,9 @@ impl Sessions {
             for f in fires.fires.iter_mut().filter(|f| f.parent != 0) {
                 if let Some(v) = world.spawned().iter().find(|v| v.id == f.parent) {
                     let local = [f.local[12], f.local[13], f.local[14]].map(f64::from);
-                    let turned = crate::vehicle::rotate(v.transform.rot, local);
-                    f.position = [0, 1, 2].map(|k| v.transform.pos[k] + turned[k]);
+                    let at = v.frame();
+                    let turned = crate::vehicle::rotate(at.rot, local);
+                    f.position = [0, 1, 2].map(|k| at.pos[k] + turned[k]);
                 }
             }
         }
@@ -132,10 +112,12 @@ impl Sessions {
         object.is_explosion_detonated = false;
         if parent != 0 {
             if let Some(v) = self.world.as_ref().and_then(|w| w.records().find(|v| v.id == parent)) {
-                object.parent_relative_transform = relative(&v.transform, &at);
+                object.parent_relative_transform = relative(&v.frame(), &at);
             }
         }
-        self.add_loose(object);
+        // Into the tree of those not loaded (`sub_1405F92D0` of v1.15.33): the
+        // next pass loads it.
+        self.add_away(object);
         Some(id)
     }
 
@@ -147,15 +129,18 @@ impl Sessions {
     /// 82 `set_fire_lit` to everybody. Nothing for an id that is no
     /// object.
     pub(crate) fn set_fire_data(&mut self, id: i32, lit: bool, explode: bool) {
-        let Some(o) = self.loose.iter_mut().find(|o| o.id == id) else { return };
-        if let Some(f) = self.world_fires.of_object_mut(id) {
-            f.set_lit(lit);
-        }
+        // Any object, loaded or not (`sub_140600E70` of v1.15.33 looks in
+        // the whole ring).
+        let Some(o) = self.object_mut(id as u32) else { return };
         o.is_fire_lit = lit;
-        if explode && !o.is_explosion {
+        let made_explosive = explode && !o.is_explosion;
+        if made_explosive {
             o.fire_magnitude = 0.0;
             o.is_explosion = true;
-            if let Some(f) = self.world_fires.of_object_mut(id) {
+        }
+        if let Some(f) = self.world_fires.of_object_mut(id) {
+            f.set_lit(lit);
+            if made_explosive {
                 f.magnitude = 0.0;
             }
         }
@@ -164,11 +149,11 @@ impl Sessions {
         self.tell_everyone_item(&PoolItem { type_id: 82, body });
     }
 
-    /// `server.getFireData` (the host's vt+416, `sub_1405ACB50`): whether
-    /// the object burns - its record's magnitude above 0, else its own
-    /// lit - and whether there is such an object.
+    /// `server.getFireData` (the host's vt+416, `sub_1406010B0`): whether
+    /// the object, of any kind and loaded or not, burns - its record's
+    /// magnitude above 0, else its own lit - and whether there is one.
     pub(crate) fn fire_data(&self, id: i32) -> Option<bool> {
-        let o = self.loose.iter().find(|o| o.id == id)?;
+        let o = self.object_ref(id as u32)?;
         Some(self.world_fires.of_object(id).map_or(o.is_fire_lit, Fire::burns))
     }
 }

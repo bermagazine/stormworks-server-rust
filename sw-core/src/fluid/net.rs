@@ -648,6 +648,27 @@ fn take_tile_fuel(stock: &mut f32, requested: f32) -> (f32, bool) {
     (amount, insufficient)
 }
 
+/// The outside at a place where the water stands at `water`
+/// (`sub_14027A370`): the weather's temperatures, the radiation, the oil on
+/// the sea.
+fn outside_at(world: &dyn crate::logic::sensor::Sensing, at: [f64; 3], water: f64) -> Volume {
+    let field = world.weather_field(at[0], at[2]);
+    let spilt = if water <= at[1] { 0.0 } else { world.oil_spill(at) };
+    let mut w = outside(at[1], water, air_temperature(field, at[1]), sea_temperature(field, at[1]), spilt);
+    w.rad = world.radiation(at);
+    w
+}
+
+/// The oil, diesel and jet fuel of what went out of a pipe are oil on the
+/// sea, on land too; what came in is taken from it (`sub_1403561D0`,
+/// types 3 and 11 outside a compartment).
+fn spill(world: &dyn crate::logic::sensor::Sensing, at: [f64; 3], went: &Volume) {
+    let oil = (went.vol[super::DIESEL] + went.vol[super::OIL]) + went.vol[super::JET_FUEL];
+    if oil != 0.0 {
+        world.spill_oil(at, oil);
+    }
+}
+
 impl Fluids {
     /// Returns diesel and jet fuel held by a vehicle to its tile warehouse
     /// (`sub_1405FD1D0`, run only without `infinite_money`): of every hull
@@ -936,6 +957,11 @@ impl Fluids {
             }
         }
         at
+    }
+
+    /// The connections of a component: the first and how many follow it.
+    pub fn connections(&self, body: usize, component: usize) -> std::ops::Range<u32> {
+        self.first_slot.get(&(body as u32, component as u32)).map_or(0..0, |&(first, count)| first..first + count)
     }
 
     /// A tank's contents and its `fluid_type` attribute (`comp+1416`), for
@@ -1526,6 +1552,20 @@ impl Fluids {
         moved
     }
 
+    /// A seat's own volume filled with the oxygen of the network its slot
+    /// is on (`sub_1402AE500`), nothing given back.
+    pub(crate) fn breathe_in(&mut self, slot: u32, air: &mut Volume) {
+        let Some(slot) = self.slots.get_mut(slot as usize) else { return };
+        let Some(island) = self.islands.get_mut(slot.island as usize) else { return };
+        let moved = super::to_volume(slot, island, air, -10.0, 1.0, true, false, 1 << OXYGEN);
+        self.moved += moved.vol[OXYGEN].abs();
+    }
+
+    /// Whether a pipe of it ends outside, a port or a water jet.
+    pub fn opens_outside(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p.kind, Kind::Port { .. } | Kind::WaterJet { .. }))
+    }
+
     /// The liquid a hose lets out at its end (v1.15.33 `sub_14063F630`,
     /// `sub_140254750(slot, outside, 0, 1, one way, all)`): out of the
     /// island of the slot `mine` into `outside`. What went; asked again
@@ -1616,14 +1656,8 @@ impl Fluids {
         // the air above at the air's (`sub_1401D8090(.., 1)`, 0x140227236),
         // with the radiation there (`sub_140224B00`, 0x1402272E6).
         let outside_here = || match (here, place) {
-            (Some((at, water)), Some((_, world))) => {
-                let world = world.sensing();
-                let field = world.weather_field(at[0], at[2]);
-                let mut w = outside(at[1], water, air_temperature(field, at[1]), sea_temperature(field, at[1]));
-                w.rad = world.radiation(at);
-                w
-            }
-            _ => outside(0.0, f64::NEG_INFINITY, 20.0, 20.0),
+            (Some((at, water)), Some((_, world))) => outside_at(world.sensing(), at, water),
+            _ => outside(0.0, f64::NEG_INFINITY, 20.0, 20.0, 0.0),
         };
         // The temperature around a tank or radiator when it is looked at
         // (`sub_140224EA0(.., 1, comp+1200)`): its compartment's (`C+116`,
@@ -2068,18 +2102,31 @@ impl Fluids {
                         let head = super::bounded(head, -10.0, 10.0);
                         // A whistle keeps its input as `comp+1208` and blows
                         // while it is set, 0.2 open, nothing back
-                        // (0x140302A80..0x140302AB9). UNVERIFIED (left out):
-                        // the opening of a port in smoke or fire
-                        // (`sub_140223330`, none in this server: 1), the oil
-                        // a port lets into the sea (`sub_140225890`).
+                        // (0x140302A80..0x140302AB9). A port in a
+                        // volcano's smoke is nearly shut
+                        // (`sub_14027A370`, `sub_140276580`).
                         if *kind == WHISTLE {
                             *activate = input;
                         }
                         if *kind != WHISTLE || *activate {
-                            let (opening, no_back) = if *kind == WHISTLE { (0.2, true) } else { (1.0, false) };
+                            let (opening, no_back) = if *kind == WHISTLE {
+                                (0.2, true)
+                            } else {
+                                let smoke = match (here, place) {
+                                    (Some((at, water)), Some((_, world))) if compartment.is_none() && !(water > at[1]) => world.sensing().smoke(at),
+                                    _ => 0.0,
+                                };
+                                ((1.0 - smoke).max(0.01), false)
+                            };
                             let rec = match compartment {
                                 Some(c) => to_volume(slot, island, &mut c.v, head, opening, no_back, false, ALL),
-                                None => to_volume(slot, island, &mut outside_here(), head, opening, no_back, false, ALL),
+                                None => {
+                                    let rec = to_volume(slot, island, &mut outside_here(), head, opening, no_back, false, ALL);
+                                    if let (Some((at, _)), Some((_, world))) = (here, place) {
+                                        spill(world.sensing(), at, &rec);
+                                    }
+                                    rec
+                                }
                             };
                             flow += moved(&rec);
                         }
@@ -2133,12 +2180,7 @@ impl Fluids {
                                 let outside = match (place, *mouth) {
                                     (Some((frame, world)), Some(mouth)) => {
                                         let at = frame.point(frame.turn(mouth));
-                                        let water = world.water(at[0], at[2]);
-                                        let sensing = world.sensing();
-                                        let field = sensing.weather_field(at[0], at[2]);
-                                        let mut volume = outside(at[1], water, air_temperature(field, at[1]), sea_temperature(field, at[1]));
-                                        volume.rad = sensing.radiation(at);
-                                        Some(volume)
+                                        Some(outside_at(world.sensing(), at, world.water(at[0], at[2])))
                                     }
                                     (None, _) => Some(outside_here()),
                                     _ => None,
@@ -2259,18 +2301,17 @@ impl Fluids {
                             let outside = match (place, *intake) {
                                 (Some((frame, world)), Some(intake)) => {
                                     let at = waterjet_world_point(frame, intake);
-                                    let water = world.water(at[0], at[2]);
-                                    let sensing = world.sensing();
-                                    let field = sensing.weather_field(at[0], at[2]);
-                                    let mut volume = outside(at[1], water, air_temperature(field, at[1]), sea_temperature(field, at[1]));
-                                    volume.rad = sensing.radiation(at);
-                                    Some(volume)
+                                    Some(outside_at(world.sensing(), at, world.water(at[0], at[2])))
                                 }
                                 (None, _) => Some(outside_here()),
                                 _ => None,
                             };
                             let rec = if let Some(mut outside) = outside {
-                                to_volume(slot, island, &mut outside, -10.0 * opening, opening, false, false, ALL)
+                                let rec = to_volume(slot, island, &mut outside, -10.0 * opening, opening, false, false, ALL);
+                                if let (Some((frame, world)), Some(intake)) = (place, *intake) {
+                                    spill(world.sensing(), waterjet_world_point(frame, intake), &rec);
+                                }
+                                rec
                             } else {
                                 Volume::default()
                             };

@@ -99,6 +99,18 @@ pub(super) fn compound(children: &[(Pose, SharedShape)], cores: &[([f64; 3], f64
 /// number).
 const GROUND: u64 = 0;
 const GROUND_OBJECT: u64 = 1 << 62;
+/// The groups of a land animal's bodies (`sub_14046E230`).
+const CREATURE_GROUP: i32 = 2368;
+const CREATURE_MASK: i32 = 223;
+const CREATURE_GHOST_GROUP: i32 = 576;
+
+/// A capsule along Y lies along Z when it is turned about X.
+fn ghost_pose(position: [f64; 3], turn: [f64; 4], lies: bool) -> sw_bullet::Pose {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let [x, y, z, w] = turn;
+    let rotation = if lies { [(w + x) * half, (y + z) * half, (z - y) * half, (w - x) * half] } else { turn };
+    sw_bullet::Pose { position, rotation }
+}
 /// From here on [`super::GroundObject::id`] is that of a standing tree.
 const GROUND_TREE: u32 = 0x4000_0000;
 
@@ -138,6 +150,9 @@ pub(super) struct Side {
     /// The fixed constraint of each seated character (`seat+344`), by its
     /// standing body.
     seats: HashMap<RigidBodyHandle, sw_bullet::Joint>,
+    /// The ball socket and the fixed constraint of a character, by its
+    /// standing body (`super::npcs`).
+    limbs: HashMap<RigidBodyHandle, [sw_bullet::Joint; 2]>,
 }
 
 struct Joined {
@@ -229,6 +244,7 @@ impl Side {
             ground_pieces: HashMap::default(),
             ropes: HashMap::default(),
             seats: HashMap::default(),
+            limbs: HashMap::default(),
         }))
     }
 }
@@ -451,6 +467,22 @@ impl Space {
         side.ropes.insert(id, rope);
     }
 
+    pub(super) fn bullet_add_line(&mut self, id: u32, held: &[(u32, BodyId, [f64; 3])], line: [[f64; 3]; 2], res: u32, mass: f64, length: f64) -> bool {
+        let Some(side) = self.side() else { return false };
+        let held: Option<Vec<_>> = held.iter().map(|&(node, body, at)| Some((node, *side.bodies.get(&body.0)?, at))).collect();
+        let Some(held) = held else { return false };
+        let rope = side.world.add_rope(line[0], line[1], res, mass, 0.0, super::parts::ROPE_ITERATIONS, &held, length);
+        side.ropes.insert(id, rope);
+        true
+    }
+
+    pub(super) fn bullet_rope_velocity(&mut self, id: u32, node: u32, velocity: [f64; 3]) {
+        let Some(side) = self.side() else { return };
+        if let Some(&rope) = side.ropes.get(&id) {
+            side.world.set_rope_velocity(rope, node, velocity);
+        }
+    }
+
     pub(super) fn bullet_rope_length(&mut self, id: u32, length: f64) {
         let Some(side) = self.side() else { return };
         if let Some(&rope) = side.ropes.get(&id) {
@@ -502,6 +534,8 @@ impl Space {
         if let Some(body) = side.bodies.remove(&handle) {
             let gone = side.world.remove_body(body);
             side.joints.retain(|_, j| !gone.contains(&j.joint));
+            side.seats.retain(|_, j| !gone.contains(j));
+            side.limbs.remove(&handle);
         }
     }
 
@@ -659,7 +693,7 @@ impl Space {
         let pose = |(position, rotation): ([f64; 3], [f64; 4])| sw_bullet::Pose { position, rotation };
         let Some(side) = self.bullet.as_deref_mut() else { return };
         match op {
-            CharacterOp::Make { bodies, poses } => {
+            CharacterOp::Make { bodies, poses, still } => {
                 let groups = Some((GROUP, MASK));
                 let (r, standing_h, crouched_h) = (f64::from(RADIUS), f64::from(STANDING_HEIGHT), f64::from(CROUCHED_HEIGHT));
                 let mass = f64::from(CAPSULE_MASS);
@@ -678,9 +712,12 @@ impl Space {
                 // the foot's centre, the two not colliding; the fixed
                 // constraint at (0, 0.45, 0) on the crouched one and the
                 // standing one's centre.
-                let _ = side.world.add_point(standing, foot, [[0.0, -f64::from(FOOT_DROP), 0.0], [0.0; 3]], true);
+                let ball = side.world.add_point(standing, foot, [[0.0, -f64::from(FOOT_DROP), 0.0], [0.0; 3]], true);
                 let frames = [Frame::at([0.0, f64::from(0.45f32), 0.0]), Frame::at([0.0; 3])];
-                let _ = side.world.add_fixed(crouched, standing, frames);
+                let fixed = side.world.add_fixed(crouched, standing, frames);
+                if let (Some(ball), Some(fixed)) = (ball, fixed) {
+                    side.limbs.insert(bodies.standing.0, [ball, fixed]);
+                }
                 // The two ghosts with the entity's user data.
                 let user = user_of(bodies.standing.0);
                 let (gr, gh) = UPPER_GHOST;
@@ -689,13 +726,17 @@ impl Space {
                 let lower = side.world.add_capsule_ghost(f64::from(gr), f64::from(gh), sw_bullet::Pose::at(poses.foot_ghost), (GHOST_GROUP, GHOST_MASK), user);
                 // keep_still: the capsules' angular factor and spin 0 again,
                 // then the collision flags of the three (sub_1403EFC20).
-                for body in [standing, crouched] {
-                    side.world.set_angular_factor(body, 0.0);
-                    let v = side.world.state(body).map_or([0.0; 3], |s| s.velocity);
-                    side.world.set_velocity(body, v, [0.0; 3]);
-                }
-                for body in [standing, crouched, foot] {
-                    side.world.set_collision_flags(body, REMOTE_FLAGS);
+                // An NPC's stay dynamic: its flags are the session's to set
+                // (`Space::npc_flags`).
+                if still {
+                    for body in [standing, crouched] {
+                        side.world.set_angular_factor(body, 0.0);
+                        let v = side.world.state(body).map_or([0.0; 3], |s| s.velocity);
+                        side.world.set_velocity(body, v, [0.0; 3]);
+                    }
+                    for body in [standing, crouched, foot] {
+                        side.world.set_collision_flags(body, REMOTE_FLAGS);
+                    }
                 }
                 side.bodies.insert(bodies.standing.0, standing);
                 side.bodies.insert(bodies.crouched.0, crouched);
@@ -703,7 +744,7 @@ impl Space {
                 side.ghosts.insert((bodies.standing.0, UPPER_GHOST_SLOT), upper);
                 side.ghosts.insert((bodies.standing.0, FOOT_GHOST_SLOT), lower);
             }
-            CharacterOp::Place { bodies, poses } => {
+            CharacterOp::Place { bodies, poses, stop } => {
                 for (handle, at) in [(bodies.standing.0, poses.standing), (bodies.crouched.0, poses.crouched), (bodies.foot.0, poses.foot)] {
                     if let Some(&body) = side.bodies.get(&handle) {
                         side.world.set_world_transform(body, pose(at));
@@ -714,6 +755,9 @@ impl Space {
                 }
                 if let Some(&g) = side.ghosts.get(&(bodies.standing.0, FOOT_GHOST_SLOT)) {
                     side.world.set_ghost_pose(g, sw_bullet::Pose::at(poses.foot_ghost));
+                }
+                if !stop {
+                    return;
                 }
                 // sub_1403F04F0: velocity and spin 0, standing, foot, crouched.
                 for handle in [bodies.standing.0, bodies.foot.0, bodies.crouched.0] {
@@ -733,16 +777,14 @@ impl Space {
                     side.world.set_ghost_pose(g, pose(at));
                 }
             }
-            CharacterOp::RagdollBone { stand_in, radius, height, made_at, pose: at, velocity } => {
-                // sub_1403EEF40: made at the entity unturned, never put to
-                // sleep (the capsule maker's a9, as the standing capsule's),
-                // then the events in its order.
-                let mass = f64::from(RAGDOLL_MASS);
-                let groups = Some((RAGDOLL_GROUP, RAGDOLL_MASK));
-                let body = side.world.add_capsule(radius, height, mass, sw_bullet::Pose::at(made_at), groups, 0.5, user_of(stand_in.0), true);
+            CharacterOp::RagdollBone { stand_in, make, radius, height, made_at, pose: at, velocity } => {
+                // sub_1403EEF40: made at the entity unturned, a character's
+                // never put to sleep (the capsule maker's a9, as the
+                // standing capsule's), then the events in its order.
+                let body = side.world.add_capsule(radius, height, f64::from(make.mass), sw_bullet::Pose::at(made_at), make.groups, 0.5, user_of(stand_in.0), make.wakeful);
                 side.world.set_world_transform(body, pose(at));
-                side.world.set_damping(body, f64::from(RAGDOLL_DAMPING.0), f64::from(RAGDOLL_DAMPING.1));
-                side.world.set_friction(body, f64::from(RAGDOLL_FRICTION));
+                side.world.set_damping(body, f64::from(make.damping.0), f64::from(make.damping.1));
+                side.world.set_idle(body, f64::from(RAGDOLL_IDLE));
                 side.world.set_sleeping_thresholds(body, f64::from(RAGDOLL_SLEEP.0), f64::from(RAGDOLL_SLEEP.1));
                 let spin = side.world.state(body).map_or([0.0; 3], |s| s.spin);
                 side.world.set_velocity(body, velocity, spin);
@@ -757,6 +799,11 @@ impl Space {
                 let Some(joint) = side.world.add_cone_twist(a, b, [frame(&frames[0]), frame(&frames[1])]) else { return };
                 side.world.cone_twist_limit(joint, swing, swing, twist, f64::from(RAGDOLL_SOFTNESS), f64::from(RAGDOLL_BIAS), 1.0);
                 side.world.cone_twist_damping(joint, f64::from(RAGDOLL_JOINT_DAMPING));
+            }
+            CharacterOp::Apart { a, b } => {
+                if let (Some(&a), Some(&b)) = (side.bodies.get(&a.0), side.bodies.get(&b.0)) {
+                    side.world.ignore(a, b, true);
+                }
             }
             CharacterOp::RagdollForce { stand_in, force } => {
                 if let Some(&body) = side.bodies.get(&stand_in.0) {
@@ -813,6 +860,23 @@ impl Space {
                 let [Some(standing), Some(crouched), Some(foot)] = found else { return };
                 Self::hold_still(side, [standing, crouched, foot]);
             }
+            CharacterOp::Npc(op) => Self::npc_op(side, op),
+            CharacterOp::Ghosts { bodies, upper, foot } => {
+                if let Some(&g) = side.ghosts.get(&(bodies.standing.0, UPPER_GHOST_SLOT)) {
+                    side.world.set_ghost_pose(g, pose(upper));
+                }
+                if let Some(&g) = side.ghosts.get(&(bodies.standing.0, FOOT_GHOST_SLOT)) {
+                    side.world.set_ghost_pose(g, sw_bullet::Pose::at(foot));
+                }
+            }
+            CharacterOp::Water { bodies, force, spin_damping } => {
+                let Some(&standing) = side.bodies.get(&bodies.standing.0) else { return };
+                if force != [0.0; 3] {
+                    side.world.apply_force(standing, force, [0.0; 3]);
+                    side.world.activate(standing);
+                }
+                side.world.set_damping(standing, 0.0, spin_damping);
+            }
         }
     }
 
@@ -820,14 +884,246 @@ impl Space {
     /// and spin 0, the three bodies' flags 6.
     fn hold_still(side: &mut Side, [standing, crouched, foot]: [sw_bullet::Body; 3]) {
         use super::characters::REMOTE_FLAGS;
-        for body in [standing, crouched] {
+        Self::upright(side, [standing, crouched]);
+        for body in [standing, crouched, foot] {
+            side.world.set_collision_flags(body, REMOTE_FLAGS);
+        }
+    }
+
+    /// What an NPC's bodies are asked ([`super::npcs`]).
+    #[allow(clippy::too_many_lines)]
+    fn npc_op(side: &mut Side, op: super::npcs::NpcOp) {
+        use super::characters::*;
+        use super::npcs::{Form, NpcOp};
+        let three = |side: &Side, b: CharacterBodies| {
+            let [a, c, f] = [b.standing, b.crouched, b.foot].map(|b| side.bodies.get(&b.0).copied());
+            Some([a?, c?, f?])
+        };
+        match op {
+            NpcOp::Flags { bodies, flags } => {
+                let Some(three) = three(side, bodies) else { return };
+                for (body, flags) in three.into_iter().zip(flags) {
+                    side.world.set_collision_flags(body, flags);
+                }
+            }
+            NpcOp::Masses { bodies, masses } => {
+                let Some(three) = three(side, bodies) else { return };
+                for (body, mass) in three.into_iter().zip(masses) {
+                    side.world.set_mass(body, mass);
+                }
+            }
+            NpcOp::HoldUpright { bodies } => {
+                let Some([standing, crouched, _]) = three(side, bodies) else { return };
+                Self::upright(side, [standing, crouched]);
+            }
+            NpcOp::Velocity { body, velocity } => {
+                let Some(&body) = side.bodies.get(&body.0) else { return };
+                let spin = side.world.state(body).map_or([0.0; 3], |s| s.spin);
+                side.world.set_velocity(body, velocity, spin);
+            }
+            NpcOp::Spin { body, spin, factor } => {
+                let Some(&body) = side.bodies.get(&body.0) else { return };
+                let velocity = side.world.state(body).map_or([0.0; 3], |s| s.velocity);
+                side.world.set_velocity(body, velocity, spin);
+                side.world.set_angular_factor(body, factor);
+                side.world.activate(body);
+            }
+            NpcOp::Damping { body, linear, angular } => {
+                if let Some(&body) = side.bodies.get(&body.0) {
+                    side.world.set_damping(body, linear, angular);
+                }
+            }
+            NpcOp::Limbs { bodies, crouched, foot } => {
+                let Some(&[ball, fixed]) = side.limbs.get(&bodies.standing.0) else { return };
+                side.world.fixed_frames(fixed, [Frame::at([0.0, crouched, 0.0]), Frame::at([0.0; 3])]);
+                side.world.point_pivot(ball, [0.0, foot, 0.0]);
+            }
+            NpcOp::Unseat { bodies } => {
+                if let Some(joint) = side.seats.remove(&bodies.standing.0) {
+                    side.world.remove_joint(joint);
+                }
+                let Some([standing, crouched, foot]) = three(side, bodies) else { return };
+                side.world.set_mass(standing, f64::from(CAPSULE_MASS));
+                side.world.set_mass(crouched, f64::from(CAPSULE_MASS));
+                side.world.set_mass(foot, f64::from(FOOT_MASS));
+                Self::upright(side, [standing, crouched]);
+            }
+            NpcOp::Force { body, force } => {
+                if let Some(&body) = side.bodies.get(&body.0) {
+                    side.world.apply_force(body, force, [0.0; 3]);
+                }
+            }
+            NpcOp::Carry { bodies, by } => {
+                if let Some(old) = side.seats.remove(&bodies.standing.0) {
+                    side.world.remove_joint(old);
+                }
+                let (Some(&carrier), Some(&carried)) = (side.bodies.get(&by.standing.0), side.bodies.get(&bodies.standing.0)) else { return };
+                if let Some(joint) = side.world.add_fixed(carrier, carried, [Frame::at([0.0; 3]), Frame::at([0.0; 3])]) {
+                    side.seats.insert(bodies.standing.0, joint);
+                }
+            }
+            NpcOp::HoldAhead { bodies, ahead } => {
+                if let Some(&joint) = side.seats.get(&bodies.standing.0) {
+                    side.world.fixed_frames(joint, [Frame::at(ahead), Frame::at([0.0; 3])]);
+                }
+            }
+            NpcOp::PutDown { bodies } => {
+                if let Some(joint) = side.seats.remove(&bodies.standing.0) {
+                    side.world.remove_joint(joint);
+                }
+            }
+            NpcOp::Animal { stand_in, form, mass, groups, position, rotation } => {
+                let (at, user) = (sw_bullet::Pose::at(position), user_of(stand_in.0));
+                let body = match form {
+                    Form::Capsule { radius, length } => side.world.add_capsule(radius, length, mass, at, groups, 0.5, user, false),
+                    Form::Box { half } => side.world.add_box(half, mass, at, groups, 0.5, user),
+                };
+                side.world.set_world_transform(body, sw_bullet::Pose { position, rotation });
+                if let Some(old) = side.bodies.insert(stand_in.0, body) {
+                    side.world.remove_body(old);
+                }
+            }
+            NpcOp::Creature { bodies, build, position, rotation } => {
+                let groups = Some((CREATURE_GROUP, CREATURE_MASK));
+                let at = sw_bullet::Pose { position, rotation };
+                let (radius, length, mass) = (f64::from(build.radius), f64::from(build.length), f64::from(build.mass));
+                let user = user_of(bodies.trunk.0);
+                let trunk = if build.lies {
+                    side.world.add_capsule_z(radius, length, mass, at, groups, 0.5, user)
+                } else {
+                    side.world.add_capsule(radius, length, mass, at, groups, 0.5, user, false)
+                };
+                side.world.set_angular_factor_axes(trunk, [0.0, 1.0, 0.0]);
+                side.world.set_damping(trunk, 0.1, 0.95);
+                let feet = bodies.feet.map(|foot| {
+                    let ball = side.world.add_sphere(f64::from(build.radius - build.radius * 0.05), f64::from(build.mass * 0.1), at, groups, 2.5, user_of(foot.0), false);
+                    side.bodies.insert(foot.0, ball);
+                    ball
+                });
+                side.bodies.insert(bodies.trunk.0, trunk);
+                for (ball, end) in feet.into_iter().zip([-1.0, 1.0]) {
+                    let hip = [0.0, -f64::from(build.under), end * f64::from(build.apart)];
+                    side.world.add_point(trunk, ball, [hip, [0.0; 3]], true);
+                }
+                side.world.ignore(feet[0], feet[1], true);
+                // What tells whether it stands: a trunk somewhat smaller,
+                // under it. A capsule along Z is one along Y turned over.
+                let (r, h) = (f64::from(build.radius - 0.03), f64::from(build.length - 0.050_000_001));
+                let ghost = side.world.add_capsule_ghost(r, h, ghost_pose(position, rotation, build.lies), (CREATURE_GHOST_GROUP, CREATURE_MASK), user);
+                for body in [trunk, feet[0], feet[1]] {
+                    side.world.ghost_ignores(ghost, body, true);
+                }
+                side.ghosts.insert((bodies.trunk.0, super::characters::FOOT_GHOST_SLOT), ghost);
+            }
+            NpcOp::TurnBy { body, spin, factor } => {
+                let Some(&body) = side.bodies.get(&body.0) else { return };
+                let velocity = side.world.state(body).map_or([0.0; 3], |s| s.velocity);
+                side.world.set_angular_factor_axes(body, factor);
+                side.world.set_velocity(body, velocity, spin);
+            }
+            NpcOp::Slacken { bodies, flags, masses } => {
+                for (body, mass) in [bodies.trunk, bodies.feet[0], bodies.feet[1]].into_iter().zip(masses) {
+                    let Some(&body) = side.bodies.get(&body.0) else { continue };
+                    let velocity = side.world.state(body).map_or([0.0; 3], |s| s.velocity);
+                    side.world.set_angular_factor(body, 0.0);
+                    side.world.set_velocity(body, velocity, [0.0; 3]);
+                    side.world.set_collision_flags(body, flags);
+                    side.world.set_mass(body, mass);
+                }
+            }
+            NpcOp::Place { body, position, rotation } => {
+                if let Some(&body) = side.bodies.get(&body.0) {
+                    side.world.set_world_transform(body, sw_bullet::Pose { position, rotation });
+                    side.world.activate(body);
+                }
+            }
+            NpcOp::ForceAt { body, force, at } => {
+                if let Some(&body) = side.bodies.get(&body.0) {
+                    side.world.apply_force_at(body, force, at);
+                }
+            }
+            NpcOp::Tie { body, to, frames } => {
+                if let Some(old) = side.seats.remove(&body.0) {
+                    side.world.remove_joint(old);
+                }
+                let (Some(&a), Some(&b)) = (side.bodies.get(&body.0), side.bodies.get(&to.0)) else { return };
+                let frames = frames.map(|m| Frame { origin: [m[12], m[13], m[14]], axes: [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]] });
+                if let Some(joint) = side.world.add_fixed(a, b, frames) {
+                    side.seats.insert(body.0, joint);
+                }
+            }
+            NpcOp::Hang { body, on, pivots } => {
+                if let Some(old) = side.seats.remove(&body.0) {
+                    side.world.remove_joint(old);
+                }
+                let (Some(&a), Some(&b)) = (side.bodies.get(&on.0), side.bodies.get(&body.0)) else { return };
+                if let Some(joint) = side.world.add_point(a, b, pivots, true) {
+                    side.seats.insert(body.0, joint);
+                }
+            }
+            NpcOp::Untie { body } => {
+                if let Some(joint) = side.seats.remove(&body.0) {
+                    side.world.remove_joint(joint);
+                }
+            }
+            NpcOp::GhostIgnores { trunk, body, on } => {
+                let ghost = side.ghosts.get(&(trunk.0, super::characters::FOOT_GHOST_SLOT)).copied();
+                if let (Some(ghost), Some(&body)) = (ghost, side.bodies.get(&body.0)) {
+                    side.world.ghost_ignores(ghost, body, on);
+                }
+            }
+            NpcOp::Still { body } => {
+                if let Some(&body) = side.bodies.get(&body.0) {
+                    side.world.set_collision_flags(body, super::characters::REMOTE_FLAGS);
+                }
+            }
+            NpcOp::Rouse { body } => {
+                if let Some(&body) = side.bodies.get(&body.0) {
+                    side.world.activate(body);
+                }
+            }
+        }
+    }
+
+    /// Two capsules' angular factor and spin 0.
+    fn upright(side: &mut Side, capsules: [sw_bullet::Body; 2]) {
+        for body in capsules {
             side.world.set_angular_factor(body, 0.0);
             let v = side.world.state(body).map_or([0.0; 3], |s| s.velocity);
             side.world.set_velocity(body, v, [0.0; 3]);
         }
-        for body in [standing, crouched, foot] {
-            side.world.set_collision_flags(body, REMOTE_FLAGS);
+    }
+
+    /// Whether a seat's constraint holds a character.
+    pub(super) fn bullet_seat_holds(&self, body: super::BodyId) -> bool {
+        self.bullet.as_deref().is_some_and(|side| side.seats.contains_key(&body.0))
+    }
+
+    /// The two ghosts of a character to their places.
+    pub(super) fn bullet_npc_ghosts(&mut self, bodies: super::characters::CharacterBodies, upper: ([f64; 3], [f64; 4]), foot: [f64; 3]) {
+        use super::characters::{FOOT_GHOST_SLOT, UPPER_GHOST_SLOT};
+        let Some(side) = self.bullet.as_deref_mut() else { return };
+        if let Some(&g) = side.ghosts.get(&(bodies.standing.0, UPPER_GHOST_SLOT)) {
+            side.world.set_ghost_pose(g, sw_bullet::Pose { position: upper.0, rotation: upper.1 });
         }
+        if let Some(&g) = side.ghosts.get(&(bodies.standing.0, FOOT_GHOST_SLOT)) {
+            side.world.set_ghost_pose(g, sw_bullet::Pose::at(foot));
+        }
+    }
+
+    /// The ghost under a creature's trunk to a place.
+    pub(super) fn bullet_creature_ghost(&mut self, trunk: BodyId, position: [f64; 3], turn: [f64; 4], lies: bool) {
+        let Some(side) = self.bullet.as_deref_mut() else { return };
+        if let Some(&g) = side.ghosts.get(&(trunk.0, super::characters::FOOT_GHOST_SLOT)) {
+            side.world.set_ghost_pose(g, ghost_pose(position, turn, lies));
+        }
+    }
+
+    /// A character's body as Bullet left it.
+    pub(super) fn bullet_npc_body(&self, body: BodyId) -> Option<super::npcs::NpcBody> {
+        let side = self.bullet.as_deref()?;
+        let s = side.world.state(*side.bodies.get(&body.0)?)?;
+        Some(super::npcs::NpcBody { position: s.position, turn: s.rotation, velocity: s.velocity, spin: s.spin })
     }
 
     /// A body's place, turn and velocity as Bullet left them.
@@ -1022,6 +1318,12 @@ impl Space {
     pub(super) fn bullet_bounds(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {
         let side = self.bullet.as_deref()?;
         side.world.aabb(*side.bodies.get(&body.0)?, TAG_CORE)
+    }
+
+    /// [`Space::reaches`] under Bullet.
+    pub(super) fn bullet_reaches(&self, body: BodyId, below: f64, above: f64) -> Option<(bool, bool)> {
+        let side = self.bullet.as_deref()?;
+        side.world.reaches(*side.bodies.get(&body.0)?, TAG_CORE, below, above)
     }
 
     /// For prints: each contact point of a body under Bullet - the point on

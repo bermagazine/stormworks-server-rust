@@ -440,6 +440,18 @@ impl Connections {
         told
     }
 
+    /// The connector a connector is connected to (a gripper and its track
+    /// hand each other no picture).
+    pub(super) fn partner(&self, end: (u32, u32)) -> Option<(u32, u32)> {
+        self.links.iter().filter(|l| !l.slider).find_map(|l| if l.a == end { Some(l.b) } else { (l.b == end).then_some(l.a) })
+    }
+
+    /// Two connectors held together, for tests.
+    #[cfg(test)]
+    pub(super) fn join(&mut self, a: (u32, u32), b: (u32, u32)) {
+        self.links.push(Link::dock(a, b, None, None));
+    }
+
     /// How many connections there are.
     pub(super) fn count(&self) -> usize {
         self.links.len()
@@ -451,16 +463,17 @@ impl Connections {
     /// Every pair of vehicles whose ticks [`Connections::before_tick`] and
     /// [`Connections::after_tick`] hand something from one to the other:
     /// a reactor grip that holds a part of the other, a connector's or a
-    /// dock's link that bridges their torque islands, a hardpoint that can
-    /// launch the other's attachment, or their electric networks - unless
+    /// dock's link that bridges their torque islands, a hardpoint that
+    /// launches the other's attachment in this tick (`launching`: its input
+    /// says so before the tick), or their electric networks - unless
     /// both have infinite batteries (`infinite`): then every store slot
     /// lends nothing (`Grid::lend`), the shared store has no capacity and no
     /// tick writes it back (`Grid::end`), and what is handed over is
     /// nothing, always the same. A link of values or fluids
     /// only hands nothing over in the loop (`pass_connections` before it).
-    pub(super) fn joined_pairs<'a>(&'a self, infinite: impl Fn(u32) -> bool + 'a) -> impl Iterator<Item = (u32, u32)> + 'a {
+    pub(super) fn joined_pairs<'a>(&'a self, infinite: impl Fn(u32) -> bool + 'a, launching: impl Fn((u32, u32)) -> bool + 'a) -> impl Iterator<Item = (u32, u32)> + 'a {
         let grips = self.grips.iter().filter(|g| g.guests.is_some()).map(|g| (g.a.0, g.b.0));
-        let links = self.links.iter().chain(&self.docks).filter(move |l| l.torque || l.launches || (l.electric.is_some() && !(infinite(l.a.0) && infinite(l.b.0))));
+        let links = self.links.iter().chain(&self.docks).filter(move |l| l.torque || (l.launches && (launching(l.a) || launching(l.b))) || (l.electric.is_some() && !(infinite(l.a.0) && infinite(l.b.0))));
         grips.chain(links.map(|l| (l.a.0, l.b.0)))
     }
 
@@ -1398,9 +1411,10 @@ mod tests {
         Vehicle { transform: Transform { pos, ..Transform::default() }, definition, logic, ..crate::vehicle::tests::small(id) }
     }
 
-    /// A static plate with a fuel assembly on it and, in a body of its own
-    /// that nothing joins to it, a fuel rod standing in the assembly so
-    /// that their connector points and side points meet: the first scan
+    /// A static plate with a fuel assembly on it and, a vehicle of its own
+    /// (the loader drops a part that reaches into another body of its
+    /// document), a fuel rod standing in the assembly so that their
+    /// connector points and side points meet: the first scan
     /// locks them (event 48), each holds the other, and the rod, fuelled by
     /// the first spawn, warms; the assembly shows its rod's temperature. A
     /// late joiner is told of the connection.
@@ -1416,25 +1430,27 @@ mod tests {
         // The assembly's point is 3 below its origin, the rod's 5 above.
         let text = format!(
             "<vehicle is_static=\"true\"><bodies><body unique_id=\"1\"><components>{plate}\
-             <c d=\"steam_nuclear_fuel_assembly\"><o {UP}><vp y=\"10\"/></o></c></components></body>\
-             <body unique_id=\"2\"><components><c d=\"steam_nuclear_fuel_rod\"><o {UP}><vp y=\"2\"/></o></c>\
+             <c d=\"steam_nuclear_fuel_assembly\"><o {UP}><vp y=\"10\"/></o></c></components></body></bodies></vehicle>"
+        );
+        let rod = format!(
+            "<vehicle><bodies><body unique_id=\"1\"><components><c d=\"steam_nuclear_fuel_rod\"><o {UP}><vp y=\"2\"/></o></c>\
              </components></body></bodies></vehicle>"
         );
-        let mut vehicles = vec![vehicle(&text, &rom, [0.0, 20.0, 0.0], 5)];
+        let mut vehicles = vec![vehicle(&text, &rom, [0.0, 20.0, 0.0], 5), vehicle(&rod, &rom, [0.0, 20.0, 0.0], 6)];
         let mut physics = Physics::new(None, Vec::new());
-        assert!(physics.add(&mut vehicles[0]));
-        let rod = |vehicles: &[Vehicle]| vehicles[0].logic.as_ref().unwrap().nuclear().parts[1].clone();
+        assert!(vehicles.iter_mut().all(|v| physics.add(v)));
+        let rod = |vehicles: &[Vehicle]| vehicles[1].logic.as_ref().unwrap().nuclear().parts[0].clone();
         assert_eq!(rod(&vehicles).fuel_factor, 1.0, "fuelled by fuel_spawn at the first spawn");
         let mut events = Vec::new();
         for tick in 1..=60u32 {
             physics.tick_logic(&mut vehicles, tick);
             events.extend(physics.step(&mut vehicles, tick).into_iter().filter(|e| matches!(e, Event::CreateConnection { .. } | Event::DestroyConnection { .. })));
         }
-        assert_eq!(events, [Event::CreateConnection { vehicle_a: 5, voxel_a: [0, 10, 0], vehicle_b: 5, voxel_b: [0, 2, 0] }]);
-        let nuclear = vehicles[0].logic.as_ref().unwrap().nuclear();
-        assert_eq!((nuclear.parts[0].core, nuclear.parts[1].core), (1, 0));
+        assert_eq!(events, [Event::CreateConnection { vehicle_a: 5, voxel_a: [0, 10, 0], vehicle_b: 6, voxel_b: [0, 2, 0] }]);
+        // Each holds the other as a guest, after the one part of its own.
+        assert_eq!((vehicles[0].logic.as_ref().unwrap().nuclear().parts[0].core, rod(&vehicles).core), (1, 1));
         assert!(rod(&vehicles).temp > 0.0 && rod(&vehicles).react_next > 0.0, "{:?}", rod(&vehicles));
-        assert_eq!(physics.connection_events(&vehicles, 5).len(), 2);
+        assert_eq!([5, 6].map(|v| physics.connection_events(&vehicles, v).len()), [1, 1]);
     }
 
     /// A static plate with a hardpoint body under it, facing down, and a

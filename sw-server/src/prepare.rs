@@ -11,8 +11,11 @@
 //! put into the physics and announced then, as it was before.
 //!
 //! * There are few threads (two), each with its own copy of the game's
-//!   component definitions ([`Catalog`], which caches what it has read) -
-//!   nothing is shared with the tick, so nothing slows it.
+//!   component definitions ([`Catalog`], which caches what it has read):
+//!   nothing slows the tick.
+//! * The mods' parts that come with vehicles are shared
+//!   ([`sw_core::brought`]): they are read here, and put in in the order of
+//!   the requests ([`Turns`]), whichever thread each is on.
 //! * A player's requests all go to the same thread and come back in the
 //!   order they were made.
 //! * A player who leaves has what he asked for and was not begun dropped
@@ -24,7 +27,7 @@ use std::collections::BTreeMap;
 use sw_core::hash::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,6 +48,17 @@ pub struct Ready {
     /// The components whose settings the translation passed over, by
     /// kind: (how many, bytes).
     pub passed_over: BTreeMap<String, (usize, usize)>,
+    /// What the server's log is told besides.
+    pub notes: Vec<String>,
+}
+
+/// The mods' parts that came with a vehicle, packed as the vehicle (the
+/// request's second blob), whose it is and the request's number.
+#[derive(Debug, Clone, Default)]
+pub struct Came {
+    pub packs: Vec<u8>,
+    pub by: u64,
+    pub order: u64,
 }
 
 /// Reads a vehicle as a client sends it from a workbench (packed, in its
@@ -54,6 +68,12 @@ pub fn prepare(packed: &[u8], catalog: Option<&mut Catalog>, stages: &mut Stages
     crate::vehicle::read_threads();
     let data = stages.time("unpacking", || sw_proto::pack::unpack(packed)).ok_or("the vehicle does not unpack")?;
     let catalog = catalog.ok_or("this server does not have the game's component definitions")?;
+    // For the tests: a vehicle's file, as text.
+    #[cfg(test)]
+    if data.starts_with(b"<?xml") {
+        let definitions = Definition::cut_timed(&String::from_utf8_lossy(&data), Some(catalog), stages)?;
+        return Ok(Ready { definitions, passed_over: BTreeMap::new(), notes: Vec::new() });
+    }
     // A client sends at most 15 MB of a vehicle and cuts a longer one off
     // there (seen with a vehicle of 65 738 components): what cannot be
     // read then is not misread, it is missing.
@@ -68,14 +88,70 @@ pub fn prepare(packed: &[u8], catalog: Option<&mut Catalog>, stages: &mut Stages
         })?;
     drop(data);
     let definitions = Definition::cut_timed(&translation.xml, Some(catalog), stages)?;
-    Ok(Ready { definitions, passed_over: translation.passed_over })
+    Ok(Ready { definitions, passed_over: translation.passed_over, notes: Vec::new() })
 }
 
-/// [`prepare`], with a panic in it taken as an error: one bad vehicle does
-/// not take the thread (or the tick) down with it.
-pub fn prepare_safely(packed: &[u8], catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Ready, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(packed, catalog, stages)))
-        .unwrap_or_else(|_| Err("the server failed reading it".to_owned()))
+/// [`prepare`] with the mods' parts that came with the vehicle, and with a
+/// panic in it taken as an error: one bad vehicle does not take the server
+/// down with it ([`sw_core::caught`]). `turn` is called once the parts are
+/// read, and returns when those of all earlier requests are in; `passed`
+/// when these are.
+pub fn prepare_safely(packed: &[u8], came: &Came, mut catalog: Option<&mut Catalog>, stages: &mut Stages, turn: impl FnOnce(), passed: impl FnOnce()) -> Result<Ready, String> {
+    let parts = catalog.as_deref_mut().filter(|_| !came.packs.is_empty()).and_then(|catalog| {
+        let read = || sw_proto::pack::unpack(&came.packs).map(|packs| catalog.unpack(came.order, &packs));
+        sw_core::caught::catch(read).ok().flatten()
+    });
+    turn();
+    let full = catalog.as_deref().zip(parts).map_or(Vec::new(), |(catalog, parts)| catalog.brought().bring(came.order, came.by, parts));
+    passed();
+    if let Some(catalog) = catalog.as_deref_mut() {
+        catalog.see(came.order);
+    }
+    let read = sw_core::caught::catch(|| prepare(packed, catalog.as_deref_mut(), stages));
+    let mut read = read.unwrap_or_else(|_| Err("the server failed reading it".to_owned()));
+    match &mut read {
+        Ok(ready) => {
+            if let Some(catalog) = catalog {
+                let packs: Vec<_> = ready.definitions.iter().flat_map(|d| &d.packs).cloned().collect();
+                ready.notes = catalog.brought().keep(&packs);
+            }
+            if !full.is_empty() {
+                ready.notes.push(format!("there was no room for {} of the mods' parts that came with a vehicle ({:?} ..)", full.len(), full[0]));
+            }
+        }
+        Err(reason) if !full.is_empty() => {
+            *reason += &format!("; there is no room for {} of the mods' parts that came with it ({:?} ..): the server keeps {} MB of them for a player", full.len(), full[0], sw_core::brought::ROOM_EACH >> 20);
+        }
+        Err(_) => {}
+    }
+    read
+}
+
+/// Whose turn it is to put in the mods' parts that came with a vehicle.
+#[derive(Debug, Default)]
+struct Turns {
+    /// The last request whose parts are in, and whether the threads stop.
+    state: Mutex<(u64, bool)>,
+    changed: Condvar,
+}
+
+impl Turns {
+    /// Waits until the parts of request `order` are in. It is on a thread
+    /// that waits, if at all, for one made earlier still.
+    fn wait(&self, order: u64) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.changed.wait_while(state, |(last, stop)| *last < order && !*stop));
+    }
+
+    fn passed(&self, order: u64) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0 = order;
+        self.changed.notify_all();
+    }
+
+    fn stop(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        self.changed.notify_all();
+    }
 }
 
 /// A request to prepare, with what the tick wants back with it.
@@ -83,6 +159,9 @@ struct Job<T> {
     order: u64,
     peer: PeerId,
     packed: Vec<u8>,
+    came: Came,
+    /// The last request before it that came with parts, 0 for none.
+    after: u64,
     with: T,
     asked: Instant,
 }
@@ -115,7 +194,10 @@ pub struct Preparer<T> {
     /// For each player who left: the last of his requests not to begin.
     cancelled: Arc<Mutex<HashMap<PeerId, u64>>>,
     stop: Arc<AtomicBool>,
+    turns: Arc<Turns>,
     sent: u64,
+    /// The last request that came with parts of mods.
+    with_parts: u64,
     pending: usize,
     /// What the threads finished ahead of an earlier request, held back
     /// until that one is done too, and the number of the next to give
@@ -139,11 +221,12 @@ impl<T: Send + 'static> Preparer<T> {
         let (finished, done) = mpsc::channel();
         let cancelled = Arc::new(Mutex::new(HashMap::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let turns = Arc::new(Turns::default());
         let mut queues = Vec::new();
         let mut handles = Vec::new();
         for index in 0..threads.max(1) {
             let (queue, jobs) = mpsc::channel::<Job<T>>();
-            let (finished, cancelled, stop) = (finished.clone(), Arc::clone(&cancelled), Arc::clone(&stop));
+            let (finished, cancelled, stop, turns) = (finished.clone(), Arc::clone(&cancelled), Arc::clone(&stop), Arc::clone(&turns));
             let mut catalog = catalog.cloned();
             let handle = std::thread::Builder::new().name(format!("spawn-{index}")).spawn(move || {
                 // Below the tick, as its helpers are (`sw_core::par`).
@@ -156,15 +239,28 @@ impl<T: Send + 'static> Preparer<T> {
                     let waited = job.asked.elapsed();
                     let mut stages = Stages::default();
                     let begun = Instant::now();
+                    let turn = || turns.wait(job.after);
+                    let passed = || {
+                        if !job.came.packs.is_empty() {
+                            turns.passed(job.order);
+                        }
+                    };
                     let result = if gone {
+                        if !job.came.packs.is_empty() {
+                            turn();
+                            passed();
+                        }
                         Err("the player left before it was read".to_owned())
                     } else {
                         // This thread reads, and counts in the threads'
                         // budget for it (`sw_core::par`); the tick's never
                         // takes helpers.
                         let _reading = sw_core::par::reading();
-                        prepare_safely(&job.packed, catalog.as_mut(), &mut stages)
+                        prepare_safely(&job.packed, &job.came, catalog.as_mut(), &mut stages, turn, passed)
                     };
+                    if let Some(catalog) = &mut catalog {
+                        catalog.look_away();
+                    }
                     let took = begun.elapsed();
                     let done = Done { order: job.order, peer: job.peer, packed: job.packed, with: job.with, begun: !gone, result, stages, waited, took };
                     if finished.send(done).is_err() {
@@ -175,17 +271,23 @@ impl<T: Send + 'static> Preparer<T> {
             queues.push(queue);
             handles.push(handle);
         }
-        Ok(Preparer { queues, done, threads: handles, cancelled, stop, sent: 0, pending: 0, early: BTreeMap::new(), next: 1 })
+        Ok(Preparer { queues, done, threads: handles, cancelled, stop, turns, sent: 0, with_parts: 0, pending: 0, early: BTreeMap::new(), next: 1 })
     }
 
-    /// Hands a request over. Returns its number.
-    pub fn send(&mut self, peer: PeerId, packed: Vec<u8>, with: T) -> u64 {
+    /// Hands a request of the player `by` over, with the mods' parts that
+    /// came with it. Returns its number.
+    pub fn send(&mut self, peer: PeerId, by: u64, packed: Vec<u8>, packs: Vec<u8>, with: T) -> u64 {
         self.sent += 1;
-        let job = Job { order: self.sent, peer, packed, with, asked: Instant::now() };
+        let came = Came { packs, by, order: self.sent };
+        let brings = !came.packs.is_empty();
+        let job = Job { order: self.sent, peer, packed, came, after: self.with_parts, with, asked: Instant::now() };
         // The same player, the same thread: his requests stay in order.
         let queue = &self.queues[usize::from(peer) % self.queues.len()];
         if queue.send(job).is_ok() {
             self.pending += 1;
+            if brings {
+                self.with_parts = self.sent;
+            }
         } else {
             self.early.insert(self.sent, None);
         }
@@ -238,6 +340,7 @@ impl<T: Send + 'static> Preparer<T> {
 impl<T> Drop for Preparer<T> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.turns.stop();
         // With their queues gone the threads stop at the next request, or
         // when the one they are at is done.
         self.queues.clear();
@@ -255,9 +358,9 @@ mod tests {
     #[test]
     fn requests_come_back_in_order_and_errors_as_errors() {
         let mut preparer: Preparer<&'static str> = Preparer::new(2, None).unwrap();
-        preparer.send(3, b"not packed".to_vec(), "first");
-        preparer.send(3, sw_proto::pack::pack(b"whatever"), "second");
-        preparer.send(4, Vec::new(), "other");
+        preparer.send(3, 3, b"not packed".to_vec(), Vec::new(), "first");
+        preparer.send(3, 3, sw_proto::pack::pack(b"whatever"), Vec::new(), "second");
+        preparer.send(4, 4, Vec::new(), Vec::new(), "other");
         let mut done = Vec::new();
         let until = Instant::now() + Duration::from_secs(20);
         while done.len() < 3 && Instant::now() < until {
@@ -280,8 +383,8 @@ mod tests {
     fn what_was_asked_first_is_given_back_first() {
         let mut preparer: Preparer<&'static str> = Preparer::new(2, None).unwrap();
         // Peer 6 on thread 0 (a whole 15 MB to unpack), peer 3 on thread 1.
-        preparer.send(6, sw_proto::pack::pack(&vec![0; CLIENT_VEHICLE_LIMIT]), "large");
-        preparer.send(3, Vec::new(), "small");
+        preparer.send(6, 6, sw_proto::pack::pack(&vec![0; CLIENT_VEHICLE_LIMIT]), Vec::new(), "large");
+        preparer.send(3, 3, Vec::new(), Vec::new(), "small");
         let mut done = Vec::new();
         let until = Instant::now() + Duration::from_secs(60);
         while done.len() < 2 && Instant::now() < until {
@@ -298,7 +401,7 @@ mod tests {
         let mut preparer: Preparer<u32> = Preparer::new(1, None).unwrap();
         preparer.cancel(5);
         // Asked for after the cancelling: done.
-        preparer.send(5, Vec::new(), 1);
+        preparer.send(5, 5, Vec::new(), Vec::new(), 1);
         let until = Instant::now() + Duration::from_secs(20);
         let mut done = Vec::new();
         while done.is_empty() && Instant::now() < until {
@@ -308,9 +411,9 @@ mod tests {
         assert_eq!(done.len(), 1);
         // Asked for and then cancelled while the thread is at a large one
         // of somebody else's: what was not begun is never done.
-        preparer.send(6, sw_proto::pack::pack(&vec![0; CLIENT_VEHICLE_LIMIT]), 100);
+        preparer.send(6, 6, sw_proto::pack::pack(&vec![0; CLIENT_VEHICLE_LIMIT]), Vec::new(), 100);
         for i in 0..50 {
-            preparer.send(5, Vec::new(), i);
+            preparer.send(5, 5, Vec::new(), Vec::new(), i);
         }
         preparer.cancel(5);
         let until = Instant::now() + Duration::from_secs(60);
@@ -324,6 +427,51 @@ mod tests {
         let begun = left.iter().filter(|d| d.peer == 5 && d.begun).count();
         assert!(begun < 10, "{begun}");
         // Going away waits for the threads.
+        drop(preparer);
+    }
+
+    /// Two players bring a part of the same name: it is the first one's for
+    /// everybody, though his takes far longer to read, on another thread.
+    #[test]
+    fn a_mods_part_is_that_of_the_request_made_first() {
+        use crate::session::tests::{definitions, workbench_vehicle};
+        let pack = |name: &str, mass: u32, script: usize| {
+            let definition = format!("<definition type=\"66\" mass=\"{mass}\" lua_filename=\"s\"><voxels><voxel flags=\"1\"><position/></voxel></voxels></definition>");
+            [&1u32.to_le_bytes()[..], name.as_bytes(), b".xml\0", definition.as_bytes(), &[0, 1, 0], b"s\0", &(script as u32).to_le_bytes(), &vec![b' '; script]].concat()
+        };
+        let packs = |packs: &[Vec<u8>]| {
+            let mut out = (packs.len() as u16).to_le_bytes().to_vec();
+            for pack in packs {
+                out.extend((pack.len() as u32).to_le_bytes());
+                out.extend(pack);
+            }
+            sw_proto::pack::pack(&out)
+        };
+        let settings = [&[0u8; 2][..], &0u32.to_le_bytes(), &[0; 256 + 6]].concat();
+        let sent = sw_proto::pack::pack(&workbench_vehicle(&[("part", [0, 0, 0], settings)]));
+        for _ in 0..5 {
+            let catalog = definitions();
+            let mut preparer: Preparer<u32> = Preparer::new(2, Some(&catalog)).unwrap();
+            preparer.send(6, 60, sent.clone(), packs(&[pack("filler", 1, 6 << 20), pack("part", 11, 0)]), 11);
+            preparer.send(3, 30, sent.clone(), packs(&[pack("part", 12, 0)]), 11);
+            // One who brings none has the others' too.
+            preparer.send(5, 50, sent.clone(), Vec::new(), 11);
+            preparer.wait();
+            let done = preparer.finished();
+            assert_eq!(done.len(), 3);
+            for one in done {
+                let ready = one.result.unwrap();
+                let packs = &ready.definitions[0].packs;
+                assert_eq!((packs.len(), packs[0].name.as_str()), (1, "part"));
+                assert!(String::from_utf8_lossy(&packs[0].data).contains(&format!("mass=\"{}\"", one.with)));
+            }
+            // Not seen before the world takes the vehicle in.
+            assert!(catalog.clone().get("part").is_err());
+        }
+        // Threads that wait for their turn do not hold the server's end up.
+        let mut preparer: Preparer<u32> = Preparer::new(2, Some(&definitions())).unwrap();
+        preparer.send(6, 60, sent.clone(), packs(&[pack("filler", 1, 6 << 20)]), 0);
+        preparer.send(3, 30, sent, packs(&[pack("part", 12, 0)]), 0);
         drop(preparer);
     }
 

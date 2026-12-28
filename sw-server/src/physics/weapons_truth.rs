@@ -88,7 +88,7 @@ impl Scene {
             self.physics.tick_logic(&mut self.vehicles, self.tick);
             self.physics.keep_movables(loose);
             self.physics.hold_bombs(loose, &self.vehicles);
-            self.physics.movables_tick();
+            self.physics.movables_tick(&self.vehicles);
             self.physics.step(&mut self.vehicles, self.tick);
         }
     }
@@ -401,7 +401,7 @@ fn a_flare_sinks_and_drifts_under_its_parachute_as_the_originals() {
                 weather.tick(clock(3965, tick));
                 physics.board_mut().weather.clone_from(&weather);
                 physics.keep_movables(&loose);
-                physics.movables_tick();
+                physics.movables_tick(&[]);
                 physics.flares_tick(&mut loose, &mut || draw);
                 physics.step(&mut [], tick);
                 if seen.iter().any(|s| s.0 == tick) {

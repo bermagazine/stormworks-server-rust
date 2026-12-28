@@ -1,29 +1,97 @@
 //! The players' voice chat: requests 3 `send_voice_message` and 4
-//! `update_voice_state` (`sub_140698FF0` cases 3 and 4, v1.15.27).
+//! `update_voice_state` (`sub_1406EF370` cases 3 and 4, v1.15.33).
 //!
 //! A voice packet is passed on to every connected peer that has a player
-//! record, the talker too, as event 2 `voice_message` (`sub_14015D180`):
+//! record, the talker too, as event 2 `voice_message` (`sub_1401AD9A0`):
 //! the voice as it came, the talker, how far it carries and where it
 //! comes from relative to the listener. It is heard directly, with a
-//! range of 45 m (15 m before v1.15.33), or through the speaker that
-//! carries the talker loudest to that listener (`clamp01(1 - d / speaker range)`), when that one is
-//! louder than the direct voice (`clamp01(1 - d / 45)`).
+//! range of 45 m (15 in v1.15.27), or through the speaker that carries the
+//! talker loudest to that listener (`clamp01(1 - d / speaker range)`), when
+//! that one is louder than the direct voice (`clamp01(1 - d / 45)`).
 //!
-//! The speakers are the audio sinks of the game's list at `game+835368`
-//! (made by `sub_1402225D0`: the vehicles' speakers and the handheld
-//! radios, which fill them from microphones that pick up the talking
-//! players within 20 m, `sub_1406AC6E0`). Those audio paths are not
-//! ported: the server has no sinks, and every voice is heard directly.
-//! The talking flag of request 4 is kept for them.
+//! The speakers are the audio sinks of the manager's list (`+128`, made by
+//! `sub_140275820` of v1.15.33): the vehicles' speakers and headsets
+//! ([`sw_core::logic::audio`]) and the handheld radios (item 19, here). The
+//! microphones pick up the talking players - the flag of request 4 -
+//! within 20 m at the end of each tick (`sub_140702510`).
 
 use super::*;
+use crate::character as ch;
+use sw_core::chip::Composite;
+use sw_core::drive::seat::{SeatParams, SeatState};
+use sw_core::logic::audio::{Sink, Voice};
+use sw_core::logic::signal::{RadioRecord, REC_DATA};
+use sw_proto::object::Item;
 
-/// The direct voice's range, m (v1.15.33 `sub_1406EF370` case 3:
-/// `1 - d / 45.0`, and the float `0x42340000` given to `sub_1401AD9A0`;
-/// 15 in v1.15.26).
+/// The direct voice's range, m (`sub_1406EF370` case 3: `1 - d / 45.0`,
+/// and the float `0x42340000` given to `sub_1401AD9A0`).
 pub(super) const VOICE_RANGE: f32 = 45.0;
 
-/// One audio sink of `game+835368` (`sub_1402225D0`, 0x30 bytes).
+/// The handheld radio's item, and what a radio of a character has for a
+/// vehicle in its key.
+const RADIO: u32 = 19;
+const ON_FOOT: u32 = u32::MAX;
+/// How far a handheld radio reaches, m (`sub_140435360`: `+10100`).
+const REACH: f32 = 500.0;
+/// The seconds a full charge lasts while it is heard through: item 19 of
+/// the table at 0x140B18EB0 (entry +80, set at 0x140011C7D). It goes down
+/// by `charge / this * 0.016666668` a tick (`sub_14063F630`).
+const LASTS: f32 = 3000.0;
+
+/// The handheld remote control's item. It lasts as long as the radio does
+/// (entry +80 of the table).
+const REMOTE: u32 = 21;
+
+/// The radio each character has (`character+10056`), which its radio and
+/// its remote control work.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct Handheld {
+    /// What the item was when last used, `None` until then: whether it
+    /// transmits, its frequency, its charge out of a full one
+    /// (`sub_14063BB90` cases 19 and 21).
+    used: Option<(bool, i32, f32)>,
+    /// What it plays. It stays where the item was last carried.
+    sink: Sink,
+    remote: Remote,
+    /// The composite the radio sends (`+9664`): the remote control's.
+    data: Composite,
+}
+
+/// The remote control: a pilot seat in the character (`+10168`), fed by
+/// the keys of its player while it is switched on.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Remote {
+    /// The character is in its seat (`+10496`).
+    on: bool,
+    /// Made when it is first switched on, of the game's "seat".
+    params: Option<SeatParams>,
+    seat: SeatState,
+}
+
+impl Handheld {
+    /// Whether the player's keys go to the remote control.
+    pub(super) fn remote_in_use(&self) -> bool {
+        self.remote.on
+    }
+}
+
+/// A new radio's charge, and a new remote control's.
+fn charge() -> f32 {
+    sw_core::item::kind(RADIO as i32).map_or(100.0, |k| k.charge)
+}
+
+/// What is left of an item's charge after a tick in use.
+fn used_up(item: &mut Item, rate: u32) {
+    item.oxygen = (item.oxygen - charge() / LASTS * rate as f32 * 0.016_666_668).max(0.0);
+    item.is_active &= item.oxygen > 0.0;
+}
+
+/// Whether a radio is tuned to anything and has charge.
+fn works(item: &Item) -> bool {
+    item.uses as i32 != -1 && item.oxygen > 0.0
+}
+
+/// One audio sink of the manager's list (0x30 bytes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceSink {
     /// `+0`: the peers whose voice it carries.
@@ -71,8 +139,8 @@ fn clamp01(v: f64) -> f64 {
     }
 }
 
-/// The route of a voice to one listener (`sub_140698FF0` case 3,
-/// 0x1406997AC..): `from` is the talker's place as the loop has it -
+/// The route of a voice to one listener (`sub_1406EF370` case 3): `from`
+/// is the talker's place as the loop has it -
 /// which the original overwrites with the speaker's place whenever a
 /// listener hears the voice through one, so every later listener hears
 /// it from there (kept: the original's).
@@ -122,11 +190,15 @@ impl Sessions {
         // Peer +64. UNVERIFIED for a peer that has said nowhere yet: the
         // original's +64 is then what the record was made with.
         let mut from = self.peers[index].view_or_character().unwrap_or([0.0; 3]);
-        // The server has no audio sinks (see the module).
-        let sinks: &[VoiceSink] = &[];
+        let vehicles = self.world.iter().flat_map(|w| w.spawned()).filter_map(|v| v.logic.as_ref()).flat_map(|l| l.audio().sinks());
+        let carried = self.peers.iter().map(|p| &p.radio.sink).filter(|s| !s.peers.is_empty());
+        let sinks: Vec<VoiceSink> = vehicles
+            .chain(carried)
+            .map(|s| VoiceSink { peers: s.peers.clone(), range: s.range, noise: s.quality, position: s.at, only: s.only })
+            .collect();
         for p in self.peers.iter_mut().filter(|p| p.update_at.is_some()) {
             let at = p.view_or_character().unwrap_or([0.0; 3]);
-            let heard = route(&mut from, talker, p.peer_id, at, sinks);
+            let heard = route(&mut from, talker, p.peer_id, at, &sinks);
             let event = Event::VoiceMessage {
                 data: data.clone(),
                 str_20: Vec::new(),
@@ -138,6 +210,133 @@ impl Sessions {
                 through_speaker: heard.through_speaker,
             };
             send_event(p, &event, &mut self.log);
+        }
+    }
+
+    /// Event 40 `on_use_inventory_equipment` on the server's own copy of a
+    /// character: its radio goes as the item says (`sub_14063BB90`). A
+    /// remote control switched on takes the player's keys from the seat it
+    /// sits in, all of which that lets go; switched off it lets go itself
+    /// and sends nothing.
+    pub(super) fn equipment_used(&mut self, character: u32, item: &Item) {
+        if !matches!(item.item, RADIO | REMOTE) {
+            return;
+        }
+        let Some(p) = self.peers.iter_mut().find(|p| p.character.as_ref().is_some_and(|c| c.id as u32 == character)) else { return };
+        p.radio.used = Some((item.is_active, item.uses as i32, item.oxygen / charge()));
+        if item.item == RADIO {
+            return;
+        }
+        let analog = self.seats.block(character).is_some_and(|b| b.analog);
+        let remote = &mut p.radio.remote;
+        remote.on = item.is_active;
+        if remote.params.is_none() {
+            let seat = self.catalog.as_mut().and_then(|c| c.get("seat").ok());
+            remote.params = Some(seat.map_or_else(SeatParams::default, |d| SeatParams::of(&d)));
+        }
+        if !item.is_active {
+            remote.seat.input.let_go(analog);
+            p.radio.data = Composite::default();
+        } else if let Some(sitting) = self.seats.seat_of(character) {
+            let vehicle = self.world.as_mut().and_then(|w| w.spawned_mut().iter_mut().find(|v| v.id == sitting.place.vehicle));
+            if let Some(input) = vehicle.and_then(|v| v.logic.as_mut()).and_then(|l| l.seat_input(sitting.seat)) {
+                input.let_go(analog);
+            }
+        }
+    }
+
+    /// The remote controls' tick (`sub_140445A90`, `sub_14063F630` case
+    /// 21): the seat in each takes its player's keys, and what it gives is
+    /// what the character's radio sends while the item is on and charged.
+    fn remote_controls(&mut self, rate: u32) {
+        for p in &mut self.peers {
+            let Some(character) = p.character.as_mut() else { continue };
+            let Handheld { remote, data, .. } = &mut p.radio;
+            if remote.on {
+                if let Some(block) = self.seats.block(character.id as u32) {
+                    sw_core::drive::seat::feed(block, true, &mut remote.seat.input);
+                }
+            }
+            // A seat never made has no nodes, and nothing asks for more of it.
+            let Some(params) = &remote.params else { continue };
+            for slot in 1..=ch::SLOTS {
+                let Some(mut item) = ch::slot(character, slot).filter(|i| i.item == REMOTE) else { continue };
+                sw_core::drive::seat::tick(params, &mut remote.seat, remote.on);
+                if works(&item) && item.is_active {
+                    *data = remote.seat.data();
+                    used_up(&mut item, rate);
+                    ch::set_slot(character, slot, item);
+                }
+            }
+        }
+    }
+
+    /// The handheld radios' tick (`sub_14063F630` case 19): one that is
+    /// switched on sends its player, any other plays what it hears where
+    /// the player stands. It loses charge while it does either.
+    pub(super) fn handheld_radios(&mut self) {
+        let rate = self.clock_rate();
+        self.remote_controls(rate);
+        let Some(physics) = self.physics.as_mut() else { return };
+        for p in &mut self.peers {
+            let Some(character) = p.character.as_mut() else { continue };
+            let mut held = false;
+            let mut sends = None;
+            for item in (1..=ch::SLOTS).filter_map(|slot| ch::slot(character, slot)).filter(|i| i.item == RADIO) {
+                held = true;
+                if works(&item) && item.is_active {
+                    sends = Some(Voice { peers: vec![u32::from(p.peer_id)], quality: 1.0 });
+                }
+            }
+            let at = character.position();
+            // A radio never used has no power (`sub_140435360`): nothing
+            // hears it, and it nothing.
+            let heard = p.radio.used.and_then(|(transmitting, frequency, power)| {
+                let record = RadioRecord {
+                    key: (ON_FOOT, character.id as u32),
+                    flags: REC_DATA,
+                    frequency,
+                    range: REACH,
+                    power,
+                    position: at,
+                    dish: [0.0; 3],
+                    transmitting,
+                    data: p.radio.data,
+                };
+                physics.board_mut().handheld(record, sends.filter(|_| transmitting))
+            });
+            if !held {
+                continue;
+            }
+            let voice = heard.unwrap_or_default();
+            let sink = &mut p.radio.sink;
+            for slot in 1..=ch::SLOTS {
+                let Some(mut item) = ch::slot(character, slot).filter(|i| i.item == RADIO) else { continue };
+                if !works(&item) || item.is_active {
+                    sink.peers.clear();
+                } else {
+                    sink.peers.clone_from(&voice.peers);
+                    sink.quality = voice.quality;
+                    sink.at = at.map(|v| v as f32);
+                }
+                if works(&item) && (item.is_active || sink.carries) {
+                    used_up(&mut item, rate);
+                    ch::set_slot(character, slot, item);
+                }
+            }
+        }
+    }
+
+    /// The end of the tick for the microphones and speakers: who talks
+    /// where.
+    pub(super) fn gather_voices(&mut self) {
+        let talkers: Vec<(u16, [f64; 3])> =
+            self.peers.iter().filter(|p| p.talking).filter_map(|p| Some((p.peer_id, p.character.as_ref()?.position()))).collect();
+        for logic in self.world.iter_mut().flat_map(|w| w.spawned_mut()).filter_map(|v| v.logic.as_mut()).filter(|l| !l.audio().is_empty()) {
+            logic.gather_voices(&talkers);
+        }
+        for p in &mut self.peers {
+            p.radio.sink.carries = !p.radio.sink.peers.is_empty();
         }
     }
 
@@ -172,6 +371,16 @@ mod tests {
         // However far: the range is the client's to apply.
         let far = route(&mut from, 1, 3, [1010.0, 2.0, -5.0], &[]);
         assert_eq!((far.range, far.offset), (45.0, [-1000.0, 0.0, 0.0]));
+    }
+
+    /// A third of the voice is left 30 m from the talker: a speaker of 80 m
+    /// is louder there only within 53.3 m.
+    #[test]
+    fn the_voice_itself_counts_to_45_m() {
+        let from = [0.0; 3];
+        let through = |x: f32| route(&mut { from }, 1, 2, [30.0, 0.0, 0.0], &[sink(&[1], 80.0, [x, 0.0, 0.0], -1)]).through_speaker;
+        assert!(!through(30.0 + 54.0));
+        assert!(through(30.0 + 53.0));
     }
 
     /// A speaker that carries the talker louder than his own voice is

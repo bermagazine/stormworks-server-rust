@@ -32,8 +32,17 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap_or(0)).collect()
 }
 
-/// Every `request_spawn_vehicle` of a capture, with its second.
+/// Every `request_spawn_vehicle` of a capture, with its second; of a
+/// vehicle's file (`.xml`), one with the file's text for the vehicle
+/// ([`crate::prepare::prepare`] takes that in tests).
 pub(crate) fn recorded_spawns(path: &str) -> Vec<(f64, sw_proto::RequestSpawnVehicle)> {
+    if path.ends_with(".xml") {
+        let text = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let name = std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        // Beside where [`at_the_base`] puts the player.
+        let transform = sw_proto::Transform { pos: [-8050.0, 19.0, 11150.0], ..Default::default() };
+        return vec![(0.0, sw_proto::RequestSpawnVehicle { blob_90: sw_proto::pack::pack(&text), str_c0: name.into_bytes(), transform, ..Default::default() })];
+    }
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut out = Vec::new();
     for line in text.lines().filter(|l| l.len() > 4000 && field(l, "dir") == Some("c2s")) {
@@ -103,6 +112,8 @@ pub(crate) fn at_the_base_with(rom: &std::path::Path, war: bool) -> Option<(Sess
         vehicle_damage: war,
         player_damage: war,
         npc_damage: war,
+        // Only who is authorised may spawn (the account [`tick`] sends as).
+        authorized: vec![43],
         ..ServerConfig::default()
     };
     let mut s = Sessions::new();
@@ -662,7 +673,9 @@ fn an_armed_warhead_dropped_on_a_plate_goes_off_unless_ceasefire() {
 /// original's), the tick it is loaded (into the physics, event 43), the
 /// tick the client's requests for its data and state are answered, and
 /// the ticks after - each tick's time and its zones (`sw_core::prof`).
-/// Prints `physics: spawncost` lines; checks nothing.
+/// A vehicle's file (`<name>.xml|`) can stand for a recording: all but the
+/// translation of what a client sends. Prints `physics: spawncost` lines;
+/// checks nothing.
 ///
 /// ```text
 /// SW_GAME_ROM=<rom> SW_SPAWN_COST="<client-*.jsonl>|4,8;<other.jsonl>|2" [SW_SPAWN_COST_TICKS=150]
@@ -673,6 +686,8 @@ fn an_armed_warhead_dropped_on_a_plate_goes_off_unless_ceasefire() {
 /// definition as built, then every tick's vehicles (transforms, poses,
 /// state blocks) and what peer 2 was sent, encoded - written to that file
 /// (one line each), for comparing two builds byte for byte.
+/// `SW_SPAWN_PRINT_WITHOUT=<text>|<text>`: texts left out of the
+/// definitions' first, such as fields that only one of the two has.
 #[test]
 fn spawn_cost_end_to_end() {
     use std::fmt::Write as _;
@@ -691,6 +706,7 @@ fn spawn_cost_end_to_end() {
     }
     let ticks: u32 = std::env::var("SW_SPAWN_COST_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
     let print = std::env::var("SW_SPAWN_PRINT").ok();
+    let without = std::env::var("SW_SPAWN_PRINT_WITHOUT").unwrap_or_default();
     let mut fingerprint = String::new();
     let hash = |bytes: &[u8]| {
         let mut h = std::collections::hash_map::DefaultHasher::default();
@@ -773,7 +789,7 @@ fn spawn_cost_end_to_end() {
             eprintln!("physics: spawncost {label}: read, inside: {}", inside.join("; "));
             if print.is_some() {
                 for (k, d) in definitions.iter().enumerate() {
-                    let text = format!("{d:?}");
+                    let text = without.split('|').filter(|w| !w.is_empty()).fold(format!("{d:?}"), |text, w| text.replace(w, ""));
                     let _ = writeln!(fingerprint, "{label} definition {k}: {} bytes, {:016x}", text.len(), hash(text.as_bytes()));
                 }
             }

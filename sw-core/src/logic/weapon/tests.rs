@@ -125,7 +125,7 @@ fn a_loaded_gun_fires_one_round_with_its_recoil() {
     weapons.begin_tick();
     b.tick(&mut weapons, index);
     let fired = weapons.take_fired();
-    let Fired::Projectile { ammo, kind, position, velocity, direction, fuse } = fired[0] else { panic!("{fired:?}") };
+    let Fired::Projectile { ammo, kind, position, velocity, direction, fuse, .. } = fired[0] else { panic!("{fired:?}") };
     assert_eq!((ammo, kind, fuse), (6, 0, 0.0));
     assert!((length(velocity) - 800.0).abs() < 1e-2);
     assert!(direction[1] > 0.999);

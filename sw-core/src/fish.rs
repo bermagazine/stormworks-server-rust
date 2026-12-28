@@ -8,11 +8,12 @@
 //! `sub_14049A110`). `reference/notes/fish.md` has what was read.
 //!
 //! The manager's host-side population step (the spawn and despawn of
-//! `sub_14049A740`) is [`Wildlife::populate`]; the fish's own swimming
-//! (`sub_140425080`, `sub_1404277C0`, `sub_1404267E0`) moves a physics
-//! body of each fish and is not ported: a fish stays where it was made.
+//! `sub_14049A740`) is [`Wildlife::populate`]; how each fish swims and each
+//! crab walks is [`swim`].
 
 use std::sync::atomic::{AtomicU32, Ordering};
+
+pub mod swim;
 
 /// How many kinds there are (`0x43`).
 pub const KINDS: usize = 67;
@@ -38,7 +39,8 @@ pub struct Species {
     pub size: [f32; 3],
     /// +44: a scale of the body (`sub_140424810`, `sub_1404277C0`).
     pub f44: f32,
-    /// +48, as its bits (a float for the fish, 0 for the crabs).
+    /// +48, as its bits (a float for the fish, 0 for the crabs): how hard
+    /// it is to land (`sub_14063F630`).
     pub w48: u32,
     /// +52.
     pub f52: f32,
@@ -439,6 +441,7 @@ pub struct Fish {
     pub heading: [f32; 3],
     /// +192 `despawn_ticks`: ticks in a row it was far from every player.
     pub despawn_ticks: u32,
+    pub swim: swim::Swim,
 }
 
 impl Fish {
@@ -451,10 +454,9 @@ impl Fish {
     /// the state, `transform` (16 `f64`), the id, `state_ticks`, the three
     /// timers, `scale`, `turn_factor`, `door_stuck`, `target_heading`,
     /// `flee_heading` (3 `f32` each), `despawn_ticks`, `tranform_last` (16
-    /// `f64`), `current_anim`, `previous_anim`. A fish of the rewrite does
-    /// not move: its last transform is its transform, it flees along its
-    /// constructor's (0, 0, 1), and its animations are 0 (UNVERIFIED: what
-    /// `sub_140427540` sets them to was not read).
+    /// `f64`), `current_anim`, `previous_anim`. The last transform is given
+    /// as the present one, and the animations are 0 (UNVERIFIED: they are a
+    /// crab's, which clients pick themselves as it moves).
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.kind.to_le_bytes());
         out.extend_from_slice(&self.state.to_le_bytes());
@@ -469,7 +471,7 @@ impl Fish {
         for v in [self.scale, self.steer[0], self.steer[1]] {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        for v in self.heading.into_iter().chain([0.0f32, 0.0, 1.0]) {
+        for v in self.heading.into_iter().chain(self.swim.flee) {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(&self.despawn_ticks.to_le_bytes());
@@ -607,6 +609,7 @@ impl Wildlife {
             steer: [0.0, 0.0],
             heading,
             despawn_ticks: 0,
+            swim: swim::Swim::new(state),
         });
         id
     }
@@ -790,17 +793,6 @@ impl Wildlife {
             h.write(&mut out);
         }
         out
-    }
-
-    /// What of the per-fish update (`sub_140425080`) does not need the
-    /// fish's body: the scare timer counts down and the state's ticks up.
-    pub fn age(&mut self) {
-        for f in &mut self.fish {
-            if f.timers[0] > 0 {
-                f.timers[0] -= 1;
-            }
-            f.state_ticks = f.state_ticks.wrapping_add(1);
-        }
     }
 
     /// The fish event 106 is about this tick, round robin (`+1852`; the

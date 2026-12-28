@@ -29,7 +29,9 @@ lua-src = { path = "sw-script/lua-src" }
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# A panic ends the server all the same, but for one in the reading of what a
+# player sent (`sw-core/src/caught.rs`), which needs unwinding.
+panic = "unwind"
 
 # The physics library is far too slow unoptimised for the tests that drop
 # and float things; what is ours stays quick to build.

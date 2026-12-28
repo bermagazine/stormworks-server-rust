@@ -87,9 +87,6 @@ pub struct Fire {
     pub local: [f32; 16],
     /// `+216`: the object it belongs to, -1 for none.
     pub object: i32,
-    /// The square of the distance its object was loaded at (`obj+156`,
-    /// the streamer's).
-    pub load_d2: f32,
     /// The fire particles' emitter's store (`effect+48`).
     flames: f32,
     /// The smoke's (`effect+48`).
@@ -114,7 +111,6 @@ impl Default for Fire {
             parent: 0,
             local: IDENTITY,
             object: -1,
-            load_d2: 0.0,
             flames: 0.0,
             smoke: 0.0,
         }
@@ -182,6 +178,12 @@ impl Fire {
         }
     }
 
+    /// Whether its smoke is there (0x1404532C0, emitter `+48`): from a tenth
+    /// under the magnitude it goes off at.
+    pub fn smokes(&self) -> bool {
+        self.explosive && self.lit && (self.detonated || self.magnitude >= self.ignition - 0.1)
+    }
+
     /// Whether it is on fire, as `getFireData` tells it (`sub_1405ACB50`).
     pub fn burns(&self) -> bool {
         self.magnitude > 0.0
@@ -196,6 +198,9 @@ pub struct Chaff {
     /// takes it while it is above 0.
     pub left: f32,
 }
+
+/// How strong an explosive fire smokes before it goes off.
+pub const SMOKE: f32 = 0.60000002;
 
 /// The strength a cloud of a launcher's chaff starts at (event 118's
 /// `+40`, 0x43B40000 in `sub_1404483E0`).
@@ -296,7 +301,7 @@ impl WorldFires {
             }
             if me.explosive && me.lit && !me.detonated {
                 if me.magnitude >= me.ignition - 0.1 {
-                    me.smoke = emit_smoke(me.smoke, 0.6, rand);
+                    me.smoke = emit_smoke(me.smoke, SMOKE, rand);
                 }
                 if me.magnitude >= me.ignition {
                     me.detonated = true;

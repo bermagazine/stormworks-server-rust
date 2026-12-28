@@ -17,7 +17,7 @@ pub(crate) struct VehicleHit {
 
 /// `v` turned back by the rotation `q` (x, y, z, w): from the world into
 /// the body's frame.
-fn unturn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
+pub(super) fn unturn(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
     let [x, y, z, w] = q.map(f64::from);
     // The conjugate's rotation: t = 2 (-q.xyz x v), v + w t + (-q.xyz) x t.
     let (qx, qy, qz) = (-x, -y, -z);
@@ -386,16 +386,14 @@ impl Physics {
                 if hull.is_some() && contact.bodies[1 - side] == hull {
                     continue;
                 }
-                // HardContact points are in this port's piece-oriented body
-                // frame; event 52 carries the type-5 component's local frame.
-                let local = contact.local[side].map(|v| v as f32);
-                let dot = |axis: [f32; 3]| local[0] * axis[0] + local[1] * axis[1] + local[2] * axis[2];
                 out.push(BladeStrike {
                     vehicle_id: owner.vehicle,
                     body,
                     // The component's cell from the centre of mass.
                     position: [0, 1, 2].map(|i| blades.hub[i] - centre[i]),
-                    normal: [dot(blades.x), dot(blades.axis), dot(blades.z)],
+                    // The point in the blades' body's own frame, which is
+                    // the part's (`active_blades_part`).
+                    normal: contact.local[side].map(|v| v as f32),
                     amount,
                     radius: (amount / 2000.0).min(4.0),
                 });
@@ -417,11 +415,9 @@ impl Physics {
     pub(crate) fn blade_local(&self, vehicles: &[Vehicle], vehicle: u32, key: u64, point: [f64; 3]) -> Option<[f32; 3]> {
         let owner = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
         let (is_rotor, index, id) = owner.parts.blade_bodies().find(|(_, _, id)| id.key() == key)?;
-        let (_, blades) = blades_of(vehicles.iter().find(|v| v.id == vehicle)?, is_rotor, index)?;
+        blades_of(vehicles.iter().find(|v| v.id == vehicle)?, is_rotor, index)?;
         let f = self.space.frame(id)?;
-        let local = unturn(f.rotation, [0, 1, 2].map(|i| point[i] - f.centre[i])).map(|v| v as f32);
-        let dot = |axis: [f32; 3]| local[0] * axis[0] + local[1] * axis[1] + local[2] * axis[2];
-        Some([dot(blades.x), dot(blades.axis), dot(blades.z)])
+        Some(unturn(f.rotation, [0, 1, 2].map(|i| point[i] - f.centre[i])).map(|v| v as f32))
     }
 
     /// The first thing a ray from `from` to `to` meets, when that is a

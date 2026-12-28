@@ -278,6 +278,11 @@ pub struct Streamer {
     pub loading: Vec<Pending>,
     /// The objects not loaded, in the order they were put in the tree.
     pub away: Away,
+    /// The objects an addon despawned (those not loaded, and any at once):
+    /// they go at the end of the tick.
+    pub discarded: Vec<u32>,
+    /// The vehicles an addon despawned (`V+0`): so do they.
+    pub despawned: Vec<u32>,
     /// `obj+156` of each object loaded by the streamer: the square of the
     /// distance it was loaded at (0 for one made loaded, as the
     /// constructor leaves it).
@@ -343,7 +348,7 @@ pub struct Pending {
 }
 
 impl Streamer {
-    /// For tests: the pass runs in the next tick.
+    /// The next tick of the counter runs the pass.
     pub fn pass_next_tick(&mut self) {
         self.counter = 0;
     }
@@ -787,12 +792,20 @@ pub struct Kept {
     /// The container's unload byte (`S+0`): let go at the top of the next
     /// manager tick (a vehicle sent back to its workbench, `sub_140602A30`).
     pub unload_now: bool,
-    /// Where a vehicle sent back to its workbench is to be loaded again:
-    /// the original puts it in the record (`V+16`) while the container,
-    /// which keeps moving until the next manager tick lets it go, has the
-    /// bodies' place; here one transform is both, and the bodies' would
-    /// win, so it waits here until the vehicle is let go.
+    /// Where a loaded vehicle sent back to its workbench, or put somewhere
+    /// by an addon, is to be loaded again: the original puts it in the
+    /// record (`V+16`) while the container, which keeps moving until the
+    /// next manager tick lets it go, has the bodies' place; here one
+    /// transform is both, and the bodies' would win, so it waits here until
+    /// the vehicle is let go.
     pub home: Option<sw_proto::Transform>,
+    /// The record is where the first body is, not where the vehicle was put:
+    /// so from its first load on (`V+16 = L+400`, the first body's rigid
+    /// body, `sub_140538AF0`); see [`crate::vehicle::Vehicle::frame`].
+    pub placed: bool,
+    /// One of the recorded world's own vehicles, whoever made it there
+    /// ([`crate::world::World::adopt_recorded`]).
+    pub recorded: bool,
     /// `V+1` `is_discard` (`server.despawnVehicle(id, false)`): despawned
     /// when it is let go.
     pub discard: bool,
@@ -931,6 +944,66 @@ mod tests {
         assert_eq!(b.bounds.min, [-33.0, -3.0, -503.0]);
         assert_eq!(b.bounds.max, [33.0, 3.0, 503.0]);
         assert!(!b.add(&r), "once");
+    }
+
+    /// Five rocket darts of ours, burning on under the sea and through its
+    /// floor at 600 m/s on the original (v1.15.33, 2026-12-28; places from
+    /// the player, metres, and metres a second at four passes): each was
+    /// let go at the pass the rules here say, 2.5 to 4.2 km away - three
+    /// kept each other for two passes as their boxes met. Nothing but this
+    /// takes a vehicle out of the depth.
+    #[test]
+    fn the_original_lets_rockets_under_the_sea_floor_go_by_their_distance() {
+        type Dart = (u32, [f64; 3], [f64; 3]);
+        let passes: [(&[Dart], &[u32]); 4] = [
+            (
+                &[
+                    (1, [1512.2, -98.5, -1910.0], [410.5, -13.0, -475.8]),
+                    (2, [1899.3, -98.5, -1402.4], [515.0, -8.6, -359.2]),
+                    (3, [2219.5, -28.2, -645.8], [609.2, 25.4, -180.1]),
+                    (4, [1311.0, -92.6, -1758.1], [370.9, -7.1, -512.2]),
+                    (5, [539.5, -80.6, -1635.5], [140.0, -1.0, -603.9]),
+                ],
+                &[],
+            ),
+            (
+                &[
+                    (1, [1929.0, -104.3, -2391.4], [405.3, 0.5, -467.0]),
+                    (2, [2427.5, -109.6, -1773.1], [520.3, -15.3, -369.0]),
+                    (3, [2838.6, -8.4, -831.1], [608.9, 14.0, -183.6]),
+                    (4, [1687.5, -105.1, -2278.3], [367.0, -6.9, -507.2]),
+                    (5, [684.4, -82.1, -2244.9], [164.7, 69.2, -523.1]),
+                ],
+                &[3],
+            ),
+            (
+                &[
+                    (1, [2323.2, -104.4, -2845.6], [342.6, -2.8, -394.6]),
+                    (2, [2925.4, -128.2, -2128.8], [428.3, -20.7, -307.9]),
+                    (4, [2034.5, -97.3, -2735.2], [304.1, 5.7, -376.3]),
+                    (5, [867.6, -86.8, -2412.4], [155.5, 2.6, -120.5]),
+                ],
+                &[5],
+            ),
+            (
+                &[
+                    (1, [2635.1, -109.9, -3203.8], [275.1, -8.2, -315.3]),
+                    (2, [3313.1, -151.4, -2408.2], [340.9, -24.4, -246.2]),
+                    (4, [2313.6, -96.4, -3082.6], [246.8, -1.4, -311.8]),
+                ],
+                &[1, 2, 4],
+            ),
+        ];
+        for (n, (darts, gone)) in passes.iter().enumerate() {
+            let mut records: Vec<Record> = darts
+                .iter()
+                .map(|(id, at, speed)| Record { speed: *speed, ..record(*id, Stage::Active, *at) })
+                .collect();
+            let all: Vec<usize> = (0..records.len()).collect();
+            let mut let_go: Vec<u32> = pass(&[player(1, [0.0; 3])], &mut records, &all).unloads.into_iter().flatten().collect();
+            let_go.sort_unstable();
+            assert_eq!(let_go, *gone, "pass {n}");
+        }
     }
 
     #[test]

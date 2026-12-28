@@ -109,17 +109,23 @@ pub(super) struct Poses {
 /// What the Bullet side is asked to do (`bullet::bullet_character`).
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CharacterOp {
-    Make { bodies: CharacterBodies, poses: Poses },
-    Place { bodies: CharacterBodies, poses: Poses },
+    Make { bodies: CharacterBodies, poses: Poses, still: bool },
+    /// `stop`: the velocities and spins 0 after the move.
+    Place { bodies: CharacterBodies, poses: Poses, stop: bool },
     Hitbox { stand_in: BodyId, radius: f64, height: f64, pose: ([f64; 3], [f64; 4]) },
     PlaceHitbox { stand_in: BodyId, pose: ([f64; 3], [f64; 4]) },
-    RagdollBone { stand_in: BodyId, radius: f64, height: f64, made_at: [f64; 3], pose: ([f64; 3], [f64; 4]), velocity: [f64; 3] },
+    RagdollBone { stand_in: BodyId, make: RagdollMake, radius: f64, height: f64, made_at: [f64; 3], pose: ([f64; 3], [f64; 4]), velocity: [f64; 3] },
     RagdollJoint { parent: BodyId, child: BodyId, frames: [Mat64; 2], swing: f64, twist: f64 },
+    Apart { a: BodyId, b: BodyId },
     RagdollForce { stand_in: BodyId, force: [f64; 3] },
     PlaceRagdollBone { stand_in: BodyId, pose: ([f64; 3], [f64; 4]) },
     Seat { bodies: CharacterBodies, on: Option<(BodyId, Mat64)> },
     Unseat { bodies: CharacterBodies },
     Still { bodies: CharacterBodies },
+    /// A character the server moves itself ([`super::npcs`]).
+    Npc(super::npcs::NpcOp),
+    Water { bodies: CharacterBodies, force: [f64; 3], spin_damping: f64 },
+    Ghosts { bodies: CharacterBodies, upper: ([f64; 3], [f64; 4]), foot: [f64; 3] },
 }
 
 /// The masses `sub_140449740` gives a character's bodies when it sits
@@ -137,11 +143,13 @@ pub type Mat64 = [f64; 16];
 /// -1057): they meet everything but one another.
 pub const RAGDOLL_GROUP: i32 = 0x420;
 pub const RAGDOLL_MASK: i32 = -1057;
-/// A ragdoll body's mass, damping (linear, angular), friction and
-/// sleeping thresholds (linear, angular), as `sub_1403EEF40` gives them.
+/// A ragdoll body's mass, damping (linear, angular), how long it counts as
+/// having been at rest (`sub_1401089D0`, no friction: 0x1401030A0 writes
+/// the deactivation time) and sleeping thresholds (linear, angular), as
+/// `sub_1403EEF40` gives them.
 pub const RAGDOLL_MASS: f32 = 12.5;
 pub const RAGDOLL_DAMPING: (f32, f32) = (0.050_000_001, 0.850_000_02);
-pub const RAGDOLL_FRICTION: f32 = 0.800_000_01;
+pub const RAGDOLL_IDLE: f32 = 0.800_000_01;
 pub const RAGDOLL_SLEEP: (f32, f32) = (1.6, 2.5);
 /// The cone twists' softness and bias (`sub_1400F9130`'s last two: the
 /// floats 0x3F19999A, 0x3E4CCCCD; the relaxation stays 1) and damping
@@ -149,6 +157,18 @@ pub const RAGDOLL_SLEEP: (f32, f32) = (1.6, 2.5);
 pub const RAGDOLL_SOFTNESS: f32 = 0.6;
 pub const RAGDOLL_BIAS: f32 = 0.2;
 pub const RAGDOLL_JOINT_DAMPING: f32 = 1.0;
+
+/// What a ragdoll's body is made of: a character's, a creature's or a
+/// kraken's.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RagdollMake {
+    pub mass: f32,
+    /// Its filter group and mask, if it has its own.
+    pub groups: Option<(i32, i32)>,
+    pub damping: (f32, f32),
+    /// It never sleeps.
+    pub wakeful: bool,
+}
 
 /// A world matrix (by columns) as a place and a turn (x, y, z, w).
 pub fn pose_of_matrix(m: &[f64; 16]) -> ([f64; 3], [f64; 4]) {
@@ -195,7 +215,7 @@ pub fn matrix_of_pose(at: [f64; 3], q: [f64; 4]) -> Mat64 {
 }
 
 /// `m`'s row `r` (the game's axes: X, Y, Z) of a rotation (x, y, z, w).
-fn axis(q: [f64; 4], r: usize) -> [f64; 3] {
+pub(super) fn axis(q: [f64; 4], r: usize) -> [f64; 3] {
     let turn = Rotation::from_xyzw(q[0], q[1], q[2], q[3]);
     let v = turn * [Vector::X, Vector::Y, Vector::Z][r];
     [v.x, v.y, v.z]
@@ -213,22 +233,27 @@ impl Space {
     /// crouched capsule 0.45 below, the upper ghost 0.22 above the standing
     /// capsule, the foot's ghost at the foot.
     pub fn add_character(&mut self, position: [f64; 3]) -> CharacterBodies {
+        self.make_character(position, true)
+    }
+
+    /// [`Space::add_character`]'s bodies, `still` for one a client moves.
+    pub(super) fn make_character(&mut self, position: [f64; 3], still: bool) -> CharacterBodies {
         let mut make = |at: [f64; 3]| {
             let body = RigidBodyBuilder::kinematic_position_based().translation(Vector::new(at[0], at[1], at[2]));
             BodyId(self.world.bodies.insert(body))
         };
         let crouched_at = [position[0], position[1] - f64::from(CROUCHED_DROP), position[2]];
         let bodies = CharacterBodies { standing: make(position), crouched: make(crouched_at), foot: make(position) };
-        let still = [0.0, 0.0, 0.0, 1.0];
+        let unturned = [0.0, 0.0, 0.0, 1.0];
         let poses = Poses {
-            standing: (position, still),
-            crouched: (crouched_at, still),
-            foot: (position, still),
-            upper_ghost: ([position[0], position[1] + f64::from(UPPER_GHOST_RISE), position[2]], still),
+            standing: (position, unturned),
+            crouched: (crouched_at, unturned),
+            foot: (position, unturned),
+            upper_ghost: ([position[0], position[1] + f64::from(UPPER_GHOST_RISE), position[2]], unturned),
             foot_ghost: position,
         };
         if self.bullet.is_some() {
-            self.bullet_character(CharacterOp::Make { bodies, poses });
+            self.bullet_character(CharacterOp::Make { bodies, poses, still });
         }
         bodies
     }
@@ -240,6 +265,12 @@ impl Space {
     /// foot's ghosts to where the foot is now plus its velocity for a tick
     /// (unturned); then the three bodies' velocities and spins are 0.
     pub fn place_character(&mut self, bodies: CharacterBodies, position: [f64; 3], rotation: [f64; 4]) {
+        self.put_character(bodies, position, rotation, true);
+    }
+
+    /// [`Space::place_character`]; without `stop` the mover alone
+    /// (`sub_1403EBC50`), the bodies' velocities kept.
+    pub(super) fn put_character(&mut self, bodies: CharacterBodies, position: [f64; 3], rotation: [f64; 4], stop: bool) {
         let up = axis(rotation, 1);
         let foot_now = self.character_foot(bodies);
         let poses = Poses {
@@ -258,7 +289,7 @@ impl Space {
             }
         }
         if self.bullet.is_some() {
-            self.bullet_character(CharacterOp::Place { bodies, poses });
+            self.bullet_character(CharacterOp::Place { bodies, poses, stop });
         }
     }
 
@@ -300,6 +331,30 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_character(CharacterOp::Still { bodies });
         }
+    }
+
+    /// What the entity tick of a character that sits puts on its standing
+    /// capsule for the next step (0x1403E8AE0.. of `sub_1403E6FA0`): the
+    /// water's push at its centre (`sub_1400F7C60`, which wakes it unless
+    /// the push is nothing) and its damping, 0 and `spin_damping`
+    /// (`sub_1400F7D20`). The seat's constraint hands it on to the vehicle.
+    /// On the kinematic capsule of one that stands it does nothing.
+    pub fn water_on_character(&mut self, bodies: CharacterBodies, force: [f32; 3], spin_damping: f32) {
+        if self.bullet.is_some() {
+            self.bullet_character(CharacterOp::Water { bodies, force: force.map(f64::from), spin_damping: f64::from(spin_damping) });
+        }
+    }
+
+    /// A seated character's ghosts after a step (`sub_1403ECB20`): the
+    /// upper one to the standing capsule, the foot's to where the foot will
+    /// be a tick on. Returned is the capsule's matrix and that way of the
+    /// foot; `None` where the world has no such bodies.
+    pub fn follow_character(&mut self, bodies: CharacterBodies) -> Option<(Mat64, [f64; 3])> {
+        let (at, turn, _) = self.bullet_body_pose(bodies.standing)?;
+        let (foot, v) = self.character_foot(bodies)?;
+        let ahead = v.map(|v| f64::from(v as f32 / 60.0));
+        self.bullet_character(CharacterOp::Ghosts { bodies, upper: (at, turn), foot: [0, 1, 2].map(|k| foot[k] + ahead[k]) });
+        Some((matrix_of_pose(at, turn), ahead))
     }
 
     /// Where the foot is and how fast it goes, as the game's wrapper of it
@@ -352,12 +407,39 @@ impl Space {
     /// `velocity` (`sub_1400F7AC0`) and roused. Bullet simulates it; none
     /// without Bullet.
     pub fn add_ragdoll_bone(&mut self, radius: f32, height: f32, made_at: [f64; 3], at: &Mat64, velocity: [f32; 3]) -> BodyId {
+        let make = RagdollMake { mass: RAGDOLL_MASS, groups: Some((RAGDOLL_GROUP, RAGDOLL_MASK)), damping: RAGDOLL_DAMPING, wakeful: true };
+        self.add_limb(make, radius, height, made_at, at, velocity)
+    }
+
+    /// The same for a creature (`sub_1404317B0`): 1088 / -1089, by its
+    /// weight, damping 0.1 / 0.95, and it may sleep.
+    pub fn add_creature_limb(&mut self, limb: &crate::creature::model::Limb, made_at: [f64; 3], velocity: [f32; 3]) -> BodyId {
+        let make = RagdollMake { mass: limb.mass, groups: Some((0x440, -1089)), damping: (0.1, 0.949_999_99), wakeful: false };
+        self.add_limb(make, limb.radius, limb.height, made_at, &limb.pose, velocity)
+    }
+
+    /// One of a kraken's bodies (`sub_140449B00`): it meets all but the one
+    /// it hangs on ([`Space::keep_apart`]) and never sleeps.
+    pub fn add_kraken_limb(&mut self, limb: &crate::creature::model::Limb, made_at: [f64; 3]) -> BodyId {
+        let make = RagdollMake { mass: limb.mass, groups: None, damping: (0.1, 0.949_999_99), wakeful: true };
+        self.add_limb(make, limb.radius, limb.height, made_at, &limb.pose, [0.0; 3])
+    }
+
+    /// Two bodies no longer meet each other (`sub_140109300`).
+    pub fn keep_apart(&mut self, a: BodyId, b: BodyId) {
+        if self.bullet.is_some() {
+            self.bullet_character(CharacterOp::Apart { a, b });
+        }
+    }
+
+    fn add_limb(&mut self, make: RagdollMake, radius: f32, height: f32, made_at: [f64; 3], at: &Mat64, velocity: [f32; 3]) -> BodyId {
         let (p, _) = pose_of_matrix(at);
         let body = RigidBodyBuilder::kinematic_position_based().translation(Vector::new(p[0], p[1], p[2]));
         let stand_in = BodyId(self.world.bodies.insert(body));
         if self.bullet.is_some() {
             let op = CharacterOp::RagdollBone {
                 stand_in,
+                make,
                 radius: f64::from(radius),
                 height: f64::from(height),
                 made_at,
@@ -406,6 +488,12 @@ impl Space {
     /// step: the entity's `+1801` (its list of points not empty).
     pub fn character_grounded(&self, bodies: CharacterBodies) -> bool {
         !self.ghost_touches(super::Ghost(bodies.standing.0, FOOT_GHOST_SLOT)).is_empty()
+    }
+
+    /// The body the foot's ghost touches, the first that is one (what
+    /// `+1808..+1816` are read from).
+    pub fn character_stands_on(&self, bodies: CharacterBodies) -> Option<BodyId> {
+        self.ghost_touches(super::Ghost(bodies.standing.0, FOOT_GHOST_SLOT)).iter().find_map(|t| t.body)
     }
 
     /// A character's body's velocity as its wrapper holds it after the

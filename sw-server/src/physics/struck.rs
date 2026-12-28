@@ -3,7 +3,7 @@
 //! a blast, and of what an invulnerable vehicle is spared. Under Bullet,
 //! as the server runs.
 
-use super::damage::{Met, QUIET_TICKS};
+use super::damage::{unturn, Met, QUIET_TICKS};
 use super::weapons::{Field, Range};
 use super::Physics;
 use crate::vehicle::{Definition, Vehicle};
@@ -145,7 +145,7 @@ fn rounds_and_blasts_find_the_body_of_wheels_skis_and_plates() {
         let mut out = Vec::new();
         let mut seed = 1;
         let effects = |vehicles: &[Vehicle], physics: &mut Physics, shots: &mut Projectiles, out: &mut Vec<Effect>, seed: &mut u32| {
-            let mut field = Field { physics, vehicles, vehicle_damage: true, player_damage: true, seed, boxes: Default::default() };
+            let mut field = Field { physics, vehicles, vehicle_damage: true, player_damage: true, npc_damage: true, seed, boxes: Default::default() };
             shots.process(&mut field, true, |_| false, out);
         };
         effects(&vehicles, &mut physics, &mut shots, &mut out, &mut seed);
@@ -246,6 +246,60 @@ fn blades_are_struck_by_contacts_above_500_newton_seconds() {
     });
 }
 
+/// The blade a point is on is the one event 52 names, however the rotor is
+/// turned in the vehicle: the point goes in the blades' own frame, which is
+/// the part's (`sub_1404033B0` of v1.15.33 takes it as it comes).
+#[test]
+fn each_blade_of_a_turned_rotor_is_the_one_struck() {
+    with_backend(Backend::Bullet, || {
+        for (name, r) in [
+            ("as it is", PLAIN),
+            ("a quarter round", "0,0,1,0,1,0,-1,0,0"),
+            ("half round", "-1,0,0,0,1,0,0,0,-1"),
+            ("upside down", DOWN),
+            ("tail rotor", "0,1,0,-1,0,0,0,0,1"),
+            ("nose propeller", "1,0,0,0,0,1,0,-1,0"),
+            ("the format's own", "0,0,1,-1,0,0,0,-1,0"),
+        ] {
+            let mut vehicles = vec![vehicle("heavy", &[("rotor", r, [8, 8, 8])], [0.0, 150.0, 0.0])];
+            let mut physics = standing(&mut vehicles[0]);
+            physics.step(&mut vehicles, 1);
+            let id = physics.bodies[0].parts.blade_bodies().next().unwrap().2;
+            let blades = vehicles[0].logic.as_ref().unwrap().drive().rotors[0].blades.unwrap();
+            let hub = physics.space.frame(id).unwrap().centre;
+            for (i, (at, _)) in blades.blades().enumerate() {
+                let local = physics.blade_local(&vehicles, 1, id.key(), [0, 1, 2].map(|k| hub[k] + f64::from(at[k]))).unwrap();
+                assert_eq!(blades.blade_at((1 << blades.count) - 1, local), Some(i as u32), "{name}: {local:?}");
+            }
+        }
+        // And a contact's: the place on the ground it was met at, seen from
+        // the blades (as they are at the end of the tick).
+        let (mut strikes, mut out) = (0, 0);
+        for (r, height) in [DOWN, "-1,0,0,0,-1,0,0,0,1", "0,0,1,0,-1,0,1,0,0"].iter().flat_map(|r| [4.0, 8.0, 16.0].map(|h| (*r, h))) {
+            let mut vehicles = vec![vehicle("heavy", &[("rotor", r, [2, -1, 1])], [0.0, 101.0 + height, 0.0])];
+            let mut physics = standing(&mut vehicles[0]);
+            let (_, _, blades) = physics.bodies[0].parts.blade_bodies().next().unwrap();
+            for tick in 1..=240 {
+                physics.step(&mut vehicles, tick);
+                let hard = physics.space.hard_contacts();
+                let hull = physics.bodies[0].pieces[0].id;
+                let ours = hard.iter().filter(|c| c.bodies.contains(&Some(blades)) && !c.bodies.contains(&Some(hull)));
+                let f = physics.space.frame(blades).unwrap();
+                for (c, s) in ours.zip(physics.blade_strikes(&vehicles, true)) {
+                    let ground = c.local[usize::from(c.bodies[0] == Some(blades))];
+                    let seen = unturn(f.rotation, [0, 1, 2].map(|k| ground[k] - f.centre[k]));
+                    let apart = (0..3).map(|k| (seen[k] - f64::from(s.normal[k])).powi(2)).sum::<f64>().sqrt();
+                    assert!(apart < 0.5, "{r}: {seen:?} {:?}", s.normal);
+                    strikes += 1;
+                    out += u32::from(seen[0].hypot(seen[2]) > 1.0);
+                }
+            }
+        }
+        println!("physics: {strikes} strike(s) on turned blades, {out} far out");
+        assert!(out > 3);
+    });
+}
+
 /// Contacts between the blades of one vehicle and the hull of another as
 /// the original v1.15.33 told them, both sides of each (amounts of the
 /// events 52 of kinds 1 and 0): both vehicles were 22510 kg with one
@@ -308,7 +362,7 @@ fn a_vehicles_box_for_a_blast_does_not_go_by_its_heading() {
             vehicles[0].transform.rot = [0.0, half.sin(), 0.0, half.cos()];
             let mut physics = standing(&mut vehicles[0]);
             let mut seed = 1;
-            let field = Field { physics: &mut physics, vehicles: &vehicles, vehicle_damage: true, player_damage: true, seed: &mut seed, boxes: Default::default() };
+            let field = Field { physics: &mut physics, vehicles: &vehicles, vehicle_damage: true, player_damage: true, npc_damage: true, seed: &mut seed, boxes: Default::default() };
             let at = Blast::vehicle(&field, 1).unwrap();
             assert!(!at.invulnerable);
             assert_eq!(at.bodies.len(), 1);

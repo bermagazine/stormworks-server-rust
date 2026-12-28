@@ -41,6 +41,10 @@ use super::*;
 /// `+28 * 0.5` and `+28`).
 const EMP_TICKS: u32 = 3600;
 const EMP_REACH: f32 = 500.0;
+/// With so many projectiles in flight, mod parts' scripts make no more: a
+/// bound of this server's, each costs a ray every tick. Guns are not held to
+/// it.
+const SCRIPTED_MOST: usize = 4096;
 
 impl Sessions {
     /// After the world's step: what the weapons made, a tick of flight of
@@ -65,18 +69,23 @@ impl Sessions {
             self.projectiles = Default::default();
             return;
         };
+        for shell in self.projectiles.list.iter().filter(|p| p.age == 0) {
+            self.noises.shell(shell.position, projectile::ammo_of(shell.ammo).mass);
+        }
         let range = crate::physics::Range { physics, vehicles: world.spawned(), weather: Some(&self.sky.weather) };
         self.projectiles.fly(&range);
         let vehicle_damage = world.settings().is_some_and(|s| s.vehicle_damage);
         let player_damage = world.settings().is_some_and(|s| s.player_damage);
+        let npc_damage = world.settings().is_some_and(|s| s.npc_damage);
         let mut seed = self.host_seed;
         let mut effects = Vec::new();
         {
-            let mut field = crate::physics::Field { physics, vehicles: world.spawned(), vehicle_damage, player_damage, seed: &mut seed, boxes: Default::default() };
+            let mut field = crate::physics::Field { physics, vehicles: world.spawned(), vehicle_damage, player_damage, npc_damage, seed: &mut seed, boxes: Default::default() };
             let loose = &self.loose;
             let bomb_exists = |id: u32| loose.iter().any(|o| o.id as u32 == id && o.kind() == projectile::BOMB);
             self.projectiles.process(&mut field, true, bomb_exists, &mut effects);
         }
+        physics.board_mut().blasts.append(&mut self.projectiles.heard);
         self.host_seed = seed;
         // The vehicles a blast destroys go after the pass (`sub_1404A1E80`
         // only marks them, rec+1 / rec+69, and appends their ids for
@@ -111,7 +120,8 @@ impl Sessions {
     /// What one weapon made, as the host makes it known.
     fn weapon_fired(&mut self, vehicle_id: u32, fired: Fired) {
         match fired {
-            Fired::Projectile { ammo, kind, position, velocity, direction, fuse } => {
+            Fired::Projectile { scripted: true, .. } if self.projectiles.list.len() >= SCRIPTED_MOST => {}
+            Fired::Projectile { ammo, kind, position, velocity, direction, fuse, .. } => {
                 // Not the original's (`--scripts-near`): a player who holds
                 // this vehicle without its scripts does not fire its guns on
                 // his copy (their fire control is in the scripts), so he is
@@ -276,6 +286,8 @@ impl Sessions {
             }
             Effect::HurtCharacter { id, amount, head, explosive, local } => {
                 self.tell_everyone_item(&damage_character(id, amount, head, explosive, local));
+                self.npc_struck(id, sw_core::vitals::Blow { amount, head, explosive, fire: false });
+                self.struck(id, amount);
             }
             Effect::Destroy { vehicle } => {
                 self.info(format!("vehicle {vehicle} destroyed by a blast"));
