@@ -174,8 +174,11 @@ impl WaveScale {
         let s = f64::from(SCALE_TEXTURE);
         let u = (((s * x) as f32 + 0.5) * 256.0) - 0.5;
         let v = (((s * z) as f32 + 0.5) * 256.0) - 0.5;
-        let x0 = ((u.floor() + 0.5).floor() as i32).max(0);
-        let z0 = ((v.floor() + 0.5).floor() as i32).max(0);
+        // `cvttss2si` makes the least int of what no int holds, which is
+        // held at 0 (0x140225B2C, 0x140225B68).
+        let whole = |v: f32| if v < 2_147_483_648.0 { (v as i32).max(0) } else { 0 };
+        let x0 = whole((u.floor() + 0.5).floor());
+        let z0 = whole((v.floor() + 0.5).floor());
         let fx = u - x0 as f32;
         let fz = v - z0 as f32;
         let (xa, xb) = (x0.min(255) as usize, (x0 + 1).min(255) as usize);
@@ -1372,6 +1375,19 @@ impl crate::buoyancy::Surface for Patch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place no int of the map's texels holds is looked up at its first
+    /// one, as `cvttss2si` has it, on either side.
+    #[test]
+    fn the_map_of_the_waves_has_an_end() {
+        let map = WaveScale::of_client([(0, 0)]);
+        assert!(map.at(0.0, 0.0) < 0.5 && map.at(100_000.0, 0.0) == 1.0);
+        for far in [1e9, 4.4e12, 5e12, 1e300, f64::INFINITY, f64::NAN] {
+            for at in [[far, 0.0], [0.0, far], [-far, -far]] {
+                map.at(at[0], at[1]);
+            }
+        }
+    }
 
     /// The mesh built ahead ([`Ocean::prepare`]) is the mesh the first
     /// question of the next tick would build: two seas of one seed under a

@@ -157,10 +157,6 @@ impl Default for Gunman {
 /// (0x140613750: `(int)20.0 + 6`; its hands are there long before).
 const MAGAZINE_IN: u32 = 26;
 
-/// `sub_140204E60`: the least spread of any gun held in hands (settings
-/// `+260`).
-const LEAST_SPREAD: f32 = 0.002;
-
 impl Gunman {
     /// The scene's tick of it (0x140613750). True when a full magazine is in
     /// the gun: an NPC's never run out.
@@ -220,7 +216,7 @@ impl Gunman {
     fn fire(&mut self, gun: &Gun, from: [f64; 3], at: [f64; 3], velocity: [f32; 3]) -> Shot {
         self.wait = gun.every;
         let kicked = (self.kick[0] * self.kick[0] + self.kick[1] * self.kick[1] + self.kick[2] * self.kick[2]).sqrt();
-        let spread = ((kicked * 0.5) + gun.spread) * 0.75 + LEAST_SPREAD;
+        let spread = ((kicked * 0.5) + gun.spread) * 0.75 + crate::constants::get().ai_handheld_weapon_spread;
         let mut angle = || self.unit() * (spread + spread) - spread;
         let (about_z, about_y, about_x) = (angle(), angle(), angle());
         let m = euler(about_x, about_y, about_z);

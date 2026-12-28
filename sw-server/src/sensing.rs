@@ -318,15 +318,8 @@ pub struct Left {
 impl Looking<'_> {
     /// What the segment meets, group 127 and mask 255, its hits walked by
     /// their f32 squared distance as 0x140105980 sorts them: the first, or
-    /// with `last` the last, that is not of the body `past`. Rapier has
-    /// neither those filters nor a ray that leaves the shape it starts in,
-    /// so there the vehicle's own bodies are passed as before.
+    /// with `last` the last, that is not of the body `past`.
     fn walk(&self, from: [f64; 3], to: [f64; 3], past: Option<BodyId>, last: bool) -> Option<[f64; 3]> {
-        if !self.space.is_bullet() {
-            let d = [0, 1, 2].map(|k| to[k] - from[k]);
-            let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            return self.ray(from, d, length).map(|hit| [0, 1, 2].map(|k| from[k] + d[k] / length * hit.distance));
-        }
         self.out.rays.borrow_mut().push((from, to));
         let mut found: Option<(f32, [f64; 3])> = None;
         for hit in self.space.ray_solid(from, to, 127, 255) {
@@ -418,9 +411,6 @@ impl Sensing for Looking<'_> {
     }
 
     fn hides(&self, from: [f64; 3], to: [f64; 3]) -> bool {
-        if !self.space.is_bullet() {
-            return self.meets(from, to).is_some();
-        }
         self.out.rays.borrow_mut().push((from, to));
         !self.space.ray_all(from, to, 127, 255).is_empty()
     }
@@ -444,19 +434,8 @@ impl Sensing for Looking<'_> {
     /// Every hit of the segment to the target's centre of mass, group 127
     /// and mask 255, nearest first (`sub_1400F4BF0` sorts them by their
     /// squared distance), as `sub_1402CCBE0` and `sub_1402D7680` case 0x32
-    /// walk them. Under rapier, the one ray of [`Sensing::sees`].
+    /// walk them.
     fn sees(&self, from: [f64; 3], target: &Target, sight: Sight) -> bool {
-        if !self.space.is_bullet() {
-            let d = [0, 1, 2].map(|k| target.centre[k] - from[k]);
-            let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            if !(length > 0.0) {
-                return sight.unhit;
-            }
-            return match self.ray(from, d.map(|v| v / length), length) {
-                None => sight.unhit,
-                Some(hit) => hit.vehicle == Some(target.vehicle),
-            };
-        }
         self.out.rays.borrow_mut().push((from, target.centre));
         let mut hits = self.space.ray_all(from, target.centre, 127, 255);
         if hits.is_empty() {
@@ -536,18 +515,9 @@ impl Sensing for Looking<'_> {
 
     /// Every hit's owner has to be there and not of kind 0: the ground's
     /// has none. (A ghost here is a wheel's or a character's, of an owner.)
-    /// Under rapier, the first hit past the vehicle's own bodies.
     fn sonar_path_clear(&self, from: [f64; 3], to: [f64; 3]) -> bool {
         self.out.rays.borrow_mut().push((from, to));
-        if self.space.is_bullet() {
-            return self.space.ray_all(from, to, 127, 255).iter().all(|hit| !hit.ground);
-        }
-        let d = [0, 1, 2].map(|k| to[k] - from[k]);
-        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        if !(length > 0.0) {
-            return true;
-        }
-        self.space.cast_ray_past(from, d.map(|v| v / length), length, self.own).map_or(true, |hit| hit.body.is_some())
+        self.space.ray_all(from, to, 127, 255).iter().all(|hit| !hit.ground)
     }
 
     fn nearest(&self, from: [f64; 3], to: [f64; 3]) -> Option<f64> {
@@ -557,11 +527,7 @@ impl Sensing for Looking<'_> {
         if !(length > 0.0) {
             return None;
         }
-        if self.space.is_bullet() {
-            let hits = self.space.ray_all(from, to, 127, 255);
-            return hits.iter().map(|hit| hit.fraction * length).min_by(f64::total_cmp);
-        }
-        self.space.cast_ray_past(from, d.map(|v| v / length), length, &[]).map(|hit| hit.distance)
+        self.space.ray_first(from, to, 127, 255).map(|hit| hit.fraction * length)
     }
 
     fn fish_near(&self, at: [f64; 3], radius: f32) -> Vec<u32> {

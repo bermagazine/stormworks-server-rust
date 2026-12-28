@@ -92,8 +92,6 @@ pub struct Class {
     pub round_mass: f32,
     /// [9] Muzzle speed (m/s).
     pub muzzle_speed: f32,
-    /// [10] Recoil factor; also the size of the muzzle flash.
-    pub recoil: f32,
     /// [11] Heat per shot.
     pub heat: f32,
     /// [12] Spread.
@@ -102,13 +100,13 @@ pub struct Class {
 
 /// `0x140A8A480`: classes 0 to 6 **[C]** (`gun_xs` .. `gun_xxl`).
 pub const CLASSES: [Class; 7] = [
-    Class { ammo: 6, reload: 2, spin_up: 0, shot_cap: 6, round_mass: 0.25, muzzle_speed: 800.0, recoil: 0.1, heat: 0.0125, spread: 0.01 },
-    Class { ammo: 7, reload: 4, spin_up: 0, shot_cap: 6, round_mass: 0.5, muzzle_speed: 1000.0, recoil: 0.2, heat: 0.025, spread: 0.01 },
-    Class { ammo: 8, reload: 1, spin_up: 30, shot_cap: 4, round_mass: 1.0, muzzle_speed: 1000.0, recoil: 0.3, heat: 0.01, spread: 0.02 },
-    Class { ammo: 9, reload: 16, spin_up: 0, shot_cap: 8, round_mass: 2.0, muzzle_speed: 900.0, recoil: 0.5, heat: 0.08, spread: 0.01 },
-    Class { ammo: 12, reload: 75, spin_up: 0, shot_cap: 16, round_mass: 10.0, muzzle_speed: 800.0, recoil: 2.0, heat: 0.02, spread: 0.01 },
-    Class { ammo: 13, reload: 250, spin_up: 0, shot_cap: 16, round_mass: 15.0, muzzle_speed: 700.0, recoil: 4.0, heat: 0.02, spread: 0.005 },
-    Class { ammo: 14, reload: 600, spin_up: 0, shot_cap: 16, round_mass: 50.0, muzzle_speed: 600.0, recoil: 8.0, heat: 0.02, spread: 0.005 },
+    Class { ammo: 6, reload: 2, spin_up: 0, shot_cap: 6, round_mass: 0.25, muzzle_speed: 800.0, heat: 0.0125, spread: 0.01 },
+    Class { ammo: 7, reload: 4, spin_up: 0, shot_cap: 6, round_mass: 0.5, muzzle_speed: 1000.0, heat: 0.025, spread: 0.01 },
+    Class { ammo: 8, reload: 1, spin_up: 30, shot_cap: 4, round_mass: 1.0, muzzle_speed: 1000.0, heat: 0.01, spread: 0.02 },
+    Class { ammo: 9, reload: 16, spin_up: 0, shot_cap: 8, round_mass: 2.0, muzzle_speed: 900.0, heat: 0.08, spread: 0.01 },
+    Class { ammo: 12, reload: 75, spin_up: 0, shot_cap: 16, round_mass: 10.0, muzzle_speed: 800.0, heat: 0.02, spread: 0.01 },
+    Class { ammo: 13, reload: 250, spin_up: 0, shot_cap: 16, round_mass: 15.0, muzzle_speed: 700.0, heat: 0.02, spread: 0.005 },
+    Class { ammo: 14, reload: 600, spin_up: 0, shot_cap: 16, round_mass: 50.0, muzzle_speed: 600.0, heat: 0.02, spread: 0.005 },
 ];
 
 /// The row of a weapon class; classes outside the table read class 0.
@@ -431,6 +429,9 @@ pub struct Projectiles {
     pub impacts: Vec<Impact>,
     /// The explosions of the last [`Projectiles::process`], for the sonars.
     pub heard: Vec<crate::logic::sensor::SonarSource>,
+    /// The impacts since these were last taken, for who listens: where, and
+    /// their energy.
+    pub noises: Vec<([f64; 3], f32)>,
     /// Bombs that are to detonate (host).
     pub fuses: Vec<Fuse>,
     /// `dword_140A8B2F8`: the fragments' random numbers, seeded 1.
@@ -446,7 +447,7 @@ pub struct Projectiles {
 
 impl Default for Projectiles {
     fn default() -> Self {
-        Projectiles { list: Vec::new(), impacts: Vec::new(), heard: Vec::new(), fuses: Vec::new(), seed: 1, hits: Vec::new(), voxels: Vec::new(), overlaps: Vec::new(), spheres: Vec::new(), gone: Vec::new() }
+        Projectiles { list: Vec::new(), impacts: Vec::new(), heard: Vec::new(), noises: Vec::new(), fuses: Vec::new(), seed: 1, hits: Vec::new(), voxels: Vec::new(), overlaps: Vec::new(), spheres: Vec::new(), gone: Vec::new() }
     }
 }
 
@@ -797,6 +798,8 @@ impl Projectiles {
                     from[a] += f64::from(-impact.normal[a] * 0.2);
                 }
             }
+            // 0x1404F33B7..0x1404F33F4: whatever was hit.
+            self.noises.push((from, impact.energy));
             if host {
                 self.direct_hit(world, &impact, out);
                 if matches!(impact.kind, kind::HIGH_EXPLOSIVE | kind::FRAGMENTATION) {

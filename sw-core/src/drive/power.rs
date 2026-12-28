@@ -776,7 +776,7 @@ mod tests {
         let mut grid = Grid::default();
         grid.add_slot(false, 0.0, 0.0);
         grid.wire(&[]);
-        let mut tick = |grid: &mut Grid| {
+        let tick = |grid: &mut Grid| {
             let (mut motor, mut net) = (MotorState::default(), Net::new(&[0], 1));
             net.solve();
             grid.begin();

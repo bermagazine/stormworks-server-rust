@@ -86,6 +86,9 @@ impl Sessions {
             self.projectiles.process(&mut field, true, bomb_exists, &mut effects);
         }
         physics.board_mut().blasts.append(&mut self.projectiles.heard);
+        for (at, energy) in self.projectiles.noises.drain(..) {
+            self.noises.shell(at, energy);
+        }
         self.host_seed = seed;
         // The vehicles a blast destroys go after the pass (`sub_1404A1E80`
         // only marks them, rec+1 / rec+69, and appends their ids for

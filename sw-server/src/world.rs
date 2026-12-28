@@ -1317,6 +1317,39 @@ impl World {
         self.researched = names;
     }
 
+    /// The components as a save has them (its event 128), over the list of
+    /// this start. The original makes the list anew at every start, of the
+    /// game's and the mods' files as they are now (`sub_1403D2B40`), and
+    /// takes from its save only the names of what is unlocked; then all that
+    /// is under a technology that is done is unlocked (`sub_1403D6050` at the
+    /// end of `sub_140613030`), so that a part new to the game or of a new
+    /// mod is not locked for good. What the list has no more is still known
+    /// by its name. A world without a list takes the save's.
+    pub(crate) fn restore_components(&mut self, saved: &PoolItem) {
+        let read = |body: &[u8]| match Event::decode_body(128, &mut Reader::new(body)) {
+            Some(Event::SetInventory { items }) => Some(items),
+            _ => None,
+        };
+        let Some(mut items) = self.recorded(128).and_then(read).filter(|items| !items.is_empty()) else {
+            return self.replace_or_add_recorded(saved.clone());
+        };
+        let done = match self.recorded(122).and_then(|b| Event::decode_body(122, &mut Reader::new(b))) {
+            Some(Event::SetUnlockedResearch { ids }) => ids,
+            _ => Vec::new(),
+        };
+        let lowered = |name: &[u8]| String::from_utf8_lossy(name).to_ascii_lowercase();
+        let mut unlocked: std::collections::BTreeSet<String> = read(&saved.body).into_iter().flatten().filter(|i| i.flag).map(|i| lowered(&i.name)).collect();
+        unlocked.extend(self.researched.iter().map(|name| name.to_ascii_lowercase()));
+        for item in &mut items {
+            let name = lowered(&item.name);
+            item.flag |= unlocked.remove(&name) || crate::session::unlocked_with(&name, &done);
+        }
+        if let Ok(item) = (Event::SetInventory { items }).to_item() {
+            self.replace_recorded(item);
+        }
+        self.researched = unlocked.into_iter().collect();
+    }
+
     /// The forest fires the addons knew of when the world was saved, for
     /// `Sessions::make_forest`.
     pub(crate) fn forest_fires(&self) -> &[sw_core::forest::ForestFire] {

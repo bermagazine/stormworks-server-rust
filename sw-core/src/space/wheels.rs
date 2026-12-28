@@ -109,6 +109,7 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_place(body.0, centre);
         }
+        self.body_seen(body.0);
     }
 
     /// Sets the frame a hinge has on its first body: its origin (from the

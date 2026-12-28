@@ -57,31 +57,6 @@ pub(crate) fn root(low: [i64; 3], high: [i64; 3]) -> (u64, i64) {
 /// The six directions of a face, outward.
 pub const WAYS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
-/// The game's constants of the water's forces (`C`, `sub_1401B2DD0`;
-/// `physics_overview.md` 4 has the table): `drag_factor_linear_pressure`,
-/// `_quadratic_pressure`, `falloff_power_pressure`, and the same of
-/// suction.
-pub const PRESSURE_LINEAR: f32 = 15.0;
-pub const PRESSURE_QUADRATIC: f32 = 17.0;
-pub const PRESSURE_FALLOFF: f32 = 2.5;
-pub const SUCTION_LINEAR: f32 = 12.0;
-pub const SUCTION_QUADRATIC: f32 = 5.0;
-pub const SUCTION_FALLOFF: f32 = 0.3;
-/// `water_drag_factor` and `water_drag_weight_factor_multiplier`: the
-/// factor of the viscous drag, 1 up to 2 t, rising to 5 at 25 t.
-pub const WATER_DRAG_FACTOR: f32 = 1.0;
-pub const WATER_DRAG_WEIGHT: f32 = 4.0;
-/// `water_density` (the real one; buoyancy divides it, the skin does not).
-pub const WATER_DENSITY: f32 = 1000.0;
-/// `viscous_resistance_factor`.
-pub const VISCOUS_RESISTANCE: f32 = 0.5;
-/// `slamming_force_multiplier`.
-pub const SLAMMING: f32 = 100.0;
-/// `wave_velocity_factor` and `wave_velocity_factor_reverse`: the share of
-/// the water's own motion taken off a face's, the second for water that
-/// goes down.
-pub const WAVE_VELOCITY: f32 = 0.5;
-pub const WAVE_VELOCITY_REVERSE: f32 = 0.3;
 /// For fitting only: factors on the water's pressure and suction, and on
 /// its viscous drag (f32 bits; 1.0 is the original's).
 #[doc(hidden)]
@@ -551,6 +526,7 @@ impl Skin {
         }
         let moving = [0, 1, 2].map(|i| (body.velocity[i] - f64::from(body.wind[i])) as f32);
         let thick = air::air(body.centre[1]);
+        let game = crate::constants::get();
         let walk = Walk {
             skin: self,
             body,
@@ -558,9 +534,11 @@ impl Skin {
             low: sea.range().0,
             high: sea.range().1,
             depths,
-            airborne: moving.iter().map(|v| v * v).sum::<f32>() >= air::AIR_SPEED_THRESHOLD * air::AIR_SPEED_THRESHOLD && thick > 0.0,
+            airborne: moving.iter().map(|v| v * v).sum::<f32>() >= game.air_speed_threshold * game.air_speed_threshold && thick > 0.0,
             thick,
-            drag: WATER_DRAG_FACTOR + ((body.mass as f32 - 2000.0) / 23000.0).clamp(0.0, 1.0) * WATER_DRAG_WEIGHT,
+            // 2 t and 23 t are the program's own here (0x1403F0C3C), whatever
+            // the buoyancy's bounds are.
+            drag: game.water_drag_factor + ((body.mass as f32 - 2000.0) / 23000.0).clamp(0.0, 1.0) * game.water_drag_weight_factor_multiplier,
             slam_area: if SLAM_AREA_IS_SKIN { self.area.max(NO_AREA) } else { 1.0 },
         };
         walk.node(&self.nodes[0], 0, &mut felt);
@@ -671,7 +649,8 @@ fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// the world; `water` the water there; `height` the face's height from
 /// the centre of mass (for the slamming test, [`SLAM_TEST_AS_COMPILED`]);
 /// `mass` the body's, `drag` the viscous drag's factor, `length` the
-/// friction's, `skin` the area the slamming divides by.
+/// friction's, `skin` the area the slamming divides by. With the game's own
+/// constants ([`crate::constants`]):
 ///
 /// ```text
 /// w  = 0.5 * flow, its downward part times 0.3 ;  u = velocity - w ;  s = |u| ; c = (u / s) . n
@@ -685,9 +664,10 @@ fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 #[allow(clippy::too_many_arguments)]
 pub fn water_face(normal: [f32; 3], area: f32, velocity: [f32; 3], water: (f64, [f32; 3], [f32; 3]), share: f32, height: f32, mass: f32, drag: f32, length: f32, skin: f32) -> [f32; 3] {
     let (surface, up, flow) = water;
-    let mut w = scale(flow, WAVE_VELOCITY);
+    let game = crate::constants::get();
+    let mut w = scale(flow, game.wave_velocity_factor);
     if w[1] < 0.0 {
-        w[1] *= WAVE_VELOCITY_REVERSE;
+        w[1] *= game.wave_velocity_factor_reverse;
     }
     let u = [velocity[0] - w[0], velocity[1] - w[1], velocity[2] - w[2]];
     let s = dot(u, u).sqrt();
@@ -698,10 +678,10 @@ pub fn water_face(normal: [f32; 3], area: f32, velocity: [f32; 3], water: (f64, 
     let c = dot(along, normal);
     let friction = (20.0 / (s * length * FRICTION_SPEED_WATER + 10.0) + 1.5) * 0.00075;
     let fit = |f: &std::sync::atomic::AtomicU32| f32::from_bits(f.load(std::sync::atomic::Ordering::Relaxed));
-    let viscous = VISCOUS_RESISTANCE * WATER_DENSITY * friction * area * drag * s * s * fit(&FIT_VISCOUS);
+    let viscous = game.viscous_resistance_factor * game.water_density * friction * area * drag * s * s * fit(&FIT_VISCOUS);
     let mut force = scale(along, -viscous);
     if c > 0.0 {
-        let pressure = c.powf(PRESSURE_FALLOFF) * -(s * s * PRESSURE_QUADRATIC + s * PRESSURE_LINEAR) * area * fit(&FIT_PRESSURE);
+        let pressure = c.powf(game.falloff_power_pressure) * -(s * s * game.drag_factor_quadratic_pressure + s * game.drag_factor_linear_pressure) * area * fit(&FIT_PRESSURE);
         force = add(force, scale(normal, pressure));
         if share > 0.0 && share < 1.0 {
             let facing = -dot(up, normal);
@@ -710,12 +690,12 @@ pub fn water_face(normal: [f32; 3], area: f32, velocity: [f32; 3], water: (f64, 
                 let level = if SLAM_TEST_AS_COMPILED { up[1] * (surface as f32 - height) } else { 0.0 };
                 if into > 0.0 && into > level {
                     let g = into.clamp(0.0, SLAM_SPEED) / SLAM_SPEED;
-                    force = add(force, scale(up, facing * g * g * mass * (area + area) / skin * SLAMMING));
+                    force = add(force, scale(up, facing * g * g * mass * (area + area) / skin * game.slamming_force_multiplier));
                 }
             }
         }
     } else {
-        let suction = (-c).powf(SUCTION_FALLOFF) * (s * s * SUCTION_QUADRATIC + s * SUCTION_LINEAR) * area * fit(&FIT_PRESSURE);
+        let suction = (-c).powf(game.falloff_power_suction) * (s * s * game.drag_factor_quadratic_suction + s * game.drag_factor_linear_suction) * area * fit(&FIT_PRESSURE);
         force = add(force, scale(normal, suction));
     }
     let size = dot(force, force).sqrt();

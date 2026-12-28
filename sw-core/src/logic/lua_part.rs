@@ -704,6 +704,26 @@ mod tests {
           missing = component.setOutputLogicSlotFloat(1, n)\n\
         end";
 
+    /// The scripts of a vehicle's parts share a purse without the guard too:
+    /// while more is owed than there may be none of them runs, then they go
+    /// on where they were.
+    #[test]
+    fn a_vehicles_scripts_wait_until_their_time_is_paid_back() {
+        let (mut logic, _) = row(&[(&[(true, 1)], COUNTS), (&[(true, 1)], COUNTS)], 10, &[]);
+        let numbers = |logic: &mut Logic| {
+            let of: Vec<u32> = logic.lua_parts().map(|(_, _, part)| part.ends.outputs[1][0]).collect();
+            of.iter().map(|at| logic.values().1[*at as usize]).collect::<Vec<_>>()
+        };
+        step(&mut logic, 3);
+        assert_eq!(numbers(&mut logic), [3.0, 3.0]);
+        *logic.purse_mut() = crate::chip::Purse::owing(660_000);
+        step(&mut logic, 9);
+        assert_eq!(numbers(&mut logic), [3.0, 3.0]);
+        step(&mut logic, 9);
+        let after = numbers(&mut logic);
+        assert!(after.iter().all(|n| (4.0..=12.0).contains(n)), "{after:?}");
+    }
+
     #[test]
     fn scripts_hand_each_other_switches_numbers_and_composites() {
         let sums = "function onTick()\n\

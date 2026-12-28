@@ -439,17 +439,8 @@ impl Physics {
     /// `sub_1401053D0`, group 127, mask 255), and the vehicle's body where
     /// that is one.
     pub(crate) fn spray_ray(&self, from: [f64; 3], to: [f64; 3]) -> Option<sw_core::spray::Met<VehicleHit>> {
-        let (at, body) = if self.space.is_bullet() {
-            let hits = self.space.ray_all(from, to, 127, 255);
-            let first = hits.into_iter().min_by(|a, b| a.fraction.total_cmp(&b.fraction))?;
-            (first.point, first.body)
-        } else {
-            let along = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-            let length = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
-            let hit = self.space.cast_ray(from, along, length, None)?;
-            ([0, 1, 2].map(|i| from[i] + along[i] / length * hit.distance), hit.body)
-        };
-        Some(sw_core::spray::Met { at, on: body.and_then(|id| self.vehicle_hit(id, at)) })
+        let first = self.space.ray_first(from, to, 127, 255)?;
+        Some(sw_core::spray::Met { at: first.point, on: first.body.and_then(|id| self.vehicle_hit(id, first.point)) })
     }
 
     /// The vehicle a body of the world is a piece of, and where a point of

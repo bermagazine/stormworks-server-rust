@@ -13,7 +13,7 @@ pub(crate) const HERE: [f64; 3] = [-56.57, 24.95, -0.52];
 
 pub(crate) struct Lab {
     pub s: Sessions,
-    cfg: ServerConfig,
+    pub cfg: ServerConfig,
     /// The ticks of the script.
     pub t: i32,
     /// What the player was told in the last tick.

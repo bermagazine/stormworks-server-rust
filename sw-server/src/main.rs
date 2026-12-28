@@ -903,6 +903,12 @@ fn serve() -> ExitCode {
         log_warn!("mods: there is no folder {}", dir.display());
     }
     sw_core::mods::set_folders(mods.clone());
+    // Before anything of the world is made, as the original (0x1406E77CC).
+    match sw_core::constants::load(&rom) {
+        Ok(changed) if changed.is_empty() => {}
+        Ok(changed) => log_info!("physics: data/game_constants.xml changes {}", changed.join(", ")),
+        Err(e) => log_warn!("physics: {e}: the game's own constants are used"),
+    }
     let mut mod_parts = Vec::new();
     if let Some(catalog) = catalog.as_mut() {
         let (taken, errors) = sw_core::mods::load(catalog, &mods, &rom, packs_dir.as_deref(), cfg.component_mods);

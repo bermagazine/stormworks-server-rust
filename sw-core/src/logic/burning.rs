@@ -154,9 +154,8 @@ impl Logic {
         self.fires.alight.clear();
     }
 
-    /// The compartment a point of a body (its grid, metres) is in, by its
-    /// index in the vehicle's fluids: the cell test of `sub_1403F3700` of
-    /// v1.15.33.
+    /// The compartment a point of a body (its grid, metres) is in
+    /// ([`crate::fluid::net::Fluids::compartment_at`]).
     pub fn compartment_at(&self, body: u32, at: [f64; 3]) -> Option<usize> {
         let compartments = &self.drive().fluids.compartments;
         if compartments.is_empty() {
@@ -167,8 +166,7 @@ impl Logic {
         if !compartments.iter().any(within) {
             return None;
         }
-        let nth = self.fires.geometry.get(body as usize)?.volume_of(cell)?;
-        compartments.iter().enumerate().filter(|(_, c)| c.body == body).nth(nth).map(|(i, _)| i)
+        self.drive().fluids.compartment_at(body, cell)
     }
 
     /// A body's fire put out (`sub_1403B9040`).

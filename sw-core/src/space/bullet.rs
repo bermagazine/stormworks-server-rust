@@ -357,7 +357,7 @@ impl Space {
         let own = cores.is_empty() && children.iter().all(|(_, c)| c.as_cylinder().is_none());
         drop(making);
         let _z = crate::prof::zone(crate::prof::Zone::PieceBody);
-        self.bullet_body(handle, shape, if fixed { 0.0 } else { mass }, if own { None } else { Some(inertia) }, None, FRICTION);
+        self.bullet_body(handle, shape, if fixed { 0.0 } else { mass }, if own { None } else { Some(inertia) }, None, f64::from(crate::constants::get().vehicle_friction));
     }
 
     /// A static body without a shape, in a group nothing collides with
@@ -1453,14 +1453,7 @@ impl Space {
         found
     }
 
-    /// The step under Bullet: what the shadow bodies were given goes to
-    /// Bullet, Bullet steps one tick, and where it left them comes back.
-    pub(super) fn bullet_step(&mut self) {
-        self.bullet_launch();
-        self.bullet_finish();
-    }
-
-    /// The first half of [`Space::bullet_step`]: what the shadow bodies were
+    /// The first half of Bullet's step: what the shadow bodies were
     /// given goes to Bullet, and Bullet starts its step on the space's step
     /// thread (the original's end of the scene tick, `physics_overview.md`
     /// 1.4 (c)); there, once stepped, where it left the bodies is put into
@@ -1496,7 +1489,7 @@ impl Space {
         self.bullet.is_some() && self.world.flight().running()
     }
 
-    /// The second half of [`Space::bullet_step`]: waits for the step to
+    /// The second half of Bullet's step: waits for the step to
     /// land, and notes how long it took and how long it was waited for.
     /// Does nothing when no step was launched since the last.
     pub(super) fn bullet_finish(&mut self) {

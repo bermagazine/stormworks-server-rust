@@ -112,13 +112,16 @@ impl Space {
             How::Object { frame, front } => {
                 let mesh = ColliderBuilder::new(shape).friction(friction).friction_combine_rule(CoefficientCombineRule::Multiply);
                 let mesh = if front { mesh.user_data(GROUND_FRONT).active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS) } else { mesh };
-                self.world.insert_collider(mesh, None);
+                let handle = self.world.insert_collider(mesh, None);
+                self.ground_seen(handle);
                 if self.bullet.is_some() {
                     self.bullet_ground(meshes.into_iter().next().flatten(), frame, front, friction);
                 }
             }
             How::SubMeshes { frame } => {
-                self.world.insert_collider(ColliderBuilder::new(shape).friction(friction).friction_combine_rule(CoefficientCombineRule::Multiply), None);
+                let mesh = ColliderBuilder::new(shape).friction(friction).friction_combine_rule(CoefficientCombineRule::Multiply);
+                let handle = self.world.insert_collider(mesh, None);
+                self.ground_seen(handle);
                 for mesh in meshes {
                     self.bullet_ground_at(mesh, frame, friction);
                 }
@@ -141,6 +144,7 @@ impl Space {
         }
         let mesh = ColliderBuilder::new(rapier?).friction(friction).friction_combine_rule(CoefficientCombineRule::Multiply);
         let handle = self.world.insert_collider(mesh, None);
+        self.ground_seen(handle);
         if self.bullet.is_some() {
             self.bullet_ground_piece(handle, meshes.into_iter().next().flatten(), friction);
         }

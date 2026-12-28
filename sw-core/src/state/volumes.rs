@@ -1525,6 +1525,7 @@ impl Hull<'_> {
 /// How far the generator got on the way to the volumes, which the tests
 /// hold against the model: the faces of the outside, the cells inside
 /// it, the seeds.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Survey {
     skin: u32,
@@ -1535,6 +1536,7 @@ struct Survey {
 /// The volumes of a body, in the order the original has them. `plates`
 /// has for each component the width and length it has as a
 /// microprocessor.
+#[cfg(test)]
 pub(super) fn of(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], plates: &[[u32; 2]], grid: &Grid) -> Result<Vec<Found>, String> {
     survey(components, kinds, plates, grid).map(|(found, _)| found)
 }
@@ -1551,7 +1553,7 @@ pub(super) fn with_inside_of(run: &Run) -> Result<(Vec<Found>, Vec<(Cell, u32)>,
 /// One run of the hull generator on a body, to its end, with everything
 /// its three users take from it: the state's layout ([`with_inside_of`]),
 /// the water of the weighing ([`displacing_and_skin`]) and the logic's
-/// compartments ([`compartments`]). They used to run it each for
+/// compartments ([`compartments_of`]). They used to run it each for
 /// themselves on the same body; it is the same walk, step for step, and
 /// each takes from it what it took before, at the point it took it, with
 /// the errors it had (the water goes on without its compartments when the
@@ -1573,6 +1575,7 @@ struct Walked {
     skin: Vec<(Cell, u64)>,
     /// The halves of the inside cells, as [`Hull::seeds`] leaves them.
     displaced: Vec<(Cell, u8)>,
+    #[cfg(test)]
     survey: Survey,
     /// The walk of the volumes from the seeds and behind the doors.
     volumes: Result<Walls, String>,
@@ -1633,7 +1636,14 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
     let faced = !(inputs.faces.is_empty() && inputs.doors.iter().all(|door| door.faces.is_empty()));
     if !faced && inputs.ports.is_empty() {
         let walls = Walls { found: Vec::new(), inside: Vec::new(), fire: crate::fire::Geometry::default(), collision: Vec::new(), doorways: Vec::new(), cells: Arc::default() };
-        let walked = Walked { down: false, skin: Vec::new(), displaced: Vec::new(), survey: Survey::default(), volumes: Ok(walls) };
+        let walked = Walked {
+            down: false,
+            skin: Vec::new(),
+            displaced: Vec::new(),
+            #[cfg(test)]
+            survey: Survey::default(),
+            volumes: Ok(walls),
+        };
         return Ok(Run { faced, walked: Ok(walked) });
     }
     let mut hull = Hull::new(&inputs, grid);
@@ -1658,6 +1668,7 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
     let displaced = if faced { hull.halves.clone() } else { Vec::new() };
     // The volumes, for which cells are a closed compartment's.
     seeds.extend(&inputs.ports);
+    #[cfg(test)]
     let survey = Survey { skin: hull.nodes.iter().map(|node| node.skin.count_ones()).sum(), inside: hull.enclosed, seeds: seeds.len() as u32 };
     let walked = hull.from_seeds(&seeds, inputs.ports.len(), &mut rings).and_then(|_| hull.behind_doors(&mut rings));
     let volumes = match walked {
@@ -1702,7 +1713,15 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
             Ok(Walls { found: std::mem::take(&mut hull.found), inside, fire, collision, doorways, cells })
         }
     };
-    Ok(Run { faced, walked: Ok(Walked { down, skin, displaced, survey, volumes }) })
+    let walked = Walked {
+        down,
+        skin,
+        displaced,
+        #[cfg(test)]
+        survey,
+        volumes,
+    };
+    Ok(Run { faced, walked: Ok(walked) })
 }
 
 /// What [`generate`] made of a run: the walk to its end, or its error.
@@ -1940,21 +1959,17 @@ impl<'a> Hull<'a> {
 /// with a volume. A cell is looked up in that map with no test of the
 /// range, so one beyond it is taken for the outermost of its row
 /// ([`in_compartment`]).
-pub(super) fn compartments(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], plates: &[[u32; 2]], grid: &Grid) -> Result<Vec<Cell>, String> {
-    compartments_of(&run(components, kinds, plates, grid)?)
-}
-
-/// [`compartments`] from a [`Run`] of the generator.
 pub(super) fn compartments_of(run: &Run) -> Result<Vec<Cell>, String> {
     Ok(generated_volumes(run)?.inside.iter().map(|(cell, _)| *cell).collect())
 }
 
-/// Whether a cell is in one of the [`compartments`] (sorted), looked up
+/// Whether a cell is in one of the [`compartments_of`] (sorted), looked up
 /// as the original looks it up (`sub_14023D6F0` -> `sub_1406F7570`).
 pub(super) fn in_compartment(compartments: &[Cell], cell: Cell) -> bool {
     compartments.binary_search(&folded(cell)).is_ok()
 }
 
+#[cfg(test)]
 fn survey(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition>], plates: &[[u32; 2]], grid: &Grid) -> Result<(Vec<Found>, Survey), String> {
     let run = run(components, kinds, plates, grid)?;
     let found = generated_volumes(&run)?.found.clone();
@@ -2253,7 +2268,7 @@ mod tests {
             let kinds: Vec<_> = body.components.iter().map(|component| catalog.get(&component.definition).unwrap()).collect();
             let plates = vec![[0; 2]; kinds.len()];
             let grid = Grid::of(&body.components, &kinds, &plates).unwrap();
-            compartments(&body.components, &kinds, &plates, &grid).unwrap()
+            compartments_of(&run(&body.components, &kinds, &plates, &grid).unwrap()).unwrap()
         };
         // A cube of four: its middle is two by two by two, one cell of it
         // taken by the part.

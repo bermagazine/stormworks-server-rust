@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use sw_proto::object::{Body, Object};
 use sw_proto::{Event, Message, PoolItem, Request, TransformStream, VehicleMotion};
 
 /// The numbers given to swapped copies start here, far from the server's.
@@ -45,6 +46,8 @@ pub const RAW_EVENTS: &[(u32, usize)] = &[
     (145, 2),  // set_manual_door (86)
     (152, 0),  // extinguish_vehicle_body_fire (91), the body as it is
     (193, 2),  // load_fish (112)
+    (32, 28),  // use_vehicle_inventory (53): peer, slot, item, vehicle
+    (183, 2),  // snap_rope (111)
     // Built by hand (`sw_proto::damage`, `crate::addon`), not by `Event`:
     (52, 4),   // vehicle contact: kind, vehicle
     (53, 0),   // vehicle damage
@@ -55,7 +58,23 @@ pub const RAW_EVENTS: &[(u32, usize)] = &[
     (30, 2),   // set_vehicle_battery_level
     (31, 2),   // set_vehicle_gun
     (151, 0),  // set_vehicle_team
+    (148, 0),  // activate_radar_detector
+    (150, 0),  // set_vehicle_flag
+    (181, 0),  // offset_vehicle
+    (58, 56),  // add_map_object: two kinds, two places, vehicle
 ];
+
+/// `set_popup`: the vehicle it hangs on is the last number but one, after
+/// two texts.
+const SET_POPUP: u32 = 142;
+/// `update_object`: an object's id and its blob, as in `add_object`.
+const UPDATE_OBJECT: u32 = 78;
+
+/// Where in the attach state of event 80 of a character (after its health)
+/// the vehicles are: seat, ladder, both hands, scope.
+const ATTACHED: [usize; 5] = [14, 35, 56, 77, 103];
+/// The size of that event's data: health, attach state, three bodies.
+const CHARACTER_SYNC: usize = 4 + 120 + 3 * 64;
 
 /// Requests with where the vehicle's number is in their body
 /// (`c2s_requests.md`; the notes count from the item's start, 16 bytes
@@ -70,12 +89,15 @@ pub const RAW_REQUESTS: &[(u32, usize)] = &[
     (17, 0),
     (28, 0),
     (29, 0),
+    (53, 4),
     (83, 0),
     (84, 0),
     (85, 0),
     (86, 0),
     (91, 0),
     (92, 0),
+    (107, 0),
+    (111, 0),
     (112, 0),
 ];
 
@@ -196,33 +218,139 @@ fn put(body: &mut [u8], at: usize, value: u32) {
     }
 }
 
-/// The vehicle numbers in an event the server makes.
+/// The vehicle numbers in an event the server makes. Every event is named
+/// here, so that a new one does not compile before it is said which it has.
 fn ids(event: &mut Event) -> Vec<&mut u32> {
     match event {
         Event::SetVehicleHopperLevel { vehicle_id, .. }
+        | Event::RemoveVehicle { vehicle_id }
         | Event::SetInitialVehicleState { vehicle_id, .. }
         | Event::DeltaUpdateVehicleState { vehicle_id, .. }
         | Event::SyncVehiclePhysics { vehicle_id, .. }
         | Event::DestroyConnection { vehicle_id, .. }
         | Event::SetTrainConnectorState { vehicle_id, .. }
+        | Event::PurchaseFuelFromVehicle { vehicle_id, .. }
         | Event::ComponentDrillRodConstraint { vehicle_id, .. }
         | Event::GenerateFish { vehicle_id, .. }
+        | Event::SetVehicleBodyMotionState { vehicle_id, .. }
         | Event::SetDynamicMotionStateGroundedVehicle { vehicle_id, .. }
         | Event::UpdateDoorSealState { vehicle_id, .. }
         | Event::UpdateMagallState { vehicle_id, .. }
+        | Event::UpdateTransponderLocator { vehicle_id, .. }
         | Event::SetVehicleTooltip { vehicle_id, .. } => vec![vehicle_id],
         Event::AddVehicle(add) => vec![&mut add.vehicle_id],
         Event::CreateConnection { vehicle_a, vehicle_b, .. }
         | Event::CreateRope { vehicle_a, vehicle_b, .. }
         | Event::SyncRope { vehicle_a, vehicle_b, .. } => vec![vehicle_a, vehicle_b],
-        Event::UpdateTransponderLocator { vehicle_id, .. } => vec![vehicle_id],
         Event::DestroyRope { ends, .. } => ends.iter_mut().map(|c| &mut c.vehicle).collect(),
         Event::CreateNet { corners } | Event::CreateSail { corners, .. } | Event::SyncNet { corners, .. } | Event::SyncSail { corners, .. } => {
             corners.iter_mut().map(|c| &mut c.vehicle).collect()
         }
-        Event::SetPeerTransform { parent_ids, .. } if parent_ids[0] != 0 => vec![&mut parent_ids[0]],
-        _ => Vec::new(),
+        Event::SetPeerTransform { parent_ids, .. } => vec![&mut parent_ids[0]],
+        // The map's vehicles keep their own numbers; those in an object's
+        // blob are `object_ids`; the ropes of `load_env_state` go to a
+        // client that has no copies yet.
+        Event::AddMapVehicle { .. } | Event::RemoveMapVehicle { .. } | Event::UpdateMapVehicle { .. } => Vec::new(),
+        Event::SpawnPlayer { .. } | Event::AddObject { .. } | Event::SyncObjectPhysics { .. } | Event::LoadEnvState { .. } => Vec::new(),
+        Event::ChatMessage { .. }
+        | Event::VoiceMessage { .. }
+        | Event::PlayerConnected { .. }
+        | Event::PlayerDisconnected { .. }
+        | Event::SetNetStats(_)
+        | Event::NotifyReadyToSpawn
+        | Event::SetSleep { .. }
+        | Event::SetAnimationState { .. }
+        | Event::LoadTreeStates { .. }
+        | Event::LoadOilSpillStates { .. }
+        | Event::InitialiseIslandPositions { .. }
+        | Event::InitTile { .. }
+        | Event::AddTile { .. }
+        | Event::RemoveTile { .. }
+        | Event::UpdateTileState { .. }
+        | Event::InitialiseMapData { .. }
+        | Event::RevealTile { .. }
+        | Event::RemoveObject { .. }
+        | Event::SetTimeOfDay { .. }
+        | Event::SetGameDate { .. }
+        | Event::SetTimeOfDayStepping { .. }
+        | Event::SetWeatherParameters { .. }
+        | Event::SetWeatherStepping { .. }
+        | Event::UseWardrobe { .. }
+        | Event::LeaveWardrobe { .. }
+        | Event::SetCurrency { .. }
+        | Event::RespawnCharacter { .. }
+        | Event::KillCharacter { .. }
+        | Event::SpawnFish { .. }
+        | Event::SyncFish { .. }
+        | Event::DespawnFish { .. }
+        | Event::SyncMineralDeposit { .. }
+        | Event::UpdateDrillRodConstraints { .. }
+        | Event::RemoveDrillRodData { .. }
+        | Event::TransponderLocatorPulse { .. }
+        | Event::UpdateTree { .. }
+        | Event::SyncTreeVelocity { .. }
+        | Event::SpawnRogueWave(_)
+        | Event::SetUnlockedResearch { .. }
+        | Event::AddHudNotification { .. }
+        | Event::GiveRewards { .. }
+        | Event::AddLocalResearch { .. }
+        | Event::RemoveLocalResearch { .. }
+        | Event::UnlockResearch { .. }
+        | Event::SetInventory { .. }
+        | Event::SetDynamicMotionState { .. }
+        | Event::SetWildlifeMotionState { .. }
+        | Event::SyncCreativeMenuSettings(_)
+        | Event::SetOceanWaveParams { .. }
+        | Event::UpdateMapAddonZone { .. }
+        | Event::SetWildlifeEnabled { .. }
+        | Event::UpdateWorkbenchInventory { .. } => Vec::new(),
     }
+}
+
+/// The vehicle numbers in an object's blob: what a character sits in or
+/// holds on to, the vehicle a bomb is on, the one a fire belongs to.
+fn object_ids(object: &mut Object) -> Vec<&mut i32> {
+    let mut out = vec![&mut object.fire_vehicle_parent_id];
+    match &mut object.body {
+        Body::Character { vitals, .. } | Body::Animal { vitals, .. } | Body::Creature { vitals, .. } => {
+            let a = &mut vitals.attach;
+            for place in [&mut a.vehicle_seat, &mut a.vehicle_ladder, &mut a.vehicle_handle_left, &mut a.vehicle_handle_right, &mut a.vehicle_scope] {
+                out.push(&mut place.vehicle_id);
+            }
+        }
+        Body::Bomb { bomb, .. } => out.push(&mut bomb.vehicle_id),
+        _ => {}
+    }
+    out
+}
+
+/// An object's blob under the peer's numbers; `None` when none is in it.
+fn object_told(b: &Book, peer: u16, blob: &[u8]) -> Option<Vec<u8>> {
+    let mut object = Object::decode(blob)?;
+    let mut changed = false;
+    for id in object_ids(&mut object) {
+        let told = b.told(peer, *id as u32) as i32;
+        changed |= told != *id;
+        *id = told;
+    }
+    if !changed {
+        return None;
+    }
+    object.encode().ok()
+}
+
+/// Event 80 of a character under the peer's numbers.
+fn sync_told(b: &Book, peer: u16, data: &mut [u8]) -> bool {
+    let mut changed = false;
+    if data.len() == CHARACTER_SYNC {
+        for at in ATTACHED {
+            let Some(real) = word(data, at) else { continue };
+            let told = b.told(peer, real);
+            changed |= told != real;
+            put(data, at, told);
+        }
+    }
+    changed
 }
 
 fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
@@ -235,11 +363,31 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
         out.push(item);
         return;
     }
+    let mut item = item;
+    match item.type_id {
+        SET_POPUP => {
+            let at = item.body.len().saturating_sub(8);
+            if let Some(real) = word(&item.body, at) {
+                put(&mut item.body, at, b.told(peer, real));
+            }
+            out.push(item);
+            return;
+        }
+        UPDATE_OBJECT => {
+            if let Some(blob) = item.body.get(8..).and_then(|blob| object_told(b, peer, blob)) {
+                item.body.splice(8.., blob);
+            }
+            out.push(item);
+            return;
+        }
+        _ => {}
+    }
     let Some(mut event) = Event::decode_body(item.type_id, &mut sw_proto::Reader::new(&item.body)) else {
         out.push(item);
         return;
     };
-    match &event {
+    let mut changed = false;
+    match &mut event {
         // Gone: every copy the peer holds goes, and its numbers.
         Event::RemoveVehicle { vehicle_id } => {
             let real = *vehicle_id;
@@ -250,9 +398,15 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
             }
             return;
         }
+        Event::SpawnPlayer { data, .. } | Event::AddObject { data, .. } => {
+            if let Some(blob) = object_told(b, peer, data) {
+                *data = blob;
+                changed = true;
+            }
+        }
+        Event::SyncObjectPhysics { data, .. } => changed = sync_told(b, peer, data),
         _ => {}
     }
-    let mut changed = false;
     for id in ids(&mut event) {
         let told = b.told(peer, *id);
         if told != *id {
@@ -273,6 +427,8 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
 /// The peer's events of this tick as it is to be told them, then the ones
 /// that go as they are.
 pub fn outgoing(peer: u16, items: Vec<PoolItem>) -> Vec<PoolItem> {
+    #[cfg(test)]
+    tests::all_known(&items);
     let removed: Vec<u32>;
     let result = with(|b| {
         let raw = b.raw.remove(&peer).unwrap_or_default();
@@ -392,4 +548,197 @@ pub fn take_event_counts_line() -> String {
     all.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
     let top: Vec<String> = all.iter().take(10).map(|(t, (n, b))| format!("{t} x{n} ({} KB)", b / 1024)).collect();
     format!("; events sent: {}", top.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::{self, To};
+    use sw_proto::object::{translation, Bomb, Item, VehicleAttachment, Vitals};
+    use sw_proto::ropes::Corner;
+    use sw_proto::world::{AddVehicle, BodyMotion};
+
+    /// Raw events without a vehicle's number, or with one that is the map's
+    /// own. A type that is neither here nor in [`RAW_EVENTS`] fails the
+    /// first test that sends one ([`all_known`]).
+    const WITHOUT: &[u32] = &[
+        7, 13, 14, 16, 19, 21, 22, 23, 24, 33, 38, 39, 40, 41, 42, 59, 60, 61, 64, 74, 75, 76, 82, 84, 85, 86, 92, 94, 95, 101, 102, 103, 108, 109, 111, 112, 113, 114, 115,
+        116, 117, 118, 119, 120, 136, 137, 139, 141, 143, 144, 146, 147, 154, 155, 156, 158, 159, 160, 162, 166, 167, 168, 170, 171, 174, 178, 179, 180, 182, 195,
+    ];
+
+    fn typed(type_id: u32) -> Option<Event> {
+        Event::decode_body(type_id, &mut sw_proto::Reader::new(&[0; 512]))
+    }
+
+    /// Every test that sends events to a client asks this of them: that it
+    /// has been said of their type which vehicles it names.
+    pub(super) fn all_known(items: &[PoolItem]) {
+        for item in items {
+            let t = item.type_id;
+            let raw = RAW_EVENTS.iter().any(|(r, _)| *r == t) || [SET_POPUP, UPDATE_OBJECT].contains(&t) || WITHOUT.contains(&t);
+            assert!(raw || typed(t).is_some(), "event {t}: say in alias.rs where its vehicle is, or that it has none");
+        }
+    }
+
+    const REAL: u32 = 0x00C0_FFEE;
+    /// A vehicle the peer knows by the server's number.
+    const OTHER: u32 = 0x0077_1234;
+
+    /// A peer that knows [`REAL`] by another number, which is given back.
+    fn swapped(peer: u16) -> u32 {
+        forget_peer(peer);
+        let new = begin_swap(peer, REAL, Event::AddVehicle(AddVehicle { vehicle_id: REAL, ..AddVehicle::default() })).unwrap();
+        loaded(peer, new);
+        // Its event 43 and the old copy's 44.
+        assert_eq!(outgoing(peer, Vec::new()).iter().map(|i| i.type_id).collect::<Vec<_>>(), [43, 44]);
+        new
+    }
+
+    /// `body` with one vehicle's number for another wherever it is.
+    fn renamed(body: &[u8], from: u32, to: u32) -> Vec<u8> {
+        let (from, to) = (from.to_le_bytes(), to.to_le_bytes());
+        let mut out = body.to_vec();
+        let mut at = 0;
+        while at + 4 <= out.len() {
+            if out[at..at + 4] == from {
+                out[at..at + 4].copy_from_slice(&to);
+                at += 4;
+            } else {
+                at += 1;
+            }
+        }
+        out
+    }
+
+    fn sent(peer: u16, item: PoolItem) -> PoolItem {
+        let mut out = outgoing(peer, vec![item]);
+        assert_eq!(out.len(), 1);
+        out.remove(0)
+    }
+
+    /// One of every event the server makes that names a vehicle, each of
+    /// its vehicles [`REAL`].
+    fn made() -> Vec<Event> {
+        let (vehicle_id, body_id, voxel) = (REAL, 5, [1, 2, 3]);
+        let corner = Corner { vehicle: REAL, body: 5, voxel };
+        let attached = VehicleAttachment { vehicle_id: REAL as i32, body_index: 5, voxel_position: voxel, is_attached: true };
+        let mut vitals = Vitals::default();
+        let a = &mut vitals.attach;
+        for place in [&mut a.vehicle_seat, &mut a.vehicle_ladder, &mut a.vehicle_handle_left, &mut a.vehicle_handle_right, &mut a.vehicle_scope] {
+            *place = attached;
+        }
+        let at = translation([1.0, 2.0, 3.0]);
+        let mut person = Object::new_player(7, 2, 42, b"Ann", [1.0, 2.0, 3.0], true);
+        if let Body::Character { vitals: of, .. } = &mut person.body {
+            *of = vitals;
+        }
+        let bomb = Bomb { vehicle_id: REAL as i32, body_id: 5, unique_id: 1, body_offset: [0.0; 3], component: true, component_voxel: voxel };
+        let bomb = Object::new(8, Body::Bomb { item: Item::EMPTY, bomb }, at);
+        let mut fire = Object::new(9, Body::Other(58), at);
+        fire.fire_vehicle_parent_id = REAL as i32;
+        let [person, bomb, fire] = [person, bomb, fire].map(|o| o.encode().unwrap());
+        // Health, the attach state, three bodies.
+        let sync = [&100.0f32.to_le_bytes()[..], &vitals.attach.bytes(), &[0; 3 * 64]].concat();
+        vec![
+            Event::SetVehicleHopperLevel { word_10: 0, vehicle_id, body_index: 5, voxel, level: 1.0, item_kind: 2 },
+            Event::AddVehicle(AddVehicle { vehicle_id, ..AddVehicle::default() }),
+            Event::SetInitialVehicleState { vehicle_id, delta: vec![1, 2] },
+            Event::DeltaUpdateVehicleState { vehicle_id, delta: vec![1, 2] },
+            Event::SyncVehiclePhysics { vehicle_id, data: vec![1, 2] },
+            Event::CreateConnection { vehicle_a: REAL, voxel_a: voxel, vehicle_b: REAL, voxel_b: voxel },
+            Event::DestroyConnection { vehicle_id, voxel },
+            Event::SetTrainConnectorState { vehicle_id, voxel, position: [1.0; 3], axis: [1.0; 3], attached: true },
+            Event::PurchaseFuelFromVehicle { vehicle_id, body_index: 5, compartment: 1, amount: 1.0, price: 2, fluid: 1, position: [1.0; 3] },
+            Event::ComponentDrillRodConstraint { kind: 1, rod_id: 2, vehicle_id, body_id, voxel, flip: false },
+            Event::GenerateFish { peer_id: 1, vehicle_id, body_id, voxel, kind: 3 },
+            Event::SetVehicleBodyMotionState { vehicle_id, due_tick: 9, bodies: vec![BodyMotion::Unchanged { kind: 0 }] },
+            Event::SetDynamicMotionStateGroundedVehicle { object_id: 7, tick: 9, position: [1.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], vehicle_id, body_id, local: [1.0; 3] },
+            Event::UpdateDoorSealState { door: 3, vehicle_id, body_id, welded: true, open: false },
+            Event::UpdateMagallState { voxel, vehicle_id, body_id, attached: true, force: 4 },
+            Event::UpdateTransponderLocator { voxel, vehicle_id, body_id },
+            Event::SetVehicleTooltip { vehicle_id, text: b"a boat".to_vec() },
+            Event::CreateRope { vehicle_a: REAL, body_a: 5, voxel_a: voxel, vehicle_b: REAL, body_b: 6, voxel_b: voxel, kind: 1, flags: [true; 4] },
+            Event::SyncRope { vehicle_a: REAL, body_a: 5, voxel_a: voxel, vehicle_b: REAL, body_b: 6, voxel_b: voxel, length: 4.0 },
+            Event::DestroyRope { ends: [corner; 2], destroy: true },
+            Event::CreateNet { corners: [corner; 4] },
+            Event::CreateSail { corners: [corner; 4], color: [1, 2, 3, 4] },
+            Event::SyncNet { corners: [corner; 4], lengths: [1.0; 4] },
+            Event::SyncSail { corners: [corner; 4], lengths: [1.0; 4] },
+            Event::SetPeerTransform { peer_id: 2, position: [1.0; 3], parent_ids: [REAL, 0] },
+            Event::SpawnPlayer { peer_id: 2, object_id: 7, data: person.clone() },
+            Event::AddObject { object_id: 7, data: person },
+            Event::AddObject { object_id: 8, data: bomb },
+            Event::AddObject { object_id: 9, data: fire },
+            Event::SyncObjectPhysics { object_id: 7, data: sync },
+        ]
+    }
+
+    /// Every event that names a vehicle goes to a peer under the number the
+    /// peer has for it, all else in it as it was, and to another peer as it
+    /// is; the vehicle's going away takes every copy.
+    #[test]
+    fn every_event_names_a_vehicle_by_the_peers_own_number() {
+        let (peer, stranger) = (61_001, 61_002);
+        let new = swapped(peer);
+        let made = made();
+        for t in 0..=255 {
+            let named = typed(t).is_some_and(|mut e| !ids(&mut e).is_empty());
+            assert!(!named || t == 44 || made.iter().any(|e| e.type_id() == t), "event {t} names a vehicle and is not walked here");
+        }
+        let mut items: Vec<PoolItem> = made.iter().map(|e| e.to_item().unwrap()).collect();
+        for &(type_id, at) in RAW_EVENTS {
+            assert!(!WITHOUT.contains(&type_id) && typed(type_id).is_none(), "event {type_id}");
+            let mut body = vec![0u8; at + 20];
+            put(&mut body, at, REAL);
+            items.push(PoolItem { type_id, body });
+        }
+        // Two texts, then the vehicle and the object it hangs on.
+        items.push(PoolItem { type_id: SET_POPUP, body: [&[2, 0, b'h', b'i'][..], &[9; 30], &REAL.to_le_bytes(), &[0; 4]].concat() });
+        let Some(Event::AddObject { data, .. }) = made.iter().find(|e| matches!(e, Event::AddObject { .. })) else { unreachable!() };
+        items.push(PoolItem { type_id: UPDATE_OBJECT, body: [&7u32.to_le_bytes()[..], &(data.len() as u32).to_le_bytes(), data].concat() });
+        for item in items {
+            let told = renamed(&item.body, REAL, new);
+            assert_ne!(told, item.body, "event {} has no vehicle in this test", item.type_id);
+            assert_eq!(sent(peer, item.clone()).body, told, "event {}", item.type_id);
+            assert_eq!(sent(stranger, item.clone()), item);
+            let other = PoolItem { type_id: item.type_id, body: renamed(&item.body, REAL, OTHER) };
+            assert_eq!(sent(peer, other.clone()), other);
+        }
+        let gone = sent(peer, Event::RemoveVehicle { vehicle_id: REAL }.to_item().unwrap());
+        assert_eq!(gone, Event::RemoveVehicle { vehicle_id: new }.to_item().unwrap());
+        let again = Event::RemoveVehicle { vehicle_id: REAL }.to_item().unwrap();
+        assert_eq!(sent(peer, again.clone()), again, "its number is forgotten");
+        forget_peer(peer);
+    }
+
+    /// Requests come in under the peer's numbers and mean the server's; what
+    /// is only passed on goes back out to that peer as it was sent.
+    #[test]
+    fn every_request_that_names_a_vehicle_means_the_servers() {
+        let peer = 61_003;
+        let new = swapped(peer);
+        let none = [1, 5, 6, 8, 13, 15, 18, 19, 20, 24, 39, 45, 56, 57, 66, 68, 76, 80, 81, 82, 94, 98, 100, 101, 102, 108, 110];
+        for (request, event, ..) in relay::RELAYS {
+            let named = RAW_REQUESTS.iter().any(|(r, _)| r == request);
+            assert!(named != none.contains(request), "request {request}: say whether it names a vehicle");
+            assert_eq!(named, RAW_EVENTS.iter().any(|(e, _)| e == event), "request {request} and its event {event}");
+        }
+        for &(type_id, at) in RAW_REQUESTS {
+            let mut body = vec![0u8; at + 60];
+            put(&mut body, at, new);
+            let real = request_to_real(peer, Request::Other { type_id, body: body.clone() });
+            assert_eq!(real, Request::Other { type_id, body: renamed(&body, new, REAL) });
+            let Request::Other { body: real, .. } = real else { unreachable!() };
+            if let Some((item, To::All | To::Others)) = relay::event(type_id, peer, Some(7), &real) {
+                assert_eq!(sent(peer, item).body, relay::event(type_id, peer, Some(7), &body).unwrap().0.body, "request {type_id}");
+            }
+        }
+        for (told, real) in [(new, REAL), (OTHER, OTHER)] {
+            assert_eq!(request_to_real(peer, Request::GetVehicleData { vehicle_id: told }), Request::GetVehicleData { vehicle_id: real });
+            assert_eq!(request_to_real(peer, Request::GetVehicleState { vehicle_id: told }), Request::GetVehicleState { vehicle_id: real });
+            let stand = |id| Request::SetAuthoritativeTransform { position: [1.0; 3], vec_28: [1.0; 3], parent_ids: [id, 0] };
+            assert_eq!(request_to_real(peer, stand(told)), stand(real));
+        }
+        forget_peer(peer);
+    }
 }

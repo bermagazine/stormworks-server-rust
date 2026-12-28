@@ -43,8 +43,8 @@ pub(super) struct Loose {
     /// `+624`: what it loses of its speed, for the float and the hook of a
     /// line (`super::angling`); 0 for the others.
     pub(super) drag: f32,
-    /// What a bomb hangs on.
-    pub(super) held: Option<bombs::Held>,
+    /// The body a bomb's constraint (`+944`) holds it to.
+    pub(super) held: Option<BodyId>,
     /// A flare's burning; `None` for what is none, and before its first
     /// tick.
     burn: Option<Burn>,
@@ -137,8 +137,9 @@ pub(crate) fn read_movable_blob(data: &[u8]) -> Option<([f64; 16], [f32; 3])> {
 
 /// Whether a body can be put at `at`: a number on every axis, within what
 /// the physics library can add and square without losing its numbers (far
-/// past the world's edge; the original looks for NaN only).
-fn placeable(at: [f64; 3]) -> bool {
+/// past the world's edge; the original looks for NaN only). Every place a
+/// client states is held to it.
+pub(crate) fn placeable(at: [f64; 3]) -> bool {
     at.iter().all(|v| v.abs() < 1e9)
 }
 
@@ -318,6 +319,9 @@ impl Physics {
 
     /// A loose object's body at a place at once (`sub_140107E50`).
     pub(crate) fn put_movable(&mut self, id: u32, at: &[f64; 16]) {
+        if !placeable([at[12], at[13], at[14]]) {
+            return;
+        }
         if let Some(body) = self.movables.list.of(id).map(|l| l.body) {
             self.space.place_ragdoll_bone(body, at);
         }

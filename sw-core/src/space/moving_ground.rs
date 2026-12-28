@@ -36,6 +36,7 @@ impl Space {
         if let Some(collider) = self.world.colliders.get_mut(piece.0) {
             collider.set_position(pose);
         }
+        self.ground_seen(piece.0);
         if self.bullet.is_some() {
             self.bullet_place_ground_piece(piece.0, rotation, translation);
         }

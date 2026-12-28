@@ -187,9 +187,19 @@ pub fn load(catalog: &mut crate::definition::Catalog, mods: &[PathBuf], rom: &Pa
     for dir in mods.iter().map(PathBuf::as_path).chain([rom]) {
         packs.extend(files(dir.join("data").join("components"), "bin"));
     }
+    // A script that its pack does not have, or that is empty there, is read
+    // by its path, as every other file of the game's (`sub_1402846E0`, path
+    // kind 5). Not for what players' vehicles bring: it would have a client
+    // name a file of the server's.
+    let with_script = |mut definition: ComponentDefinition| {
+        if !definition.lua_filename.is_empty() && definition.script.as_ref().is_none_or(|s| s.is_empty()) {
+            definition.script = std::fs::read(last_file(mods, rom, &definition.lua_filename)).ok().map(Into::into);
+        }
+        definition
+    };
     let mut packed = Vec::new();
     for path in packs {
-        let read = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|file| catalog.add_mod(of_file(&file)?, told));
+        let read = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|file| catalog.add_mod(of_file(&file)?, told, with_script));
         match read {
             Ok((name, free)) => {
                 packed.push(name.to_ascii_lowercase());
@@ -213,7 +223,7 @@ pub fn load(catalog: &mut crate::definition::Catalog, mods: &[PathBuf], rom: &Pa
         match read {
             Ok(definition) => {
                 taken.push((name.clone(), definition.flags));
-                catalog.insert(&name, definition);
+                catalog.insert(&name, with_script(definition));
             }
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
@@ -407,6 +417,38 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A part's script that is not in its pack, and that of a part that is
+    /// no pack, lie beside the game's files (`sub_1402846E0`).
+    #[test]
+    fn a_script_outside_a_pack_is_read_by_its_path() {
+        let root = std::env::temp_dir().join(format!("sw-mods-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |at: &str, data: &[u8]| {
+            let path = root.join(at);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        };
+        let part = |script: &str| format!("<definition mass=\"1\" type=\"66\" lua_filename=\"{script}\"/>");
+        let packed = |name: &str, script: &str, text: &str| {
+            let data = pack(name, &part(script), text);
+            [&(data.len() as u32).to_le_bytes()[..], &data].concat()
+        };
+        put("one/data/definitions/plain.xml", part("data/scripts/a.lua").as_bytes());
+        put("one/data/definitions/gone.xml", part("data/scripts/gone.lua").as_bytes());
+        put("one/data/components/own.bin", &packed("own.xml", "script.lua", "own"));
+        put("one/data/components/other.bin", &packed("other.xml", "data/scripts/b.lua", "own"));
+        put("one/data/components/empty.bin", &packed("empty.xml", "script.lua", ""));
+        put("rom/data/scripts/a.lua", b"the game's a");
+        put("rom/data/scripts/b.lua", b"the game's b");
+        put("two/data/scripts/a.lua", b"the last mod's a");
+        put("one/script.lua", b"beside");
+        let mut catalog = crate::definition::Catalog::new(root.join("rom/data/definitions"));
+        load(&mut catalog, &[root.join("one"), root.join("two")], &root.join("rom"), None, true);
+        let mut script = |name: &str| catalog.get(name).unwrap().script.as_deref().map(|s| String::from_utf8_lossy(s).into_owned());
+        assert_eq!(["plain", "gone", "own", "other", "empty"].map(|n| script(n).unwrap_or_default()), ["the last mod's a", "", "own", "the game's b", "beside"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// What a client gets of a mod's folder, and under which names
     /// (`sub_1406EB230` case 15, `sub_140195DC0`).
     #[test]
@@ -428,10 +470,14 @@ pub(crate) mod tests {
     #[test]
     fn a_part_out_of_all_measure_is_passed_over() {
         let catalog = || crate::definition::Catalog::empty();
-        let read = |inner: &str| {
-            let data = pack("part.xml", &format!("<definition mass=\"1\" type=\"4\" {inner}</definition>"), "");
+        let weighing = |mass: &str, inner: &str| {
+            let data = pack("part.xml", &format!("<definition mass=\"{mass}\" type=\"4\" {inner}</definition>"), "");
             catalog().unpack(1, &[&1u16.to_le_bytes()[..], &(data.len() as u32).to_le_bytes(), &data].concat()).len()
         };
+        let read = |inner: &str| weighing("1", inner);
+        // Heavy parts are the original's to have, up to what can be summed.
+        assert_eq!(["0", "2000", "1e9"].map(|mass| weighing(mass, ">")), [1; 3]);
+        assert_eq!(["1e10", "3e38", "nan"].map(|mass| weighing(mass, ">")), [0; 3]);
         for taken in ["wheel_radius=\"3\"><bb_physics_max x=\"60\"/>", "door_side_dist=\"7\"><voxels><voxel><position y=\"-255\"/></voxel></voxels>"] {
             assert_eq!(read(taken), 1, "{taken}");
         }

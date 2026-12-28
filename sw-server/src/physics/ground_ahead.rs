@@ -117,6 +117,9 @@ struct State {
     /// Made ground let go, to be freed on the thread.
     trash: Vec<Made>,
     stop: bool,
+    /// For tests: nothing more is made while this is set.
+    #[cfg(test)]
+    held: bool,
 }
 
 #[derive(Default)]
@@ -234,6 +237,13 @@ impl Ahead {
         }
     }
 
+    /// For tests: holds the thread before its next tile, or lets it go on.
+    #[cfg(test)]
+    pub(super) fn hold(&self, held: bool) {
+        self.shared.lock().held = held;
+        self.shared.changed.notify_all();
+    }
+
     /// For tests: the tiles made and not taken.
     #[cfg(test)]
     pub(super) fn made(&self) -> Vec<(i32, i32)> {
@@ -267,6 +277,11 @@ fn work(rom: &Path, shared: &Shared) {
         }
         if s.stop {
             return;
+        }
+        #[cfg(test)]
+        if s.held {
+            s = shared.changed.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
         }
         let Some(job) = s.queue.pop_front() else {
             s = shared.changed.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);

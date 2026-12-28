@@ -173,6 +173,7 @@ impl Sessions {
         // `logic+1164`: every 301 ticks all who are in a compartment breathe.
         let breathes = tick % 301 == 0;
         for &id in &ids {
+            self.creature_holds_again(id);
             self.npc_attachments(id);
             self.creature_thinks(id, |c, frame, _, land, deeds| c.sense(frame, tick, land, deeds));
             self.creature_fares(id, tick, due, breathes);
@@ -295,7 +296,7 @@ impl Sessions {
         });
         let inside = self.world.as_ref().and_then(|w| physics.creature_air(w.spawned(), id));
         let radiation = self.radiation_at(frame.at, inside.map(|(room, _)| room));
-        let around = Around { seconds: 1.0 / 60.0, height: frame.at[1], velocity: frame.velocity, seated: walker.seat.is_some(), air: inside.map(|(_, air)| air), radiation, fires };
+        let around = Around { seconds: 1.0 / 60.0, height: frame.at[1], velocity: frame.velocity, seated: walker.seat.is_some(), bed: walker.seat.map(|s| s.heal), air: inside.map(|(_, air)| air), radiation, fires };
         let mut creature = walker.creature.clone();
         let Some(at) = self.loose_at.find(&self.loose, id) else { return };
         let Body::Creature { vitals, .. } = &mut self.loose[at].body else { return };
@@ -356,6 +357,33 @@ impl Sessions {
         }
     }
 
+    /// What its object says it has in its mouth, it has (`sub_140638130`):
+    /// one of the two was away.
+    fn creature_holds_again(&mut self, id: u32) {
+        let Some(Body::Creature { vitals, .. }) = self.loose_ref(id).map(|o| &o.body) else { return };
+        let says = vitals.attach.carrying_object;
+        let has = self.physics.as_ref().and_then(|p| p.creatures.of(id)).is_some_and(|c| c.creature.carries.is_some());
+        let object = says.scene_object_id as u32;
+        match (says.is_attached, has) {
+            (false, true) => self.creature_carries(id, None),
+            (true, false) if self.loose_ref(object).is_some() => self.creature_carries(id, Some(object)),
+            _ => {}
+        }
+    }
+
+    /// An object that unloads: a creature leaves what it had in its mouth
+    /// but goes on saying so (`sub_1404A5D80`), and a thing in a mouth is
+    /// forgotten.
+    pub(super) fn mouth_empties(&mut self, id: u32) {
+        let Some(physics) = self.physics.as_mut() else { return };
+        if let Some(find) = physics.creature_drops(id) {
+            self.streamer.finds.retain(|(_, creature)| *creature != id);
+            self.streamer.finds.push((find, id));
+        } else if let Some(creature) = physics.mouth_with(id) {
+            self.creature_carries(creature, None);
+        }
+    }
+
     /// `sub_1404A5820`: it gets up, whoever carries it puts it down, and it
     /// lets go of whom or what it has.
     pub(super) fn creature_let_go_of(&mut self, id: u32) {
@@ -411,6 +439,10 @@ impl Sessions {
     pub(super) fn creature_picked_up(&mut self, carrier: u32, id: u32) -> bool {
         if !self.object_ref(id).is_some_and(|o| matches!(o.body, Body::Creature { .. })) {
             return false;
+        }
+        // Out of its seat, and the addons told (`sub_14064BE90`).
+        if let Some(place) = self.seats.seat_of(id).map(|s| s.place) {
+            self.addon_seat(id, &place, false);
         }
         self.creature_let_go_of(id);
         if let Some(physics) = self.physics.as_mut() {

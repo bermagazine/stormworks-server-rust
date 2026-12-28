@@ -163,6 +163,13 @@ fn component(name: &[u8], any_case: bool) -> Option<(&'static str, Option<usize>
     std::iter::once((None, &TREE.start)).chain(of).find_map(|(under, names)| Some((*names.iter().find(same)?, under)))
 }
 
+/// Whether a component that event 128 lists is unlocked by the technologies
+/// that are done, at a start (`sub_1403D6050`): all but the microprocessor,
+/// the one of them that is [`hidden`].
+pub(crate) fn unlocked_with(name: &str, done: &[u32]) -> bool {
+    name != "microprocessor" && matches!(component(name.as_bytes(), true), Some((_, Some(under))) if done.contains(&TREE.technologies[under].id))
+}
+
 fn find(kind: u32, id: u32, name: &[u8]) -> Option<Node> {
     match kind {
         TECHNOLOGY => TREE.technologies.iter().position(|t| t.id == id).map(Node::Technology),

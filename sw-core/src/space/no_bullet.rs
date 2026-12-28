@@ -132,7 +132,6 @@ impl Space {
     pub(super) fn bullet_overlaps(&self) -> Vec<Overlap> {
         Vec::new()
     }
-    pub(super) fn bullet_step(&mut self) {}
     pub(super) fn bullet_launch(&mut self) {}
     pub(super) fn bullet_finish(&mut self) {}
     pub(super) fn bullet_running(&self) -> bool {

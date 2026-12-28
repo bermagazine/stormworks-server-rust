@@ -506,9 +506,6 @@ fn a_camera_looks_through_its_own_body_only() {
     let own = part("camera", UP, [0, 1, 0]) + &block(6);
     let two = own.clone() + "</components></body><body unique_id=\"2\"><components>" + &block(12);
     let mut physics = Physics::new(None, Vec::new());
-    if !physics.is_bullet() {
-        return;
-    }
     let mut vehicles = vec![vehicle(&mut catalog, 1, [0.0, 520.0, 0.0], true, &own), vehicle(&mut catalog, 2, [30.0, 520.0, 0.0], true, &two)];
     let read = |v: &mut Vehicle, set: Option<bool>| {
         let logic = v.logic.as_mut().unwrap();

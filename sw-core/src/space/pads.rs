@@ -5,9 +5,9 @@ use super::{AllHit, BodyId, GroundObject, Space, Wake};
 impl Space {
     /// A pad's ray (`sub_140105570`, v1.15.33: every hit the group and the
     /// mask let through, the nearest first), each hit on the ground with
-    /// the object of it. Only under Bullet.
+    /// the object of it.
     pub fn pad_ray(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<(AllHit, Option<GroundObject>)> {
-        let mut hits = self.bullet_pad_ray(from, to, group, mask);
+        let mut hits = if self.bullet.is_some() { self.bullet_pad_ray(from, to, group, mask) } else { self.library_pad_ray(from, to, group, mask) };
         hits.sort_by(|a, b| a.0.fraction.total_cmp(&b.0.fraction));
         hits
     }

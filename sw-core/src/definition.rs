@@ -492,10 +492,15 @@ impl ComponentDefinition {
     /// that lies outside the grid of a body (255 cells each way,
     /// `sub_14040EE30` of v1.15.33), or a size that is no number or more
     /// than half that grid is wide. The original takes any; a box of a
-    /// kilometre would touch everybody on the map.
+    /// kilometre would touch everybody on the map. Of the masses only those
+    /// that no sum of a vehicle's parts and no push can be worked out with.
     pub(crate) fn check(&self) -> Result<(), String> {
         const CELLS: i32 = 255;
         const METRES: f32 = 64.0;
+        const KILOGRAMS: f32 = 1e9;
+        if self.mass > KILOGRAMS {
+            return Err(format!("the definition weighs {} kg", self.mass));
+        }
         let faces = self.surfaces.iter().chain(&self.buoyancy).map(|s| s.position);
         let jets = self.flight.jet_engine_connections_prev.iter().chain(&self.flight.jet_engine_connections_next).map(|j| j.position);
         let places = [self.voxel_location_child, self.dynamic_body_position, self.voxel_min, self.voxel_max, self.door.base, self.signal.voxel_min, self.signal.voxel_max];
@@ -608,9 +613,10 @@ impl Catalog {
     /// game's own, so a mod may put another part in the place of one of
     /// those; of two mods the first keeps the name. Returns the name, and
     /// whether it was free. `told`: clients are given its pack with the
-    /// vehicles that have it.
-    pub fn add_mod(&mut self, pack: &[u8], told: bool) -> Result<(String, bool), String> {
-        let (pack, mut definition) = crate::mods::unpack(pack)?;
+    /// vehicles that have it. `done`: what is still done to its definition.
+    pub fn add_mod(&mut self, pack: &[u8], told: bool, done: impl FnOnce(ComponentDefinition) -> ComponentDefinition) -> Result<(String, bool), String> {
+        let (pack, definition) = crate::mods::unpack(pack)?;
+        let mut definition = done(definition);
         definition.pack = definition.pack.filter(|_| told);
         let free = !matches!(self.known.get(&pack.name), Some(Ok(_)));
         if free {

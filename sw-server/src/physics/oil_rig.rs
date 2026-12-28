@@ -1091,13 +1091,7 @@ impl Physics {
                 let all = points.iter().all(|d| {
                     let from = point(&m, *d);
                     let to = point(&m, [d[0], d[1] - 1.0, d[2]]);
-                    if self.space.is_bullet() {
-                        return self.space.ray_all(from, to, 127, 255).iter().any(|hit| hit.ground);
-                    }
-                    let along = [0, 1, 2].map(|i| to[i] - from[i]);
-                    let length = dot(along, along).sqrt();
-                    let hit = self.space.cast_ray(from, along.map(|c| c / length), length, Some(place.piece.id));
-                    hit.is_some_and(|hit| hit.body.is_none())
+                    self.space.ray_all(from, to, 127, 255).iter().any(|hit| hit.ground)
                 });
                 if all {
                     let world = self.space.world_anchor();
@@ -1550,8 +1544,7 @@ mod tests {
                 physics.step(&mut vehicles, tick);
             }
             let rig = vehicles[0].logic.as_ref().unwrap().misc().rigs().next().unwrap().4.clone();
-            // Under rapier a ray stops at the first thing it meets.
-            assert_eq!(rig.anchored, holds && physics.space.is_bullet(), "{rig:?}");
+            assert_eq!(rig.anchored, holds, "{rig:?}");
         }
     }
 

@@ -71,7 +71,7 @@ fn f32_at(body: &[u8], at: usize) -> Option<f32> {
 }
 
 fn place(body: &[u8]) -> Option<[f64; 3]> {
-    Some([f64_at(body, 0)?, f64_at(body, 8)?, f64_at(body, 16)?])
+    Some([f64_at(body, 0)?, f64_at(body, 8)?, f64_at(body, 16)?]).filter(|at| crate::physics::placeable(*at))
 }
 
 /// What a tornado stands over: the physics' sea and ground.

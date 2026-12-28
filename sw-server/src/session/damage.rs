@@ -5,7 +5,7 @@
 //! vehicle, and the host's hidden peer is one of them: the host finds that
 //! something was hit and queues the event to every peer, itself included
 //! (`server+448`). Here the server applies what it tells everybody to its
-//! copy at once ([`Sessions::damage_vehicle`], [`Sessions::contact_vehicle`])
+//! copy at once ([`Sessions::damage_own_copy`], [`Sessions::contact_vehicle`])
 //! and a relayed repair (request 9 -> event 25, `relay`) as it passes it
 //! on. Each component whose damage changed is told to the addons with
 //! `onVehicleDamaged` (`sub_1404C4650`), and the vehicle's state block
@@ -47,6 +47,7 @@ impl Sessions {
     /// Event 53 `add_vehicle_damage` to everybody, and on the server's own
     /// copy (`sub_1403B03C0`): the position is in the body's space, from
     /// its centre of mass.
+    #[cfg(test)]
     pub(crate) fn damage_vehicle(&mut self, event: VehicleDamage) {
         self.tell_everyone_item(&event.to_item());
         self.damage_own_copy(event);
@@ -359,7 +360,6 @@ impl Sessions {
     /// sent it [I].
     pub(crate) fn explode(&mut self, at: [f64; 3], magnitude: f32, size: f32) {
         self.blasts.spawn(at, magnitude, size, sw_core::fish::crt_rand);
-        self.noises.shell(at, magnitude);
     }
 
     /// The explosions' tick (`sub_14049E060`, world step 0x1404F46E7):

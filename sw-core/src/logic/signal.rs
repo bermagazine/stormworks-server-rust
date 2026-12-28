@@ -137,15 +137,6 @@ pub const DISH_AXIS: V3 = [0.0, 1.0, 0.0];
 /// UNVERIFIED (2.6): the DLC test of directional radios is taken as
 /// passed.
 pub const DIRECTIONAL_DLC: bool = true;
-/// The radar noise of the game's physics constants (3.3): settings+256
-/// `radar_distance_noise` and +252 `radar_noise`, the constants block at
-/// settings+92 (`sub_1401B2860` hands `dword_140AC5EBC` =
-/// `qword_140AC5E60 + 0x5C` to `sub_1401B2DD0`, whose `a1[41]` is
-/// 0x3C23D70A = 0.01 and `a1[40]` 0x3A83126F = 0.001; the reader
-/// `sub_1401B2180` names them at +164 / +160 with the same defaults).
-/// No file of the game's data states them.
-pub const RADAR_DISTANCE_NOISE: f32 = 0.01;
-pub const RADAR_ANGLE_NOISE: f32 = 0.001;
 /// An advanced radar whose document states no field of view: the
 /// reader's default (`sub_1402CACB0`, `sub_140709B70(.., 0.0)`). Its reach
 /// is then endless and its interval 1 (`sub_1402CAB30`: `(int)floorf(inf)`
@@ -911,7 +902,8 @@ impl Radar {
         // azimuth and the elevation plus U(-n_a, n_a) each, in that order;
         // what was found stays clean (the output loop at the end of
         // `sub_1402CCBE0`: `(float)(rand() & 0x7FFF) / 32767.0`).
-        let (nd, na) = (RADAR_DISTANCE_NOISE, RADAR_ANGLE_NOISE);
+        let game = crate::constants::get();
+        let (nd, na) = (game.radar_distance_noise, game.radar_noise);
         let (low, wide) = (1.0 - nd, (nd + 1.0) - (1.0 - nd));
         let (least, span) = (-na, na - (-na));
         let unit = || (f64::from((crate::fish::crt_rand() & 0x7FFF) as f32) / 32767.0) as f32;

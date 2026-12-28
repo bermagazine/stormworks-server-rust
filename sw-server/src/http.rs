@@ -126,7 +126,7 @@ impl Requests {
 
 /// A `Wobbly`: happyhttp's error, its text cut to 255 bytes (`sub_1400E0350`).
 #[derive(Debug, PartialEq)]
-struct Wobbly(String);
+pub struct Wobbly(String);
 
 fn wobbly(text: String) -> Wobbly {
     let mut text = text;
@@ -654,6 +654,12 @@ pub fn serve_scripts() {
     });
 }
 
+/// How long a test waits for an answer: every test's requests go one after
+/// another on the one thread, and Windows takes some 2 s to refuse a
+/// connection to a closed local port, a silent one the whole timeout.
+#[cfg(test)]
+pub(crate) const TEST_PATIENCE: Duration = Duration::from_secs(60);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,12 +715,9 @@ mod tests {
         });
         let mut requests = Requests::default();
         requests.add(u32::from(port), b"/api/ping?x=1".to_vec());
-        let mut answers = Vec::new();
-        for _ in 0..500 {
+        let (start, mut answers) = (Instant::now(), Vec::new());
+        while answers.is_empty() && start.elapsed() < TEST_PATIENCE {
             answers = requests.tick();
-            if !answers.is_empty() {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(answers, [(u32::from(port), b"/api/ping?x=1".to_vec(), b"pong".to_vec())]);
@@ -763,7 +766,7 @@ mod tests {
         );
         let mut script = Script::new(source, Vec::new());
         let (start, mut out) = (Instant::now(), Composite::default());
-        while out.bools == 0 && start.elapsed().as_secs() < 20 {
+        while out.bools == 0 && start.elapsed() < TEST_PATIENCE {
             script.tick(&Composite::default(), &mut out);
             std::thread::sleep(Duration::from_millis(5));
         }

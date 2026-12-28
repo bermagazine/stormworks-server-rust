@@ -655,7 +655,7 @@ impl Wildlife {
                 let hotspot = self.hotspots.iter().copied().find(|h| h.covers_f32(player[0], player[2]));
                 let floor = sea.floor(at_x, at_z);
                 let mut chosen = None;
-                let mut height = 0.0f64;
+                let height;
                 let from_hotspot = hotspot.filter(|h| {
                     let r = self.rng.unit() * (h.weight - 0.0) + 0.0;
                     r > 1.0

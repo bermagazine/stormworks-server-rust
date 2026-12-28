@@ -1241,19 +1241,6 @@ impl TileScene {
         }
     }
 
-    /// Vtable +288: whether it is busy.
-    fn busy(&self, i: usize, depth: u32) -> bool {
-        if depth > DEPTH {
-            return false;
-        }
-        match self.logic[i] {
-            Logic::Door(d) => self.doors[d].busy(),
-            // sub_1401CAA30
-            Logic::Switch(s) => self.switches[s].targets.into_iter().flatten().any(|t| self.busy(t, depth + 1)),
-            _ => false,
-        }
-    }
-
     /// `sub_1401C7D30`.
     fn door_trigger(&mut self, d: usize, depth: u32) {
         let door = &mut self.doors[d];

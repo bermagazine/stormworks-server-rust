@@ -22,10 +22,6 @@ use super::signal::place;
 use crate::chip::Composite;
 use crate::drive::{BodyFrame, Mount, V3};
 
-/// `sonar_noise` (settings+248): the constants block's initialiser
-/// `sub_140204E60` (`a1[39]` = 0x3A83126F) and its reader `sub_140204080`
-/// (+156) say 0.001; no file of the game's data states another.
-pub const NOISE: f32 = 0.001;
 /// How far a ping goes in a tick, metres.
 pub const PING_STEP: f32 = 12.333_333;
 /// The contacts told.
@@ -158,7 +154,8 @@ impl Sonar {
         out[1].numbers[1] = self.command[1];
         // Every contact's angles with noise from the C runtime's `rand()`,
         // the azimuth's first.
-        let (least, span) = (-NOISE, NOISE - (-NOISE));
+        let noise = crate::constants::get().sonar_noise;
+        let (least, span) = (-noise, noise - (-noise));
         for v in &mut out[0].numbers[..2 * told] {
             let unit = (f64::from((crate::fish::crt_rand() & 0x7FFF) as f32) / 32767.0) as f32;
             *v = (unit * span + least) + *v;
@@ -348,7 +345,7 @@ mod tests {
     }
 
     fn near(a: f32, b: f32) -> bool {
-        (a - b).abs() <= NOISE * 1.001
+        (a - b).abs() <= crate::constants::DEFAULTS.sonar_noise * 1.001
     }
 
     #[test]

@@ -430,7 +430,7 @@ impl Layout {
             let fluid = body.grid.networks(body.components, &body.kinds, 2, 3)?;
             let torque = body.grid.networks(body.components, &body.kinds, 1, 2)?;
             let coupled = body.grid.engines(body.components, &body.kinds)?;
-            Ok((found, std::sync::Arc::new(fire.with_inside(inside)), mouths, heaters, reactors, temperature_probes, (fluid, torque, coupled), (objects, portals, cells)))
+            Ok((found, std::sync::Arc::new(fire), mouths, heaters, reactors, temperature_probes, (fluid, torque, coupled), (objects, portals, cells)))
         });
         let mut networks: Vec<(usize, usize, Coupled)> = Vec::with_capacity(bodies.len());
         let mut spaces: Vec<Vec<volumes::Found>> = Vec::with_capacity(bodies.len());

@@ -467,15 +467,13 @@ pub fn stripped_for(vehicle: u32) -> Vec<u16> {
 
 /// With `--scripts-near`, every 30 ticks: a player who holds a vehicle
 /// without its scripts and has come within the distance, or holds it with
-/// them and has gone beyond twice the distance, is told to drop it and take
-/// it again (event 44, then 43 as the streamer tells a vehicle that loads);
-/// his client asks for its data anew (request 27,
+/// them and has gone beyond twice the distance, is given another copy of it
+/// (`crate::alias::begin_swap`); his client asks for its data (request 27,
 /// [`Vehicle::data_for_at`]) and gets the kind that fits.
-pub fn reload_by_distance(tick: u32, vehicles: &mut [Vehicle], watchers: &[Watcher]) -> Vec<(u16, Event)> {
+pub fn reload_by_distance(tick: u32, vehicles: &[Vehicle], watchers: &[Watcher]) {
     let near = scripts_near();
-    let mut out = Vec::new();
     if near <= 0.0 || tick % 30 != 0 || watchers.is_empty() {
-        return out;
+        return;
     }
     let far = near * 2.0;
     let mut guard = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -506,11 +504,10 @@ pub fn reload_by_distance(tick: u32, vehicles: &mut [Vehicle], watchers: &[Watch
             }
         }
     }
-    let ids: std::collections::HashSet<u32> = vehicles.iter().map(|v| v.id).collect();
     if given.len() > 10_000 {
+        let ids: std::collections::HashSet<u32> = vehicles.iter().map(|v| v.id).collect();
         given.retain(|(id, _), _| ids.contains(id));
     }
-    out
 }
 
 /// Blocks and bytes [`script_driven`] has sent since this was last taken.

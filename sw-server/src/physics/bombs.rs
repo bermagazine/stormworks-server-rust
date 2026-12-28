@@ -13,20 +13,12 @@
 
 use sw_core::movable;
 use sw_core::space::movables::{STANDS, TOUCHES_NOTHING};
-use sw_core::space::{BodyId, BondSpec, JointId};
+use sw_core::space::{BodyId, BondSpec};
 use sw_proto::object::{Body as ObjectBody, Bomb, Object};
 
 use super::movables::{matrix_of, pose_of};
 use super::Physics;
 use crate::vehicle::Vehicle;
-
-/// A bomb's constraint (`+944`) and the body it holds it to.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Held {
-    #[allow(dead_code)]
-    joint: JointId,
-    to: BodyId,
-}
 
 /// What a bomb's ids name.
 enum On {
@@ -86,7 +78,7 @@ impl Physics {
             let ObjectBody::Bomb { bomb, .. } = &mut object.body else { continue };
             let Some(i) = self.movables.list.place(object.id as u32) else { continue };
             let (body, held) = (self.movables.list[i].body, self.movables.list[i].held);
-            if held.is_some_and(|held| self.space.frame(held.to).is_some()) {
+            if held.is_some_and(|to| self.space.frame(to).is_some()) {
                 continue;
             }
             let to = match on(bomb) {
@@ -110,8 +102,8 @@ impl Physics {
             let within = |v: [f64; 3]| axes.map(|a| v[0] * a[0] + v[1] * a[1] + v[2] * a[2]);
             let origin = within([0, 1, 2].map(|k| at[k] - centre[k]));
             let spec = BondSpec::Frames { origins: [[0.0; 3], origin], rows: [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rows.map(within)] };
-            if let Some(joint) = self.space.add_bond(body, to, &spec) {
-                self.movables.list[i].held = Some(Held { joint, to });
+            if self.space.add_bond(body, to, &spec).is_some() {
+                self.movables.list[i].held = Some(to);
             }
         }
     }

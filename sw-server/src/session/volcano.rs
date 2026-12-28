@@ -102,7 +102,7 @@ impl Sessions {
     /// takes hold of, and in the thick of it a vehicle's body takes a
     /// contact of 500 to 1000 every sixteenth tick, a character 3 of
     /// damage a tick.
-    fn sweep(&mut self, v: &Volcano) {
+    pub(super) fn sweep(&mut self, v: &Volcano) {
         let Some(physics) = self.physics.as_mut() else { return };
         let mut burnt = Vec::new();
         for r in physics.reached(v.position, v.reach()) {
@@ -114,6 +114,10 @@ impl Sessions {
             if hold >= 1.0 {
                 burnt.push(r.whose);
             }
+        }
+        // Who is in a compartment is not burnt, but in his body's first.
+        if let Some(world) = self.world.as_ref() {
+            burnt.retain(|whose| !matches!(whose, Whose::Character(id) if physics.npc_sheltered(world.spawned(), *id)));
         }
         // The original goes by their bodies: one of an animal's, three of a
         // creature's (the trunk and its two balls, `sub_14046E230`), each

@@ -37,7 +37,7 @@ impl Hull {
 /// Which compartment: the vehicle and the compartment's place among all of
 /// the vehicle's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RoomId {
+pub(crate) struct RoomId {
     pub vehicle: u32,
     pub index: usize,
 }
@@ -49,11 +49,16 @@ impl RoomId {
         Some(&logic.drive().fluids.compartments.get(self.index)?.v)
     }
 
+    /// The same, to be changed.
+    pub(crate) fn contents_mut(self, vehicles: &mut [Vehicle]) -> Option<&mut Volume> {
+        let logic = vehicles.iter_mut().find(|v| v.id == self.vehicle)?.logic.as_mut()?;
+        logic.drive_mut().fluids.compartments.get_mut(self.index).map(|c| &mut c.v)
+    }
+
     /// Somebody in it breathes ([`sw_core::vitals::breath`]).
     pub(super) fn breathe(self, vehicles: &mut [Vehicle]) {
-        let logic = vehicles.iter_mut().find(|v| v.id == self.vehicle).and_then(|v| v.logic.as_mut());
-        if let Some(c) = logic.and_then(|l| l.drive_mut().fluids.compartments.get_mut(self.index)) {
-            sw_core::vitals::breath(&mut c.v);
+        if let Some(v) = self.contents_mut(vehicles) {
+            sw_core::vitals::breath(v);
         }
     }
 }
@@ -129,6 +134,12 @@ impl Physics {
             Some(room) => (Water { height: room.height, flow: room.flow }, Some(room.place)),
             None => (self.sea_at(at), None),
         }
+    }
+
+    /// The compartment a character's place is in (`+504`, v1.15.33
+    /// `sub_1404962A0`).
+    pub(crate) fn room_of_character(&self, vehicles: &[Vehicle], id: u32) -> Option<RoomId> {
+        self.rooms(vehicles).place(vehicles, self.character_position(id)?)
     }
 
     /// The compartments of the vehicles where they are now.

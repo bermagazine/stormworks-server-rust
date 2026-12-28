@@ -46,6 +46,7 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_movable(MovableOp::Body { handle, half, mass: f64::from(shape.mass), groups: (group, mask), ccd: shape.ccd.map(f64::from) });
         }
+        self.body_seen(handle);
         let moving = ((velocity[0] * velocity[0]) + (velocity[1] * velocity[1])) + (velocity[2] * velocity[2]) > 0.00000011920929;
         if moving {
             let v = velocity.map(f64::from);

@@ -3,7 +3,7 @@
 
 use crate::hull::Hull;
 use crate::mass::{BodyMass, Solid};
-use crate::space::{with_backend, Backend, JointSpec, Space, Wake, CONTACT_SLOP, GRAVITY, STEP};
+use crate::space::{with_backend, Backend, JointSpec, Space, Wake, CONTACT_SLOP, STEP};
 
 mod trees;
 

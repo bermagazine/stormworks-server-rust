@@ -89,8 +89,8 @@ pub(super) struct Angler {
     does: u32,
     /// `+16844`.
     line: bool,
-    float: Option<u32>,
-    hook: Option<u32>,
+    pub(super) float: Option<u32>,
+    pub(super) hook: Option<u32>,
 }
 
 impl Angler {
@@ -262,6 +262,11 @@ impl Sessions {
         let was = std::mem::replace(&mut a.does, does);
         if was == state::DRAWS_BACK && does == state::CASTS {
             let along: [f32; 3] = std::array::from_fn(|k| f32::from_bits(along[k]));
+            // Which way he looks, of length 1 in the game's own client: what
+            // is far from it is no cast.
+            if !along.iter().all(|v| v.abs() < 1e3) {
+                return;
+            }
             let drawn = a.drawn.now;
             if let Some(physics) = self.physics.as_mut() {
                 physics.cast_line(id, along, drawn);

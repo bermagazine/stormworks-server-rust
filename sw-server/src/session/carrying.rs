@@ -46,6 +46,13 @@ impl Sessions {
             if let Some(attach) = self.attach_state(character) {
                 attach.carrying_object = SceneAttachment { scene_object_id: object_id as i32, is_attached: true };
             }
+            // A dog that is away has it no more when it comes back.
+            if let Some(at) = self.streamer.finds.iter().position(|(thing, _)| *thing == object_id) {
+                let (_, creature) = self.streamer.finds.swap_remove(at);
+                if let Some(Body::Creature { vitals, .. }) = self.streamer.away.get_mut(creature).map(|o| &mut o.body) {
+                    vitals.attach.carrying_object = SceneAttachment::default();
+                }
+            }
         }
     }
 

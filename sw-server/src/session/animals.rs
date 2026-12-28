@@ -407,13 +407,11 @@ impl Sessions {
         }
     }
 
-    /// Event 100 on the host's own copy (`sub_14064D070`).
+    /// Event 100 on the host's own copy (`sub_14064D070`): the health alone.
+    /// A creature's next tick makes it dead, an animal swims on.
     pub(super) fn animal_killed(&mut self, id: u32) {
         let Some(Body::Animal { vitals, .. } | Body::Creature { vitals, .. }) = self.loose_mut(id).map(|o| &mut o.body) else { return };
         vitals.health = 0.0;
-        if let Some(a) = self.physics.as_mut().and_then(|p| p.animals.of_mut(id)) {
-            a.animal.alive = false;
-        }
     }
 
     /// Event 86 on the host's own copy (`sub_140606F50`): its body is
@@ -475,8 +473,15 @@ mod tests {
             lab.s.struck(shark, 50.0);
             let a = |lab: &Lab| lab.s.physics.as_ref().unwrap().animals.of(shark).unwrap().animal.clone();
             assert_eq!((a(&lab).state, a(&lab).alive), (sw_core::animal::state::FLEE, true));
+            // Killed by a script it has no health and swims on (0x14064D070
+            // writes nothing else).
             let heard = lab.hear(1502, &[100]);
-            assert!(heard.iter().any(|(_, i)| word(i, 0) == shark) && !a(&lab).alive);
+            assert!(heard.iter().any(|(_, i)| word(i, 0) == shark) && a(&lab).alive);
+            assert!(matches!(&lab.object(shark).body, Body::Animal { vitals, .. } if vitals.health == 0.0));
+            let from = lab.object(shark).position();
+            lab.until(1700);
+            let to = lab.object(shark).position();
+            assert!(a(&lab).alive && (to[0] - from[0]).hypot(to[2] - from[2]) > 2.0, "{from:?} {to:?}");
         });
     }
 

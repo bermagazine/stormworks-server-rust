@@ -290,6 +290,9 @@ pub struct Streamer {
     /// The objects loaded again that are still to sit down where their
     /// attach state has them.
     pub to_sit: Vec<u32>,
+    /// What a creature had in its mouth when it unloaded: the thing, and
+    /// the creature.
+    pub finds: Vec<(u32, u32)>,
 }
 
 /// The objects not loaded. A new world has thousands of them, and what

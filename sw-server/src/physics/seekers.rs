@@ -11,15 +11,7 @@ use crate::vehicle::Vehicle;
 /// Whether nothing lies between two points (`sub_1401053D0`, group 127
 /// against mask 255): no body is passed, the seeker's own neither.
 fn clear(space: &Space, from: [f64; 3], to: [f64; 3]) -> bool {
-    let d = [0, 1, 2].map(|k| to[k] - from[k]);
-    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if !(length > 0.0) {
-        return true;
-    }
-    if space.is_bullet() {
-        return space.ray_all(from, to, 127, 255).is_empty();
-    }
-    space.cast_ray(from, d, length, None).is_none()
+    space.ray_all(from, to, 127, 255).is_empty()
 }
 
 impl Physics {

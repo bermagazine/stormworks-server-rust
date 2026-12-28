@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use crate::definition::VOXEL;
 use crate::drive::{add, cross, dot, length, scale, sub, BodyFrame, V3};
 use crate::hull::Hull;
-use crate::space::{GRAVITY, STEP};
+use crate::space::STEP;
 
 /// Above this height, in metres, there is no air (f64 @0x1409ADDD8).
 pub const CEILING: f64 = 40_000.0;
@@ -65,7 +65,7 @@ pub fn gravity(y: f64, velocity: V3) -> f64 {
     let t = (y / CEILING).clamp(0.0, 1.0);
     let sideways = (velocity[0] * velocity[0] + velocity[2] * velocity[2]).sqrt();
     let ratio = RADIUS / (y + RADIUS);
-    GRAVITY * ratio * ratio - (1.0 + 0.01 * f64::from(sideways)) * t
+    f64::from(crate::constants::get().gravity) * ratio * ratio - (1.0 + 0.01 * f64::from(sideways)) * t
 }
 
 /// What a body's gravity is to be set to, downward: [`gravity`] in tenths
@@ -92,9 +92,6 @@ pub fn wind(direction: f32, strength: f32, shelter: f32, y: f64) -> V3 {
 /// cells, or carried - in the water and out of it, kept once written
 /// (`sub_14039C300` 0x14039ca0b; `read_water.md` 3.1).
 pub const DRAG_WITHOUT_HULL: f32 = 0.4;
-/// Above this speed, m/s, a body's spin is damped harder
-/// (`air_high_speed_threshold`, `read_aero.md` 1.2).
-pub const HIGH_SPEED: f64 = 50.0;
 
 /// What a body loses of its speed and of its spin in a second, as shares
 /// of them (`physics_overview.md`, 4.4): the arguments of Bullet's
@@ -133,8 +130,9 @@ impl Damping {
     }
 }
 
-/// Below this speed through the air, in m/s, neither the hull's skin nor
-/// any wing or fin feels the air (`air_speed_threshold`, 0x1409ADED0).
+/// Below this speed through the air, in m/s, no wing or fin feels it
+/// (0x1409ADED0; the hull's skin has `air_speed_threshold` of
+/// [`crate::constants`] for it, the same number).
 pub const AIR_SPEED_THRESHOLD: f32 = 15.0;
 
 /// UNVERIFIED (`flight.md`, 2.2, "not read"): that the direction stored
@@ -156,28 +154,28 @@ pub const FACE_OUTWARD: f32 = 1.0;
 /// face that looks up, strongest when the air passes along it, of at most
 /// 625 N/m2.
 pub fn face(normal: V3, area: f32, velocity: V3, length: f32) -> V3 {
+    let game = crate::constants::get();
     let speed2 = dot(velocity, velocity);
-    if !(speed2 > AIR_SPEED_THRESHOLD * AIR_SPEED_THRESHOLD) {
+    if !(speed2 > game.air_speed_threshold * game.air_speed_threshold) {
         return [0.0; 3];
     }
     let speed = speed2.sqrt();
     let along = scale(velocity, 1.0 / speed);
-    let e = speed - AIR_SPEED_THRESHOLD;
+    let e = speed - game.air_speed_threshold;
     let c = dot(along, normal);
-    // air_high_speed_threshold 50, air_high_speed_factor_scale 8.
-    let fast = (speed - 50.0).max(0.0) * 8.0 + 1.0;
+    let high = game.air_high_speed_threshold;
+    let fast = (speed - high).max(0.0) * game.air_high_speed_factor_scale + 1.0;
     let friction = (20.0 / (e * length * 55248.621 + 10.0) + 1.5) * 0.00075;
-    // viscous_air_resistance 0.25, air_density 1.225, air_drag_factor 0.2.
-    let mut force = scale(along, -(0.25 * 1.225 * friction * area * e * e) * 0.2 * fast);
+    let mut force = scale(along, -(game.viscous_air_resistance * game.air_density * friction * area * e * e) * game.air_drag_factor * fast);
     let pressure = if c > 0.0 {
-        c.powf(0.6) * (e * e * 0.1 + e * 0.05)
+        c.powf(game.air_falloff_power_pressure) * (e * e * game.air_drag_factor_quadratic_pressure + e * game.air_drag_factor_linear_pressure)
     } else {
         // "Suction": along the inward normal like the pressure.
-        c.abs().powf(0.4) * (e * e * 0.05 + e * 0.025)
+        c.abs().powf(game.air_falloff_power_suction) * (e * e * game.air_drag_factor_quadratic_suction + e * game.air_drag_factor_linear_suction)
     };
     force = add(force, scale(normal, -pressure * area));
     let up = normal[1].clamp(0.0, 1.0);
-    add(force, scale(normal, (1.0 - c.abs()) * up * (e * e).min(2500.0) * area * 0.25))
+    add(force, scale(normal, (1.0 - c.abs()) * up * (e * e).min(high * high) * area * game.lift_force))
 }
 
 /// A piece of a hull's skin: faces that look the same way, taken as one.
@@ -251,7 +249,8 @@ pub struct HullForce {
 pub fn hull(faces: &[Face], body: &BodyFrame, wind: V3, length: f32) -> Option<HullForce> {
     let moving = sub(body.velocity, wind);
     let thick = air(body.centre[1]);
-    if dot(moving, moving) < AIR_SPEED_THRESHOLD * AIR_SPEED_THRESHOLD || thick <= 0.0 {
+    let threshold = crate::constants::get().air_speed_threshold;
+    if dot(moving, moving) < threshold * threshold || thick <= 0.0 {
         return None;
     }
     let (mut force, mut torque) = ([0.0f32; 3], [0.0f32; 3]);

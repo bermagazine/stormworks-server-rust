@@ -757,6 +757,16 @@ impl Physics {
         room.contents(vehicles).map(|v| ((room.vehicle, room.index as u32), v.temp, v.rad))
     }
 
+    /// Whether an NPC is in a compartment other than its body's first: the
+    /// original knows it by that number (`+1576`), and 0 is also what one in
+    /// none has.
+    pub(crate) fn npc_sheltered(&self, vehicles: &[Vehicle], id: u32) -> bool {
+        let Some(room) = self.npc_index(id).and_then(|i| self.characters.list[i].npc.as_ref()?.inside) else { return false };
+        let Some(logic) = vehicles.iter().find(|v| v.id == room.vehicle).and_then(|v| v.logic.as_ref()) else { return false };
+        let all = &logic.drive().fluids.compartments;
+        all.get(room.index).is_some_and(|own| all[..room.index].iter().any(|c| c.body == own.body))
+    }
+
     /// It breathes the air of the compartment it is in.
     pub(crate) fn npc_breathes(&self, vehicles: &mut [Vehicle], id: u32) {
         let Some(npc) = self.npc_index(id).and_then(|i| self.characters.list[i].npc.as_ref()) else { return };

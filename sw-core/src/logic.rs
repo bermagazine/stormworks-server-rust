@@ -2609,6 +2609,11 @@ impl Logic {
         self.lua_parts.iter().filter_map(lua_part::LuaPart::heat)
     }
 
+    #[cfg(test)]
+    fn purse_mut(&mut self) -> &mut crate::chip::Purse {
+        &mut self.purse
+    }
+
     pub fn has_lua_parts(&self) -> bool {
         !self.lua_parts.is_empty()
     }
@@ -3346,8 +3351,8 @@ impl Logic {
         let chips = &mut self.chips;
         let guarded = crate::chip::LUA_GUARD.load(std::sync::atomic::Ordering::Relaxed);
         let purse = &mut self.purse;
-        if guarded {
-            purse.begin();
+        if guarded || !self.lua_parts.is_empty() {
+            purse.begin(guarded);
         }
         let (gates, programs) = (&mut self.gates, &self.programs);
         let signals = &mut self.signals;
@@ -3511,7 +3516,7 @@ impl Logic {
                         fired: Vec::new(),
                     };
                     let lua = &mut lua_parts[*lua as usize];
-                    let turn = (guarded && lua.ticks()).then_some(&mut *purse);
+                    let turn = lua.ticks().then_some(&mut *purse);
                     crate::chip::Purse::run(turn, || lua.tick(&mut around));
                     let lua_part::Around { pushes, fired, .. } = around;
                     drive.add_pushes(part.body, pushes);
@@ -3892,7 +3897,7 @@ impl Logic {
             screens::draw(&mut self.screens, signals, bools, chips, world.sensing(), |body| *train::frame(frames, body));
         }
         // A script put off has yet to act: the vehicle is not at rest.
-        changed |= guarded && self.purse.is_behind();
+        changed |= self.purse.is_behind();
         self.take_back_damage();
         self.gather_ignitions(struck);
         changed
@@ -4932,7 +4937,7 @@ mod tests {
         let mut logic = powered(Logic::of(&plan, &mut catalog));
         let world = Junctions(RefCell::new(Vec::new()));
         let frame = BodyFrame::new([100.0, 5.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 1.0);
-        let mut tick = |logic: &mut Logic| {
+        let tick = |logic: &mut Logic| {
             logic.tick_in(Some((&frame, &world)), false);
             logic.take_rail_switches()
         };

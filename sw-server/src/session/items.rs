@@ -85,11 +85,12 @@ pub(super) fn facing(at: [f64; 3], along: [f32; 3]) -> [f64; 16] {
     m
 }
 
-/// A place of a request; one that is no number is refused, as in the
-/// requests to drop an item (the objects made here get bodies).
+/// A place of a request; one that is no number, or that nothing can be at,
+/// is refused, as in the requests to drop an item (the objects made here
+/// get bodies).
 fn vec3d(body: &[u8], at: usize) -> Option<[f64; 3]> {
     let b = body.get(at..at + 24)?;
-    Some(std::array::from_fn(|i| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes")))).filter(|v: &[f64; 3]| v.iter().all(|v| v.is_finite()))
+    Some(std::array::from_fn(|i| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes")))).filter(|v| crate::physics::placeable(*v))
 }
 
 fn vec3f(body: &[u8], at: usize) -> Option<[f32; 3]> {

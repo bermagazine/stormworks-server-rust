@@ -84,6 +84,7 @@ impl Space {
         let collider = ColliderBuilder::cuboid(half[0], half[1], half[2]).translation(Vector::new(0.0, up, 0.0)).density(0.0).friction(0.5);
         let (handle, _) = self.world.insert(body, collider);
         self.bullet_trees(TreeOp::Trunk { handle, half, up, mass: TRUNK_MASS });
+        self.body_seen(handle);
         BodyId(handle)
     }
 

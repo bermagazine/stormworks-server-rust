@@ -153,8 +153,6 @@ pub(crate) struct Spawned {
     pub(crate) events: Vec<(u32, Event)>,
     pub(crate) first: Vec<(u32, Transform)>,
     pub(crate) last: Vec<(u32, Transform)>,
-    /// (tick, event type) of what the weapons made known.
-    pub(crate) weapons: Vec<(u32, u32)>,
 }
 
 pub(crate) fn spawn_at_the_base(rom: &std::path::Path, spawn: &sw_proto::RequestSpawnVehicle, ticks: u32, label: &str) -> Option<Spawned> {
@@ -194,7 +192,7 @@ pub(crate) fn spawn_at_the_base(rom: &std::path::Path, spawn: &sw_proto::Request
             }
         }
         hold_weapons(&mut s, &before, t);
-        if let Some(n) = std::env::var("SW_SPAWN_POWER").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0 && t % n == 0) {
+        if std::env::var("SW_SPAWN_POWER").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|n| n > 0 && t % n == 0) {
             for v in s.world().unwrap().spawned().iter().filter(|v| !before.contains(&v.id)) {
                 let Some(logic) = v.logic.as_ref() else { continue };
                 let grid = &logic.drive().power;
@@ -457,7 +455,7 @@ pub(crate) fn spawn_at_the_base(rom: &std::path::Path, spawn: &sw_proto::Request
         count(116),
         count(77)
     );
-    Some(Spawned { events, first, last, weapons: weapons_told })
+    Some(Spawned { events, first, last })
 }
 
 /// `SW_SPAWN_FIRE=T`: from tick T, for `SW_SPAWN_FIRE_TICKS` ticks (120),

@@ -278,6 +278,9 @@ const WORLD_EXT_V6_MAGIC: u32 = 0x5357_4636; // "SWF6", as SWF5 with the vehicle
 /// custom menu settings (135).
 pub const KEPT_EVENTS: [u32; 11] = [65, 87, 88, 89, 90, 93, 98, 122, 125, 128, 135];
 const MENU_EVENT: u32 = 135;
+/// The components and whether each is unlocked
+/// ([`World::restore_components`]).
+const COMPONENTS_EVENT: u32 = 128;
 /// The state of the trees, kept once any burnt or fell
 /// (`Sessions::world_to_keep`; the original's `tree_state.bin`).
 const TREES_EVENT: u32 = 62;
@@ -952,6 +955,9 @@ impl WorldSave {
                 done.notes.push("the custom menu's settings are the configuration's: it was changed since the save".into());
                 continue;
             }
+            if event.type_id == COMPONENTS_EVENT {
+                continue;
+            }
             world.replace_or_add_recorded(event.clone());
             // The settings the server reads follow the menu, as they do when
             // it is changed (`sub_1406F8DF0` takes the event in).
@@ -962,6 +968,9 @@ impl WorldSave {
             }
         }
         world.set_researched(self.researched.clone());
+        if let Some(event) = self.events.iter().find(|e| e.type_id == COMPONENTS_EVENT) {
+            world.restore_components(event);
+        }
         world.set_forest_fires(self.forest_fires.clone());
         world.replace_recorded(PoolItem { type_id: 87, body: self.time_of_day.to_le_bytes().to_vec() });
         // The world's settings are the configuration's by now (`main`).
@@ -1982,6 +1991,30 @@ mod tests {
         let mut changed = fresh();
         saved.restore(&mut changed, None, Some(&[2; 33]));
         assert_eq!(switches(&changed), config.creative_menu_settings());
+    }
+
+    /// The original lists the components anew at every start and takes only
+    /// what is unlocked from its save (`sub_1403D2B40`, `sub_1403D6050`): a
+    /// part of a mod that came later is there, and one new under a
+    /// technology that is done is unlocked.
+    #[test]
+    fn parts_that_came_after_the_save_are_listed() {
+        let list = |parts: &[(&str, bool)]| {
+            let items = parts.iter().map(|(name, flag)| sw_proto::world::InventoryItem { name: name.as_bytes().to_vec(), flag: *flag }).collect();
+            Event::SetInventory { items }.to_item().unwrap()
+        };
+        let mut world = base();
+        world.replace_or_add_recorded(Event::SetUnlockedResearch { ids: vec![5] }.to_item().unwrap());
+        world.replace_or_add_recorded(list(&[("01_block", true), ("Hatch", true), ("jet_engine", false), ("gone_part", true)]));
+        let saved = WorldSave::of(&world, 7, false, None, &[]);
+        let mut fresh = base();
+        // `door_manual` is of the technology 5, `door_dock_small` is not.
+        let now = [("mod_part", true), ("01_block", true), ("door_dock_small", false), ("door_manual", false), ("hatch", false), ("jet_engine", false), ("microprocessor", false)];
+        fresh.replace_or_add_recorded(list(&now));
+        saved.restore(&mut fresh, None, None);
+        let open = [("mod_part", true), ("01_block", true), ("door_dock_small", false), ("door_manual", true), ("hatch", true), ("jet_engine", false), ("microprocessor", false)];
+        assert_eq!(fresh.recorded(128), Some(&list(&open).body[..]));
+        assert_eq!(fresh.researched(), ["gone_part"], "known by its name should its mod come back");
     }
 
     /// The rounds left in a vehicle's weapons are kept, as the original's

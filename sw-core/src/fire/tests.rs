@@ -3,10 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::fluid::{FLUIDS, NITROGEN, WATER};
 
-fn bits(types: &[u8]) -> u64 {
-    types.iter().fold(0, |w, t| w | 1 << t)
-}
-
 /// Faces by cell, merged.
 fn faces(list: &[(Cell, u8)]) -> Vec<(Cell, u64)> {
     let mut map: BTreeMap<Cell, u64> = BTreeMap::new();

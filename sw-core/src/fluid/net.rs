@@ -1324,10 +1324,6 @@ impl Fluids {
                     secondary.temp = temp;
                     tertiary.temp = temp;
                 }
-                Kind::CryoCooler { primary, secondary, .. } => {
-                    primary.temp = temp;
-                    secondary.temp = temp;
-                }
                 _ => {}
             }
             if let Some(compartment) = self.compartments.get_mut(part.compartment as usize) {

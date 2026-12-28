@@ -149,6 +149,7 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_part(handle, part);
         }
+        self.body_seen(handle);
         let joint = self.add_joint(piece, BodyId(handle), &part.joint);
         Some((BodyId(handle), joint))
     }
@@ -365,6 +366,7 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_anchor(handle);
         }
+        self.body_seen(handle);
         self.anchor = Some(BodyId(handle));
         BodyId(handle)
     }

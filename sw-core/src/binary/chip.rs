@@ -878,7 +878,7 @@ mod tests {
         doubted(&|d| d[disabled] = 2);
         // A byte gone from its end: what follows is not where it ends.
         let end = find(&whole[slots..], b"\x08\x0001_block") + slots;
-        doubted(&|d| drop(d.remove(end - 1)));
+        doubted(&|d| _ = d.remove(end - 1));
         // On its own the reader says what was in the way.
         let mut cut = whole.clone();
         cut[kind_at] = 60;

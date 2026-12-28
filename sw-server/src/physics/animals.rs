@@ -93,17 +93,15 @@ impl Physics {
     pub(crate) fn keep_animals(&mut self, objects: &[Object]) {
         self.animals_gone(objects);
         for object in objects {
-            let ObjectBody::Animal { vitals, animal_type, scale, .. } = &object.body else { continue };
+            let ObjectBody::Animal { animal_type, scale, .. } = &object.body else { continue };
             let id = object.id as u32;
-            let alive = vitals.health > 0.0;
-            if let Some(known) = self.animals.of_mut(id) {
-                known.animal.alive = alive;
+            if self.animals.of(id).is_some() {
                 continue;
             }
             let Some(kind) = Kind::of(*animal_type) else { continue };
             self.want_ground(object.position());
-            let mut animal = Animal::new(kind, *scale, object.position());
-            animal.alive = alive;
+            // Alive whatever its health: only a blow makes it dead (`+549`).
+            let animal = Animal::new(kind, *scale, object.position());
             let limbs = if kind == Kind::Kraken { self.kraken_limbs(object) } else { Vec::new() };
             let body = limbs.first().copied().unwrap_or_else(|| {
                 let (radius, length, mass) = animal.body();
@@ -224,8 +222,7 @@ impl Physics {
     /// The first thing on the way from one point to another
     /// (`sub_1401053D0`).
     pub(crate) fn first_struck(&self, from: [f64; 3], to: [f64; 3]) -> Option<Struck> {
-        let hits = self.space.ray_all(from, to, FEELS.0, FEELS.1);
-        let first = hits.into_iter().min_by(|a, b| a.fraction.total_cmp(&b.fraction))?;
+        let first = self.space.ray_first(from, to, FEELS.0, FEELS.1)?;
         Some(self.whose(first.body))
     }
 

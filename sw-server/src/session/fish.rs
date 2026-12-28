@@ -255,18 +255,25 @@ impl Sessions {
     }
 
     /// Request 109 `update_fishing_lure` (`sub_1404ECEB0`): where an
-    /// angler's lure is, kept for 90 ticks.
+    /// angler's lure is, kept for 90 ticks. Not the original's: only of a
+    /// character there is, and one lure of each, so that a client cannot
+    /// make the list longer than the characters are many.
     pub(super) fn update_fishing_lure(&mut self, body: &[u8]) {
         let (Some(character), Some(float), Some(hook)) = (word(body, 0), word(body, 4), word(body, 8)) else { return };
         if body.len() < 36 {
             return;
         }
         let at = std::array::from_fn(|k| f64::from_le_bytes(body[12 + 8 * k..20 + 8 * k].try_into().expect("8 bytes")));
-        let lure = Lure { at, taken: false, character, float, hook, ticks: 90 };
-        match self.fish_lures.iter_mut().rev().find(|l| l.character == character || l.float == float || l.hook == hook) {
-            Some(known) => *known = lure,
-            None => self.fish_lures.push(lure),
+        if !crate::physics::placeable(at) || self.character_by_id(character).is_none() {
+            return;
         }
+        let lure = Lure { at, taken: false, character, float, hook, ticks: 90 };
+        let Some(known) = self.fish_lures.iter().rposition(|l| l.character == character || l.float == float || l.hook == hook) else {
+            return self.fish_lures.push(lure);
+        };
+        self.fish_lures[known] = lure;
+        let mut at = 0..;
+        self.fish_lures.retain(|l| at.next() == Some(known) || l.character != character);
     }
 
     /// Event 131 for every fish and every peer, by distance
@@ -274,22 +281,30 @@ impl Sessions {
     /// every `trunc(10 d) + 1` ticks, never more often than every 11, and
     /// every 11 within 25 m. A peer's record of a fish starts at tick 0.
     fn tell_fish_motion(&mut self, tick: u32) {
-        let fish: Vec<(u32, [f64; 3], f32, [f64; 16])> =
-            self.wildlife.fish.iter().map(|f| (f.id, f.position(), f.scale, f.transform)).collect();
-        self.fish_told.retain(|(id, _), _| fish.iter().any(|f| f.0 == *id));
+        let fish = &self.wildlife.fish;
+        if self.fish_told.len() > self.peers.len() {
+            let peers = &self.peers;
+            self.fish_told.retain(|id, _| peers.iter().any(|p| p.peer_id == *id));
+        }
         for p in self.peers.iter_mut().filter(|p| p.state == PeerState::Loaded && p.update_at.is_some()) {
             let Some(view) = Self::view_of(p) else { continue };
-            for &(id, at, radius, transform) in &fish {
-                let last = self.fish_told.get(&(id, p.peer_id)).copied().unwrap_or(0);
-                let age = tick.wrapping_sub(last);
+            let told = self.fish_told.entry(p.peer_id).or_default();
+            // Fish came or went since.
+            if told.len() != fish.len() || told.iter().zip(fish).any(|(t, f)| t.0 != f.id) {
+                let known: sw_core::hash::IdMap<u32> = told.drain(..).collect();
+                told.extend(fish.iter().map(|f| (f.id, known.get(&f.id).copied().unwrap_or(0))));
+            }
+            for (f, (_, last)) in fish.iter().zip(told) {
+                let age = tick.wrapping_sub(*last);
                 if age <= MOTION_MIN_AGE {
                     continue;
                 }
+                let (id, at, radius) = (f.id, f.position(), f.scale);
                 let d = (at[0] - view[0]) * (at[0] - view[0]) + (at[1] - view[1]) * (at[1] - view[1]) + (at[2] - view[2]) * (at[2] - view[2]);
                 let d = (d.sqrt() as f32).abs() - radius;
                 if d < MOTION_NEAR || age > (d * 10.0) as i32 as u32 {
-                    self.fish_told.insert((id, p.peer_id), tick);
-                    let rotation = sw_core::tile_scene::quaternion_of(&transform);
+                    *last = tick;
+                    let rotation = sw_core::tile_scene::quaternion_of(&f.transform);
                     send_event(p, &Event::SetWildlifeMotionState { fish_id: id, tick, position: at, rotation }, &mut self.log);
                 }
             }
@@ -338,10 +353,15 @@ impl Sessions {
 
     /// Request 39 `spawn_fish`: passed on to everybody as event 104 (see
     /// `relay`), whose apply on the host makes the fish (`sub_1405F9370`
-    /// -> `sub_140498D60`): kind, state, place, heading, scale.
-    pub(super) fn spawn_fish_request(&mut self, body: &[u8]) {
-        let Some(Event::SpawnFish { dword_10, dword_14, position, direction, float_3c }) = Event::decode_body(104, &mut sw_proto::Reader::new(body)) else { return };
+    /// -> `sub_140498D60`): kind, state, place, heading, scale. False when
+    /// nothing can be at that place: nobody is told of it.
+    pub(super) fn spawn_fish_request(&mut self, body: &[u8]) -> bool {
+        let Some(Event::SpawnFish { dword_10, dword_14, position, direction, float_3c }) = Event::decode_body(104, &mut sw_proto::Reader::new(body)) else { return true };
+        if !crate::physics::placeable(position) {
+            return false;
+        }
         self.wildlife.add(dword_10, dword_14, position, direction, float_3c);
+        true
     }
 
     /// A fish item let go into the world (`sub_140604400`): items 82 to
@@ -567,6 +587,39 @@ mod tests {
         assert!(s.wildlife.get(3).is_none());
         let held = ch::slot(s.peers[0].character.as_ref().unwrap(), 2).unwrap();
         assert_eq!(held.item, kind + 82);
+    }
+
+    /// When each fish was last told of stays with it as others come and go:
+    /// near a player it is every 11 ticks, whichever goes in between.
+    #[test]
+    fn a_fish_that_goes_takes_nobodys_turn() {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        s.set_physics(None);
+        s.wildlife.enabled = true;
+        tick(&mut s, &cfg, &[Message::Handshake(good_handshake())]);
+        tick(&mut s, &cfg, &[Message::SetLoaded]);
+        let at = s.peers[0].character.as_ref().unwrap().position();
+        s.wildlife.fish.clear();
+        let ids: Vec<u32> = (0..12).map(|k| s.wildlife.add(3, 0, [at[0] + f64::from(k) * 0.5, at[1], at[2]], [0.0, 0.0, 1.0], 1.0)).collect();
+        let mut told: HashMap<u32, Vec<u32>> = HashMap::default();
+        for t in 0..60u32 {
+            // The odd ones go one after the other.
+            if t % 5 == 4 {
+                let gone = ids.get(t as usize / 5 * 2 + 1).copied();
+                s.wildlife.fish.retain(|f| Some(f.id) != gone);
+            }
+            for e in tick(&mut s, &cfg, &[]) {
+                if let Event::SetWildlifeMotionState { fish_id, .. } = e {
+                    told.entry(fish_id).or_default().push(t);
+                }
+            }
+        }
+        for id in ids.iter().step_by(2) {
+            let when = &told[id];
+            assert!(when.len() >= 4 && when.windows(2).all(|w| w[1] - w[0] == 11), "{id}: {when:?}");
+        }
     }
 
     /// `wildlife_enabled = false` in the configuration (event 164 put off

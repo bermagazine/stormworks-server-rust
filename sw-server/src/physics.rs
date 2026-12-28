@@ -52,7 +52,7 @@ mod movables;
 mod rooms;
 pub(crate) use animals::Struck;
 pub(crate) use characters::{extinguisher, Place as CharacterPlace};
-pub(crate) use movables::{has_movable, read_movable_blob};
+pub(crate) use movables::{has_movable, placeable, read_movable_blob};
 pub(crate) use characters::Live as CharacterLive;
 pub(crate) use characters::SeatAt;
 pub(crate) use characters::seat_at_of;
@@ -368,7 +368,7 @@ mod pace_tests {
     #[test]
     fn the_rate_follows_the_wait_as_the_originals_automatic_one() {
         let mut pace = Pace::new(180, false);
-        let mut run = |pace: &mut Pace, waited: f64| (0..PACE_TICKS).filter_map(|_| pace.tick(waited)).map(|(rate, _)| rate).collect::<Vec<_>>();
+        let run = |pace: &mut Pace, waited: f64| (0..PACE_TICKS).filter_map(|_| pace.tick(waited)).map(|(rate, _)| rate).collect::<Vec<_>>();
         assert_eq!(run(&mut pace, 3.0), Vec::<u32>::new());
         assert_eq!(run(&mut pace, 3.0), vec![120]);
         assert_eq!(run(&mut pace, 3.0), vec![60]);
@@ -680,36 +680,15 @@ impl Physics {
 
     /// Every hit of the segment from `from` to `to` (group 127, mask 255,
     /// `sub_1400F4BF0`), in the order Bullet gives them: the point and
-    /// whether it is not a body of a vehicle. Under rapier, the closest
-    /// hit alone.
+    /// whether it is not a body of a vehicle.
     pub fn hits(&self, from: [f64; 3], to: [f64; 3]) -> Vec<([f64; 3], bool)> {
-        if self.space.is_bullet() {
-            return self.space.ray_all(from, to, 127, 255).into_iter().map(|h| (h.point, h.body.is_none())).collect();
-        }
-        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        self.space
-            .cast_ray(from, d, length, None)
-            .map(|hit| {
-                let k = hit.distance / length;
-                ([from[0] + d[0] * k, from[1] + d[1] * k, from[2] + d[2] * k], hit.body.is_none())
-            })
-            .into_iter()
-            .collect()
+        self.space.ray_all(from, to, 127, 255).into_iter().map(|h| (h.point, h.body.is_none())).collect()
     }
 
     /// The closest hit of the segment (`sub_1400F4A50`, group 127, mask
     /// 255): its point and whether it is not a body of a vehicle.
     pub fn closest_hit(&self, from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], bool)> {
-        if self.space.is_bullet() {
-            return self
-                .space
-                .ray_all(from, to, 127, 255)
-                .into_iter()
-                .min_by(|a, b| a.fraction.total_cmp(&b.fraction))
-                .map(|h| (h.point, h.body.is_none()));
-        }
-        self.hits(from, to).into_iter().next()
+        self.space.ray_first(from, to, 127, 255).map(|h| (h.point, h.body.is_none()))
     }
 
     /// The water at a place with the special waves (`sub_1401D2B30`): its
@@ -2490,6 +2469,13 @@ impl Physics {
         if let Some(ahead) = &mut self.ahead {
             ahead.forget((x, y));
         }
+    }
+
+    /// For tests: holds the ground's thread, or lets it go on.
+    #[cfg(test)]
+    pub(crate) fn hold_ground(&mut self, held: bool) {
+        let Some(rom) = &self.rom else { return };
+        self.ahead.get_or_insert_with(|| ground_ahead::Ahead::new(rom.clone())).hold(held);
     }
 
     /// For tests: waits until the ground's thread has made what it was
@@ -4674,7 +4660,7 @@ pub(crate) mod tests {
         };
         let tiles = || vec![(0, 0, "data/tiles/island12.xml".to_owned())];
         let mut physics = Physics::new(Some(rom.clone()), tiles());
-        let mut vehicles = tractor(&mut physics, &mut catalog);
+        let vehicles = tractor(&mut physics, &mut catalog);
         let drive = vehicles[0].logic.as_ref().unwrap().drive();
         let centre = vehicles[0].pose(0).0;
         eprintln!(

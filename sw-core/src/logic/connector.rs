@@ -655,9 +655,11 @@ pub fn link_tracks(connectors: &mut [Connector], definitions: &[(std::sync::Arc<
             let (oy, oz) = (column(&o.rotation, 1, o.mirror & 2 != 0), column(&o.rotation, 2, o.mirror & 4 != 0));
             definitions[j].0 == definitions[i].0 && oy == y && (oz == d || oz == d.map(|v| -v))
         };
-        let mut walk = |sign: i32, connectors: &mut [Connector]| {
+        let walk = |sign: i32, connectors: &mut [Connector]| {
             let (mut at, mut count) = (c.voxel, 0);
-            loop {
+            // A turn of noughts, which a client can send, leads from a cell
+            // to itself: the original goes on for ever.
+            while d != [0; 3] {
                 let next = [0, 1, 2].map(|k| at[k] + sign * d[k]);
                 match cells.get(&(c.body, next)) {
                     Some(&j) if same(j, connectors) => {

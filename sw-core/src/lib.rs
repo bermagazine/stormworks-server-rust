@@ -36,6 +36,7 @@ pub mod cells;
 pub mod chip;
 pub mod classes;
 pub mod clouds;
+pub mod constants;
 pub mod cut;
 pub mod custom_door;
 pub mod damage;
@@ -69,6 +70,8 @@ pub mod rope;
 pub mod shape;
 pub mod skeleton;
 pub mod skin;
+// What only Bullet's side reads (`space/no_bullet.rs`) is unused without it.
+#[cfg_attr(not(feature = "bullet"), allow(dead_code))]
 pub mod space;
 pub mod spray;
 pub mod state;

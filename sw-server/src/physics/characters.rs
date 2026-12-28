@@ -340,12 +340,6 @@ impl Characters {
         })
         .clone()
     }
-
-    /// For tests: a skeleton given instead of the game's file.
-    #[cfg(test)]
-    pub(crate) fn set_skeleton(&mut self, male: bool, skeleton: Option<Skeleton>) {
-        self.skeletons[usize::from(male)] = Some(skeleton.map(Arc::new));
-    }
 }
 
 /// The skeleton read again over the one an entity has, as the original
@@ -1051,10 +1045,11 @@ impl Physics {
 
     /// The end of `sub_14043AC90`: a step every half second it walks on dry
     /// ground, every quarter when it runs, and a landing after more than a
-    /// third of a second in the air; and a player's jump (`sub_140447370`).
+    /// third of a second in the air; and the jump (`sub_140447370`). Of a
+    /// player only (`+648` is 0): nobody hears an NPC.
     fn tread(&mut self, i: usize, grounded: bool, walks: bool) {
         let e = &mut self.characters.list[i];
-        if !e.ragdoll.is_empty() {
+        if !e.ragdoll.is_empty() || e.npc.is_some() {
             return;
         }
         let at = e.position;
@@ -1089,7 +1084,7 @@ impl Physics {
         }
         t.stood = grounded;
         t.rests = t.rests.saturating_sub(1);
-        if e.npc.is_none() && !e.keys.taken && buttons & npc::JUMP_UP != 0 && grounded && !e.seated && t.rests == 0 {
+        if !e.keys.taken && buttons & npc::JUMP_UP != 0 && grounded && !e.seated && t.rests == 0 {
             (t.rests, t.jumped) = (30, 0);
             self.heard.push((at, JUMP_HEARD));
         }
@@ -1415,6 +1410,7 @@ impl Physics {
 
     /// A line about a character for tools: its controller's state and
     /// pose, its facing, and where its hit boxes are.
+    #[cfg(test)]
     pub(crate) fn character_summary(&self, id: u32) -> String {
         let Some(e) = self.characters.get(id) else { return String::new() };
         let boxes: Vec<String> = e

@@ -65,6 +65,9 @@ pub struct Purse {
     turn: u32,
     /// The first script put off in this tick.
     put_off: Option<u32>,
+    /// Without `--lua-guard`: only the scripts of mods' parts draw on it,
+    /// and may take more.
+    wide: bool,
     /// What the scripts took in this tick, and in the one before, if they
     /// all ran in it.
     spent: i64,
@@ -74,26 +77,38 @@ pub struct Purse {
 impl Purse {
     const PAY: i64 = 8_000;
     const BURST: i64 = 24_000;
+    /// The same for the scripts of mods' parts without `--lua-guard`: a
+    /// whole tick on average, and half a second at once. Any player may
+    /// bring them with a vehicle, as many as it has room for, so they are
+    /// never without a limit.
+    const WIDE_PAY: i64 = 16_000;
+    const WIDE_BURST: i64 = 500_000;
 
     /// A new tick of the vehicle.
-    pub fn begin(&mut self) {
+    pub fn begin(&mut self, guarded: bool) {
         let all_ran = self.seen != 0 && self.turn == 0 && self.put_off.is_none();
         self.last = Some(std::mem::take(&mut self.spent)).filter(|_| all_ran);
-        self.owed = (self.owed - Purse::PAY).max(0);
+        self.wide = !guarded;
+        self.owed = (self.owed - if self.wide { Purse::WIDE_PAY } else { Purse::PAY }).max(0);
         self.turn = self.put_off.take().unwrap_or(0);
         self.seen = 0;
+    }
+
+    /// What may be owed before the next script is put off.
+    fn burst(&self) -> i64 {
+        if self.wide { Purse::WIDE_BURST } else { Purse::BURST }
     }
 
     /// Whether every script will get its turn in this tick whatever the
     /// order, even if they take twice as long as in the last one: then the
     /// microprocessors may run side by side, each with a [`Purse::part`].
     pub fn has_room(&self) -> bool {
-        self.turn == 0 && self.last.is_some_and(|last| self.owed + 2 * last < Purse::BURST)
+        self.turn == 0 && self.last.is_some_and(|last| self.owed + 2 * last < self.burst())
     }
 
     /// What is owed now, for one microprocessor's scripts.
     pub fn part(&self) -> Purse {
-        Purse { owed: self.owed, ..Purse::default() }
+        Purse { owed: self.owed, wide: self.wide, ..Purse::default() }
     }
 
     /// Takes back the parts of the microprocessors, in their order.
@@ -111,7 +126,7 @@ impl Purse {
         if one < self.turn || self.put_off.is_some() {
             return false;
         }
-        if self.owed >= Purse::BURST {
+        if self.owed >= self.burst() {
             self.put_off = Some(one);
         }
         self.put_off.is_none()
@@ -131,6 +146,11 @@ impl Purse {
             script();
             purse.took(started.elapsed().saturating_sub(sw_script::turn::waited() - waited));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owing(micros: i64) -> Purse {
+        Purse { owed: micros, ..Purse::default() }
     }
 
     /// Whether some script waits for a later tick.

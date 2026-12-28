@@ -664,8 +664,14 @@ impl Weapons {
                 if part.weapon_type != 4 {
                     break;
                 }
+                // A barrel of no length, or no way to go: the original
+                // looks at the same cell for ever.
                 let step = part.barrel_voxels as i32;
-                cell = [0, 1, 2].map(|i| cell[i] + step * axis[i]);
+                let next = [0, 1, 2].map(|i| cell[i].wrapping_add(step.wrapping_mul(axis[i])));
+                if next == cell {
+                    break;
+                }
+                cell = next;
             }
             self.list[g].muzzle = muzzle;
             self.list[g].spread = spread;
@@ -1062,7 +1068,8 @@ impl Weapons {
         }
         let position = [0, 1, 2].map(|k| f64::from(body_v[k] / 60.0) * ahead + muzzle[k]);
         self.fired.push(Fired::Projectile { ammo: class.ammo, kind: kind as u32, position, velocity, direction: dir, fuse, scripted: false });
-        let force = [((-velocity[0] * class.recoil) * w.recoil) * 50.0, ((-velocity[1] * class.recoil) * w.recoil) * 50.0, ((-velocity[2] * class.recoil) * w.recoil) * 50.0];
+        let recoil = crate::constants::get().recoil(w.weapon_class);
+        let force = velocity.map(|v| (-v * recoil) * w.recoil);
         if force != [0.0; 3] {
             self.fired.push(Fired::Push { body: w.body, force, at: muzzle, wake: true });
         }
@@ -1149,7 +1156,8 @@ impl Weapons {
         let (ammo, reload) = if w.weapon_class == 3 { (11, 60) } else { (10, 40) };
         self.fired.push(Fired::Projectile { ammo, kind: w.state.ammo_damage as u32, position, velocity, direction: dir, fuse: 0.0, scripted: false });
         w.state.reload_counter = reload;
-        let force = [(w.recoil * -velocity[0]) * 50.0, (w.recoil * -velocity[1]) * 50.0, (w.recoil * -velocity[2]) * 50.0];
+        let recoil = crate::constants::get().recoil_rocket_launcher;
+        let force = velocity.map(|v| (recoil * -v) * w.recoil);
         if force != [0.0; 3] {
             self.fired.push(Fired::Push { body: w.body, force, at: muzzle, wake: true });
         }

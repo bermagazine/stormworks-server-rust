@@ -147,7 +147,7 @@ mod tests {
         let full = [CAPSULE_MASS, CAPSULE_MASS, FOOT_MASS];
         let light = [SEATED_MASS, SEATED_OTHER_MASS, SEATED_OTHER_MASS];
         let mut weight = Weight::default();
-        let mut run = |weight: &mut Weight, ticks: u32| (0..ticks).for_each(|_| weight.tick(false));
+        let run = |weight: &mut Weight, ticks: u32| (0..ticks).for_each(|_| weight.tick(false));
         run(&mut weight, 9);
         assert_eq!(weight.masses(), full);
         run(&mut weight, 1);

@@ -25,13 +25,17 @@ impl Physics {
     /// order of its list: what the host has to tell of them.
     pub(crate) fn fish_swim(&mut self, vehicles: &[Vehicle], fish: &mut [Fish], scares: &[Scare], lures: &mut [Lure]) -> Vec<(u32, Word)> {
         let space = &mut self.space;
-        self.fishes.retain(|id, body| {
-            let keep = fish.iter().any(|f| f.id == *id);
-            if !keep {
-                space.remove(*body);
-            }
-            keep
-        });
+        // Some are gone.
+        if fish.iter().filter(|f| self.fishes.contains_key(&f.id)).count() < self.fishes.len() {
+            let there: sw_core::hash::IdMap<()> = fish.iter().map(|f| (f.id, ())).collect();
+            self.fishes.retain(|id, body| {
+                let keep = there.contains_key(id);
+                if !keep {
+                    space.remove(*body);
+                }
+                keep
+            });
+        }
         let mut told = Vec::new();
         let rooms = if fish.is_empty() { Default::default() } else { self.rooms(vehicles) };
         for f in fish {

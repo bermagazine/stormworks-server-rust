@@ -363,6 +363,7 @@ impl Sessions {
             }
         }
         self.frees_its_prey(object_id);
+        self.mouth_empties(object_id);
         self.unheld(object_id);
         if let Some(fighter) = self.npc_guns.get_mut(&object_id) {
             fighter.leaves();

@@ -40,8 +40,8 @@ builds.
   wheels, tracks, skis, engines (modular ones included), propellers, rotors,
   wings, rocket and jet engines, pistons, hinges, doors, friction pads, winches,
   ropes, nets, sails, connectors, trains, steam, reactors, fluids and gases,
-  electricity, oil rigs and pump jacks. Mods work, and players download the server's
-  mods on joining as they do from the original.
+  electricity, oil rigs and pump jacks. Mods work, those that change the physics
+  constants included, and players download them on joining as from the original.
 - **Flooding:** water, air and gas pass through open doors, hatches, docked doors
   and breaches; a hull gets heavier, settles and sinks, and a boat floats in a
   flooded hold.
@@ -190,6 +190,10 @@ only runs when the game is drawn.
 - Parts of one vehicle that are stuck in each other stop colliding instead of
   being thrown apart.
 - The impulse of an explosion is shared over the whole vehicle.
+- Limits against hostile players, far beyond what honest play needs: places more than
+  a million kilometres away are refused, parts of a player's own mod heavier than a
+  million tonnes are left out, everybody has one lure, and scripts of modded parts have
+  a limit of time and memory. Builds that make the original's loader hang are loaded.
 
 ## Not implemented yet
 
@@ -220,8 +224,9 @@ Tests:
 cargo test --workspace
 ```
 
-Some tests need the game's files: set `SW_GAME_ROM` to the `rom` folder, or they
-check nothing.
+The tests of `sw-server` build Bullet as well and so need the C++ compiler; with
+`SW_PHYSICS=bullet` they run on it, otherwise on rapier. Some tests need the game's
+files: set `SW_GAME_ROM` to the `rom` folder, or they check nothing.
 
 ## Running
 

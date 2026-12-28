@@ -327,7 +327,7 @@ fn finder_reading(frame: &BodyFrame, mount: &Mount, at: [f64; 3], fish: [f64; 3]
 /// three angles in `[-pi, pi]` drawn from `rand`, handed to
 /// `sub_1400C9F60` the other way round.
 fn released_turn() -> [f32; 9] {
-    let mut angle = || ((crate::fish::crt_rand() & 0x7FFF) as f32 / 32767.0) * 6.283_185_5 - std::f32::consts::PI;
+    let angle = || ((crate::fish::crt_rand() & 0x7FFF) as f32 / 32767.0) * 6.283_185_5 - std::f32::consts::PI;
     let (first, second, third) = (angle(), angle(), angle());
     crate::fish::euler(third, second, first)
 }

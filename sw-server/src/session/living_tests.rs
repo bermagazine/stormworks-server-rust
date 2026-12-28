@@ -459,26 +459,17 @@ fn who_comes_near_waits_for_the_ground() {
         lab.s.set_game(rom.as_deref(), false, 30);
         lab.s.set_physics(rom);
         lab.s.patient = true;
+        lab.s.physics.as_mut().unwrap().hold_ground(true);
         lab.until(0);
         let one = lab.id("one");
         let came = |lab: &Lab| lab.s.loose.iter().any(|o| o.id as u32 == one);
-        let ready = |lab: &mut Lab| lab.s.physics.as_mut().unwrap().ground_ready(at);
-        let mut waited = 0;
-        while waited < 20 && !ready(&mut lab) {
-            assert!(!came(&lab), "in tick {} without the ground", lab.t);
-            waited += 1;
-            lab.step();
-        }
-        // The ticks stand still for a machine that is slow to make it.
-        let began = std::time::Instant::now();
-        while !ready(&mut lab) && began.elapsed().as_secs() < 60 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        while !came(&lab) && lab.t < 125 {
-            lab.step();
-        }
-        println!("came in tick {}, {waited} of them without the ground", lab.t);
-        assert!(came(&lab) && waited > 0 && lab.t < 120 && ready(&mut lab));
+        // He is loaded by tick 30 or so, and waits 120 more at most.
+        lab.until(100);
+        assert!(!came(&lab), "he came before the ground");
+        lab.s.physics.as_mut().unwrap().hold_ground(false);
+        lab.s.physics.as_ref().unwrap().wait_for_ground();
+        lab.until(105);
+        assert!(came(&lab) && lab.s.physics.as_mut().unwrap().ground_ready(at));
         lab.until(lab.t + 60);
         assert!((lab.object(one).position()[1] - at[1]).abs() < 1.5, "{:?}", lab.object(one).position());
     });
@@ -941,8 +932,8 @@ fn a_dog_brings_back_what_is_thrown() {
     });
 }
 
-/// A blast is heard as far as 500 m for each of its strength
-/// (`sub_1404F2E50`): a bear 40 m off goes to look, one in a peaceful world
+/// A blast is heard as far as 1500 m for each of its magnitude, once it
+/// strikes (`sub_1404F2E50`): a bear 40 m off goes to look, one in a peaceful world
 /// does not.
 #[test]
 fn a_blast_wakes_a_bear() {
@@ -956,10 +947,232 @@ fn a_blast_wakes_a_bear() {
             let bear = lab.id("bear");
             let from = lab.object(bear).position();
             lab.s.explode([from[0] + 40.0, from[1], from[2]], 0.1, 0.1);
-            lab.until(200 + 64);
+            lab.until(202 + 64);
             let mind = lab.s.creature_mind(bear).unwrap();
             assert_eq!((mind.state == sw_core::creature::state::ALERT, mind.target), (!tame, None));
-            assert_eq!(mind.goal[0] > from[0] + 35.0, !tame, "{:?}", lab.at(bear));
+            // The nearest it heard: a splinter that struck on this side of it.
+            assert_eq!(mind.goal[0] > from[0] + 25.0, !tame, "{:?}", lab.at(bear));
+        }
+    });
+}
+
+/// A dog that unloads with something in its mouth leaves it free and has it
+/// again when it comes back, whether that was away too or not; what was taken
+/// meanwhile it has no more (0x140638130, 0x1404A5D80).
+#[test]
+fn a_dog_that_was_away_has_its_find_again() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then man('one', at(4, 0.5, -6)) who.dog = server.spawnCreature(at(5, 0.5, -6), 21, 1) dog = who.dog end\n\
+            if t == 100 then who.kit = server.spawnEquipment(at(12, 1, -6), 6, 1, 1) kit = who.kit end end";
+        for (both, stolen) in [(true, false), (false, false), (false, true)] {
+            let Some(lab) = Lab::new(script, &[]) else { return };
+            let mut lab = lab.arid();
+            lab.until(98);
+            let (one, dog) = (lab.id("one"), lab.id("dog"));
+            lab.ask(103, words(&[one, dog]));
+            let carries = |lab: &Lab| lab.physics().creatures.of(dog).and_then(|c| c.creature.carries);
+            while lab.t < 1000 && carries(&lab).is_none() {
+                lab.step();
+            }
+            let kit = lab.id("kit");
+            assert_eq!(carries(&lab), Some(kit));
+            lab.s.let_object_go(dog);
+            assert!(!lab.physics().object_is_held(kit));
+            if both {
+                lab.s.let_object_go(kit);
+            }
+            if stolen {
+                lab.s.carry_request(&[&words(&[one, kit])[..], &[1], &[0; 12]].concat());
+                assert_eq!(lab.physics().carried_by(one), Some(kit));
+                let away = lab.s.streamer.away.get(dog).unwrap();
+                assert!(matches!(&away.body, Body::Creature { vitals, .. } if !vitals.attach.carrying_object.is_attached));
+                continue;
+            }
+            lab.until(lab.t + 200);
+            assert_eq!((carries(&lab), lab.vitals(dog).attach.carrying_object.is_attached), (Some(kit), true), "{both}");
+        }
+    });
+}
+
+/// A medical bed heals who lies in it and brings the dead back, a dog as
+/// well as a man (0x14063396F).
+#[test]
+fn a_bed_brings_a_dog_back() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then put('boat', matrix.translation(0, 1, 1000), 1)\n\
+            man('man', matrix.translation(2, 8, 1001)) who.dog = server.spawnCreature(matrix.translation(0, 8, 1000), 18, 1) dog = who.dog end end";
+        for name in ["dog", "man"] {
+            for dead in [false, true] {
+                let Some(lab) = Lab::new(script, &[39]) else { return };
+                let mut lab = lab.arid();
+                lab.until(105);
+                let (boat, who) = (lab.id("boat"), lab.id(name));
+                lab.sit(who, SeatPlace { vehicle: boat, body: 0, voxel: [10, 12, -15] });
+                lab.step();
+                assert!(lab.s.seats.seat_of(who).is_some());
+                let v = vitals(&mut lab, who);
+                (v.health, v.radiation) = (if dead { 0.0 } else { 40.0 }, 9.0);
+                lab.until(lab.t + 120);
+                let v = lab.vitals(who);
+                println!("{name} dead {dead}: {} {}", v.health, v.radiation);
+                assert!(v.health > if dead { 1.0 } else { 41.0 } && v.radiation < 8.4, "{name} {dead}: {} {}", v.health, v.radiation);
+            }
+        }
+    });
+}
+
+/// Who is picked up out of a seat got up from it, a dog as well
+/// (`sub_14064BE90`).
+#[test]
+fn a_dog_taken_out_of_its_seat_got_up() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then put('boat', matrix.translation(0, 1, 1000), 1)\n\
+            man('one', matrix.translation(2, 8, 1000)) who.dog = server.spawnCreature(matrix.translation(0, 8, 1000), 18, 1) dog = who.dog end end\n\
+            function onCreatureSit(id, v) server.announce('x', 'sits ' .. id .. ' ' .. v) end function onCreatureUnsit(id, v) server.announce('x', 'up ' .. id .. ' ' .. v) end";
+        let Some(lab) = Lab::new(script, &[37]) else { return };
+        let mut lab = lab.arid();
+        lab.until(105);
+        let (boat, one, dog) = (lab.id("boat"), lab.id("one"), lab.id("dog"));
+        let place = lab.seat(boat, |_, _| true);
+        lab.sit(dog, place);
+        let mut said = Vec::new();
+        for picks in [true, false] {
+            for _ in 0..5 {
+                lab.step();
+                said.extend(lab.said());
+            }
+            if picks {
+                lab.s.company_request(19, &words(&[one, dog]));
+            }
+        }
+        assert_eq!(said, [format!("sits {dog} {boat}"), format!("up {dog} {boat}")]);
+        assert_eq!(lab.physics().creature_on(one), Some(dog));
+    });
+}
+
+/// A dead creature seated in its limbs is let out where they are: only one
+/// that has none is put over the seat (0x1404A2290).
+#[test]
+fn a_dead_creature_let_out_of_a_seat_stays_with_its_limbs() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then put('boat', matrix.translation(0, 1, 1000), 1)\n\
+            who.dog = server.spawnCreature(matrix.translation(0, 8, 1000), 21, 1) dog = who.dog end\n\
+            if t == 100 then server.killCharacter(dog) end end";
+        let Some(lab) = Lab::new(script, &[37]) else { return };
+        let mut lab = lab.arid();
+        lab.until(105);
+        let (boat, dog) = (lab.id("boat"), lab.id("dog"));
+        if lab.physics().creature_limbs(dog).is_empty() {
+            return; // No bones without the game's files.
+        }
+        lab.sit(dog, lab.seat(boat, |_, _| true));
+        assert!(lab.physics().creatures.of(dog).unwrap().seat.is_some());
+        let sat = lab.physics().creature_moves(dog).unwrap().0;
+        lab.s.gets_up(dog);
+        assert_eq!(lab.physics().creature_moves(dog).unwrap().0, sat);
+    });
+}
+
+/// Nobody hears an NPC walk or land, only a player (the end of
+/// 0x14043AC90).
+#[test]
+fn a_man_that_lands_is_not_heard() {
+    with_backend(Backend::Bullet, || {
+        let Some(lab) = Lab::new("function act(t) if t == 100 then man('one', at(4, 6, 8)) end end", &[]) else { return };
+        let mut lab = lab.arid();
+        lab.until(102);
+        let (one, mut low) = (lab.id("one"), f64::MAX);
+        while lab.s.loose_ref(one).is_none() && lab.t < 300 {
+            lab.step();
+        }
+        for _ in 0..200 {
+            lab.step();
+            low = low.min(lab.at(one)[1]);
+            let from = lab.object(one).position();
+            assert_eq!(lab.s.noises.nearest(from), None, "tick {}", lab.t);
+        }
+        assert!(low < 2.0, "he lands: {low}");
+    });
+}
+
+/// What strikes is heard as far as 500 m for each of its energy, and a
+/// blast's is three times its magnitude (0x1404F334E).
+#[test]
+fn a_blast_is_heard_as_far_as_it_is_strong() {
+    with_backend(Backend::Bullet, || {
+        let Some(mut lab) = Lab::new("function act(t) end", &[]) else { return };
+        for (n, strength) in [0.1f32, 0.5, 1.0].into_iter().enumerate() {
+            lab.until(100 * (n as i32 + 1));
+            let at = [500.0, 50.0, 500.0];
+            lab.s.explode(at, strength, 1.0);
+            let mut heard = [false; 2];
+            for _ in 0..5 {
+                lab.step();
+                for (heard, part) in heard.iter_mut().zip([0.95, 1.05]) {
+                    *heard |= lab.s.noises.nearest([at[0] + f64::from(1500.0 * strength) * part, at[1], at[2]]).is_some();
+                }
+            }
+            assert_eq!(heard, [true, false], "{strength}");
+        }
+    });
+}
+
+/// The volcano's cloud does not burn who is in a compartment, but in the
+/// first of a body it does (0x1404C22F0: it asks for the compartment's
+/// number, and that is 0 outside too).
+#[test]
+fn a_compartment_shelters_from_the_cloud() {
+    with_backend(Backend::Bullet, || {
+        let script = "function act(t) if t == 0 then put('boat', matrix.translation(0, 30, 1000), 1) man('one', matrix.translation(20, 30, 1000)) end\n\
+            if t == 230 then server.setVehiclePos(who.boat, matrix.translation(0, 20, 1000)) end end";
+        let Some(mut lab) = Lab::new(script, &[37]) else { return };
+        lab.until(236);
+        let (boat, one) = (lab.id("boat"), lab.id("one"));
+        // Put elsewhere it loads anew.
+        while lab.s.world.as_ref().unwrap().spawned().iter().all(|v| v.id != boat) && lab.t < 400 {
+            lab.step();
+        }
+        // The highest place in a compartment that is its body's first, and
+        // in one that is not.
+        let mut best: [Option<(f64, CharacterPlace)>; 2] = [None; 2];
+        {
+            let v = lab.s.world.as_ref().unwrap().spawned().iter().find(|v| v.id == boat).unwrap();
+            let logic = v.logic.as_ref().unwrap();
+            let all = &logic.drive().fluids.compartments;
+            for (n, c) in all.iter().enumerate() {
+                let later = usize::from(all[..n].iter().any(|o| o.body == c.body));
+                let centre = v.definition.centres[c.body as usize];
+                for cell in (c.low[0]..=c.high[0]).flat_map(|x| (c.low[1]..=c.high[1]).flat_map(move |y| (c.low[2]..=c.high[2]).map(move |z| [x, y, z]))) {
+                    let at = cell.map(|k| f64::from(k) * 0.25);
+                    if [-0.25, 0.0, 0.25].iter().any(|up| logic.compartment_at(c.body, [at[0], at[1] + up, at[2]]) != Some(n)) {
+                        continue;
+                    }
+                    let place = CharacterPlace { position: [0, 1, 2].map(|k| at[k] - f64::from(centre[k])), vehicle: boat, body: c.body };
+                    let y = in_world(&lab, place)[1];
+                    if best[later].is_none_or(|b| y > b.0) {
+                        best[later] = Some((y, place));
+                    }
+                }
+            }
+        }
+        println!("{best:?}");
+        let later = best[1].expect("a compartment that is not the first").1;
+        // Outside, in a first one if a man fits there, in another.
+        for (place, burns) in [(None, true), (best[0].map(|b| b.1), true), (Some(later), false)] {
+            for _ in 0..3 {
+                let at = place.map_or([20.0, 40.0, 1000.0], |place| in_world(&lab, place));
+                lab.s.physics.as_mut().unwrap().teleport_npc(one, [at[0], at[1] - 0.7, at[2]]);
+                lab.step();
+            }
+            let mut v = sw_core::volcano::Volcano::default();
+            (v.erupting, v.capable, v.progress, v.eruption_radius) = (true, true, [0.3, 0.3], 500.0);
+            let at = lab.object(one).position();
+            v.position = [at[0] - 20.0, 100.0, at[2]];
+            lab.s.peers[0].update_at = Some(0);
+            lab.s.sweep(&v);
+            let told = std::mem::take(&mut lab.s.peers[0].events);
+            lab.s.peers[0].update_at = None;
+            assert_eq!(told.iter().any(|i| i.type_id == 102 && word(i, 0) == one), burns, "{place:?}");
         }
     });
 }

@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use sw_core::fluid::{air_temperature, outside, sea_temperature, Volume};
+use sw_core::fluid::{air_temperature, outside, sea_temperature};
 use sw_core::hash::HashSet;
 use sw_core::logic::hook;
 use sw_core::prof::{zone, Zone};
@@ -29,7 +29,6 @@ use sw_script::addon::Arg;
 use super::*;
 use crate::character::{EXTINGUISHER, HOSE};
 use crate::physics::{extinguisher, VehicleHit};
-use crate::vehicle::Vehicle;
 
 /// What sprays: each body's drops (`body+1576`) by vehicle and body, and
 /// the scene's (`scene+25304`), whose mouths are the characters.
@@ -42,12 +41,6 @@ pub(super) struct Spraying {
 /// Where the server's copy of a hose sprays from (a tenth of a metre
 /// before the hand's place, the origin) and which way (its z).
 const HOSE_MOUTH: [f64; 3] = [0.0, 0.0, 0.100_000_001_490_116_1];
-
-/// What a compartment of a vehicle holds.
-fn volume_of(vehicles: &mut [Vehicle], (vehicle, room): (u32, usize)) -> Option<&mut Volume> {
-    let logic = vehicles.iter_mut().find(|v| v.id == vehicle)?.logic.as_mut()?;
-    logic.drive_mut().fluids.compartments.get_mut(room).map(|c| &mut c.v)
-}
 
 impl Sessions {
     /// Where something burns that drops can put out: the lit fires of the
@@ -212,25 +205,6 @@ impl Sessions {
         self.spraying.hands.stop(&|id| spraying.contains(&id));
     }
 
-    /// The compartment a place is in, of the first body in the world that
-    /// has one there: the vehicle, and its index in the vehicle's fluids
-    /// (v1.15.33 `sub_1404962A0`, each tick for every character, `+504`;
-    /// `sub_1403F3700`).
-    fn room_at(&self, place: [f64; 3]) -> Option<(u32, usize)> {
-        for v in self.world.as_ref()?.spawned() {
-            let Some(logic) = &v.logic else { continue };
-            for (body, centre) in v.definition.centres.iter().enumerate() {
-                let (at, [x, y, z, w]) = v.pose(body);
-                let from = crate::vehicle::rotate([-x, -y, -z, w], [0, 1, 2].map(|k| place[k] - at[k]));
-                let cell = sw_core::damage::voxel([0, 1, 2].map(|k| from[k] as f32 + centre[k]));
-                if let Some(room) = logic.drive().fluids.compartment_at(body as u32, cell) {
-                    return Some((v.id, room));
-                }
-            }
-        }
-        None
-    }
-
     /// A tick of the hose in a character's hand: what its hook's island
     /// lets out, into the compartment its holder stands in or else the
     /// open, and the throw that gives: none for 0.001 of liquid or less,
@@ -240,9 +214,9 @@ impl Sessions {
         let (vehicle, index) = physics.hose_of(character)?;
         let field = self.sky.weather.field(0.0, 0.0);
         let mut around = outside(0.0, physics.water_height(0.0, 0.0), air_temperature(field, 0.0), sea_temperature(field, 0.0), self.oil_spill.at([0.0; 3]));
-        let room = physics.character_position(character).and_then(|at| self.room_at(at));
         let vehicles = self.world.as_mut()?.spawned_mut();
-        if let Some(inside) = room.and_then(|room| volume_of(vehicles, room)) {
+        let room = physics.room_of_character(vehicles, character);
+        if let Some(inside) = room.and_then(|room| room.contents_mut(vehicles)) {
             around = *inside;
         }
         let logic = vehicles.iter_mut().find(|v| v.id == vehicle)?.logic.as_mut()?;
@@ -252,7 +226,7 @@ impl Sessions {
         let fluids = &mut logic.drive_mut().fluids;
         let went = fluids.let_out(slot, &mut around)?;
         let inner = fluids.pressure(first);
-        if let Some(inside) = room.and_then(|room| volume_of(vehicles, room)) {
+        if let Some(inside) = room.and_then(|room| room.contents_mut(vehicles)) {
             *inside = around;
         }
         let liquid = if went.total > 0.0 { went.liquid() } else { 0.0 };

@@ -117,6 +117,7 @@ mod nature;
 mod noises;
 mod npc;
 mod research;
+pub(crate) use research::unlocked_with;
 mod rods;
 mod spraying;
 mod volcano;
@@ -681,8 +682,8 @@ pub struct Sessions {
     /// The world's fish (`sw_core::fish`, `session::fish`).
     wildlife: sw_core::fish::Wildlife,
     /// When each peer was last told each fish's motion (event 131): by
-    /// fish and peer, the tick.
-    fish_told: HashMap<(u32, u16), u32>,
+    /// peer, the fish and the tick, in the order of the fish.
+    fish_told: HashMap<u16, Vec<(u32, u32)>>,
     /// The lures in the water (the wildlife manager's `+1784`).
     fish_lures: Vec<sw_core::fish::swim::Lure>,
     noises: noises::Noises,
@@ -2350,7 +2351,7 @@ impl Sessions {
         if tick % 60 == 0 {
             crate::sparse::log_script_errors(world.spawned());
         }
-        told.extend(crate::sparse::reload_by_distance(tick, world.spawned_mut(), &watchers));
+        crate::sparse::reload_by_distance(tick, world.spawned(), &watchers);
         for (peer, event) in &told {
             if let Some(p) = self.peers.iter_mut().find(|p| p.peer_id == *peer) {
                 send_event(p, event, &mut self.log);
@@ -3181,14 +3182,15 @@ impl Sessions {
             return;
         }
         // Where the player's character is: the client decides, the server
-        // keeps it for the others. A position that is not a number is not
-        // kept, so that it cannot be passed on to them.
+        // keeps it for the others. A position that is not a number, or that
+        // nothing can be at, is not kept, so that it cannot be passed on to
+        // them.
         // The handler (0x14069C6F6) takes both vectors, the second the place
         // in the world (peer +0x18).
         if let Request::SetAuthoritativeTransform { position, vec_28, parent_ids } = request {
-            let finite = position.iter().chain(&vec_28).all(|v| v.is_finite());
+            let somewhere = crate::physics::placeable(position) && crate::physics::placeable(vec_28);
             let p = &self.peers[index];
-            if finite && p.hold_off_ticks == 0 && p.state == PeerState::Loaded && p.character.is_some() {
+            if somewhere && p.hold_off_ticks == 0 && p.state == PeerState::Loaded && p.character.is_some() {
                 let p = &mut self.peers[index];
                 p.transform = Some(PeerTransform { position, parent_ids });
                 p.world_at = Some(vec_28);
@@ -3431,8 +3433,8 @@ impl Sessions {
                 }
                 // spawn_coal: a piece lies in the world (`coal`).
                 // spawn_fish: passed on below; the host's fish too.
-                if type_id == 39 {
-                    self.spawn_fish_request(&body);
+                if type_id == 39 && !self.spawn_fish_request(&body) {
+                    return;
                 }
                 // load_fish: the lobster pot of the server's copy.
                 if type_id == 112 {
@@ -3472,6 +3474,9 @@ impl Sessions {
                 // (`sub_1405FB620`).
                 if type_id == 24 && body.len() >= 24 {
                     let at: [f64; 3] = std::array::from_fn(|k| f64::from_le_bytes(body[k * 8..k * 8 + 8].try_into().expect("8 bytes")));
+                    if !crate::physics::placeable(at) {
+                        return;
+                    }
                     self.host_teleport(sender, at);
                 }
                 match relay::event(type_id, sender, character, &body) {
@@ -4192,9 +4197,9 @@ impl Sessions {
             // fast_travel: a place and a flag. The traveller is told with
             // event 94, the others with teleport_player.
             34 if body.len() == 25 => {
-                let place: Vec<f64> = body[..24].chunks(8).map(|c| f64::from_le_bytes(c.try_into().expect("8"))).collect();
-                if let (true, Some(index)) = (place.iter().all(|v| v.is_finite()), who) {
-                    self.move_player(index, [place[0], place[1], place[2]], body[24]);
+                let place: [f64; 3] = std::array::from_fn(|k| f64::from_le_bytes(body[8 * k..8 * k + 8].try_into().expect("8")));
+                if let (true, Some(index)) = (crate::physics::placeable(place), who) {
+                    self.move_player(index, place, body[24]);
                 }
                 None
             }
@@ -5060,6 +5065,7 @@ pub(crate) mod tests {
     use crate::handshake::tests::{good_handshake, AnyTicket, OneTicket};
     use sw_proto::{ClientRequest, FailReason, Requests};
 
+    mod hostile;
     mod struck;
 
     fn packet(msgs: &[Message]) -> Vec<u8> {
@@ -8280,7 +8286,7 @@ pub(crate) mod tests {
         // A client that asks what it is made of gets the text form.
         let out = tick(&mut s, &cfg, 1, 42, &[request(1, vec![Request::GetVehicleData { vehicle_id: 1 }])]);
         let to_alice = out.iter().find(|o| o.peer_id == 1).unwrap();
-        let ([Message::Update(update)], [Message::SetVehicleData(data)]) = (&to_alice.messages[..], &to_alice.bulk[..]) else {
+        let ([Message::Update(_)], [Message::SetVehicleData(data)]) = (&to_alice.messages[..], &to_alice.bulk[..]) else {
             panic!("got {:?}", to_alice)
         };
         let text = String::from_utf8(sw_proto::pack::unpack(&data.definition).unwrap()).unwrap();
@@ -9698,7 +9704,7 @@ pub(crate) mod tests {
         let (mut s, cfg) = two_in_the_world();
         s.set_physics(None);
         let home = s.peer(1).unwrap().character().unwrap().position();
-        let stand = |peer: PeerId, at: [f64; 3]| Request::SetAuthoritativeTransform { position: at, vec_28: at, parent_ids: [0, 0] };
+        let stand = |at: [f64; 3]| Request::SetAuthoritativeTransform { position: at, vec_28: at, parent_ids: [0, 0] };
         let radio = |on: bool| Item { item: 19, is_active: on, uses: 5, oxygen: 100.0, ..Item::EMPTY };
         // What a client sends when it turns one on or changes its channel:
         // the slot (request 76) and the use (81).
@@ -9709,7 +9715,7 @@ pub(crate) mod tests {
             tick(s, &cfg, peer, account, &[request(peer, vec![Request::Other { type_id: 76, body: slot }, Request::Other { type_id: 81, body: used }])]);
         };
         let charge = |s: &Sessions, peer: PeerId| crate::character::slot(s.peer(peer).unwrap().character().unwrap(), 2).unwrap().oxygen;
-        tick(&mut s, &cfg, 2, 43, &[request(2, vec![stand(2, [home[0] + 700.0, home[1], home[2]]), Request::UpdateVoiceState { active: true }])]);
+        tick(&mut s, &cfg, 2, 43, &[request(2, vec![stand([home[0] + 700.0, home[1], home[2]]), Request::UpdateVoiceState { active: true }])]);
         set(&mut s, 1, 42, radio(false));
         set(&mut s, 2, 43, radio(false));
         for _ in 0..3 {

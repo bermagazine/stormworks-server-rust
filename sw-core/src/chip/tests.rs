@@ -111,7 +111,7 @@ fn a_value_takes_a_tick_for_each_part_after_the_first() {
         for parts in [parts, &turned[..]] {
             let mut chain = bench(&["bi", &format!("bo={last}")], parts);
             // Settled with nothing coming in.
-            (0..4).for_each(|_| drop(chain.tick()));
+            (0..4).for_each(|_| _ = chain.tick());
             let settled = chain.b(0);
             assert_eq!(settled, delay == 2);
             chain.bools[0] = true;
@@ -1013,7 +1013,7 @@ fn the_games_microprocessors_are_built_and_run() {
 
 #[test]
 fn rework_lets_the_parts_work_once_on_values_from_a_state_block() {
-    let mut b = bench(&["fi", "fi", "fo=10"], &[plain(6, 10, &[1, 2])]);
+    let b = bench(&["fi", "fi", "fo=10"], &[plain(6, 10, &[1, 2])]);
     let mut state = vec![0u8; b.chip.state_len()];
     b.chip.write_state(&mut state, &b.bools, &b.numbers, &b.composites);
     // The adder's in1, in2, out1 come first.
@@ -1040,7 +1040,7 @@ fn scripts_over_a_vehicles_time_take_turns() {
     let mut runs = [0u32; 10];
     let mut spent = Duration::ZERO;
     for _ in 0..1000 {
-        purse.begin();
+        purse.begin(true);
         for run in &mut runs {
             if purse.lets() {
                 *run += 1;
@@ -1055,7 +1055,7 @@ fn scripts_over_a_vehicles_time_take_turns() {
 
     let mut purse = Purse::default();
     for _ in 0..1000 {
-        purse.begin();
+        purse.begin(true);
         assert!((0..70).all(|_| {
             let lets = purse.lets();
             purse.took(Duration::from_micros(100));
@@ -1063,6 +1063,28 @@ fn scripts_over_a_vehicles_time_take_turns() {
         }));
         assert!(!purse.is_behind());
     }
+}
+
+/// Without the guard the scripts of mods' parts still have a limit, a wider
+/// one: half a second at once, then a tick's time each tick.
+#[test]
+fn mods_scripts_have_a_limit_without_the_guard() {
+    use std::time::Duration;
+    let mut purse = Purse::default();
+    let mut runs = Vec::new();
+    for _ in 0..100 {
+        purse.begin(false);
+        let ran = (0..1000).filter(|_| {
+            let lets = purse.lets();
+            if lets {
+                purse.took(Duration::from_millis(1));
+            }
+            lets
+        });
+        runs.push(ran.count());
+    }
+    assert_eq!(runs[0], 500);
+    assert!((1500..=1600).contains(&runs[1..].iter().sum::<usize>()), "{runs:?}");
 }
 
 /// A purse that microprocessors side by side take parts of is, put together
@@ -1074,9 +1096,9 @@ fn a_purse_taken_in_parts_is_the_same_purse() {
     let cost = |tick: u64, script: u64| Duration::from_micros(200 + tick * 2 + 50 * (script % 3));
     let (mut whole, mut parted, mut parts, mut alone) = (Purse::default(), Purse::default(), 0, 0);
     for tick in 0..800 {
-        whole.begin();
-        parted.begin();
-        let mut run = |purse: &mut Purse, script: u64| {
+        whole.begin(true);
+        parted.begin(true);
+        let run = |purse: &mut Purse, script: u64| {
             if purse.lets() {
                 purse.took(cost(tick, script));
             }
@@ -1099,7 +1121,7 @@ fn a_purse_taken_in_parts_is_the_same_purse() {
     assert!(parts > 100 && alone > 100, "{parts} {alone}");
     // What one part puts off is counted among all scripts.
     let (mut purse, mut second) = (Purse::default(), Purse::default());
-    purse.begin();
+    purse.begin(true);
     let mut first = purse.part();
     (0..4).for_each(|_| assert!(first.lets()));
     for _ in 0..3 {

@@ -87,12 +87,13 @@ impl Noise {
         Some((width, file.get(23..23 + bytes)?.to_vec()))
     }
 
-    /// Both textures from the game's `rom` folder ([`NOISE_FILES`]). An
+    /// Both textures from the game's files, a mod's in their place
+    /// ([`NOISE_FILES`]; `sub_140542F70` asks with path kind 5). An
     /// error names every one that is missing or cannot be used; a world
     /// then has the calm weather of [`CALM_FIELD`].
     pub fn load(rom: &Path) -> Result<Self, String> {
         let read = |name: &str| {
-            let path = rom.join(name);
+            let path = crate::mods::file(rom, name);
             let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             Noise::texels(&file).ok_or_else(|| format!("{}: not a square RGBA texture", path.display()))
         };
@@ -118,7 +119,7 @@ impl Noise {
         let (ix, iy) = ((x.floor() + 0.5).floor() as i32, (y.floor() + 0.5).floor() as i32);
         let (fx, fy) = (x - ix as f32, y - iy as f32);
         let wrap = |v: i32| v.rem_euclid(n) as usize;
-        let (x0, x1, y0, y1) = (wrap(ix), wrap(ix + 1), wrap(iy), wrap(iy + 1));
+        let (x0, x1, y0, y1) = (wrap(ix), wrap(ix.wrapping_add(1)), wrap(iy), wrap(iy.wrapping_add(1)));
         let n = n as usize;
         let at = |x: usize, y: usize, c: usize| f32::from(texels[4 * (x + n * y) + c]) / 255.0;
         std::array::from_fn(|c| {

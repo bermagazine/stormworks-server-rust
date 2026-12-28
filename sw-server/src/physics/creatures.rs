@@ -126,10 +126,11 @@ impl Physics {
         }
     }
 
-    /// The bones of a model, read once from the game's `rom`.
+    /// The bones of a model, read once from the game's files, a mod's in the
+    /// place of the game's (`sub_1405A53E0`, `sub_140207100`: path kind 5).
     fn creature_bones(&mut self, file: &'static str) -> Option<Arc<Skeleton>> {
         let rom = self.rom.as_deref();
-        let read = || Skeleton::parse(&std::fs::read(rom?.join("meshes").join(file).with_extension("anim")).ok()?).map(Arc::new);
+        let read = || Skeleton::parse(&std::fs::read(sw_core::mods::file(rom?, &format!("meshes/{file}.anim"))).ok()?).map(Arc::new);
         self.creature_bones.entry(file).or_insert_with(read).clone()
     }
 
@@ -351,7 +352,8 @@ impl Physics {
         let speed = self.seat_velocity(vehicles, &seat);
         self.space.untie_animal(bodies.trunk);
         let v = speed.unwrap_or([0.0; 3]);
-        if let Some(b) = self.space.npc_body(bodies.trunk) {
+        // One that lies in its limbs stays where they are.
+        if let Some(b) = self.space.npc_body(bodies.trunk).filter(|_| self.creatures[at].limbs.is_empty()) {
             let mut there = IDENTITY;
             there[12] = f64::from(v[0] / 60.0) + b.position[0];
             there[13] = f64::from(half) + b.position[1] + f64::from(v[1] / 60.0) + if seat.pose == 4 { 0.4 } else { 0.0 };
@@ -389,8 +391,7 @@ impl Physics {
     /// Whom a look from one place to another meets first, if it is
     /// somebody.
     pub(crate) fn looks_at(&self, from: [f64; 3], to: [f64; 3]) -> Option<u32> {
-        let hits = self.space.ray_all(from, to, LOOKS.0, LOOKS.1);
-        self.living(hits.into_iter().min_by(|a, b| a.fraction.total_cmp(&b.fraction))?.body?)
+        self.living(self.space.ray_first(from, to, LOOKS.0, LOOKS.1)?.body?)
     }
 
     /// The living things between two places, where each is met and the

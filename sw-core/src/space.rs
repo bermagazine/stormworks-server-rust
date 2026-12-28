@@ -44,6 +44,7 @@ pub mod characters;
 pub mod movables;
 pub mod npcs;
 mod pads;
+mod rays;
 mod trees;
 pub use characters::CharacterBodies;
 pub use moving_ground::GroundPiece;
@@ -62,14 +63,17 @@ pub use ground_made::GroundMade;
 
 /// Simulated time per step: the original's, per tick.
 pub const STEP: f64 = 1.0 / 60.0;
-/// The original's gravity (`C.gravity`).
+/// What a body's own gravity is counted in (`obj+16`: 10 as made, less by
+/// the mass-ratio rule). The world's is `gravity` of [`crate::constants`],
+/// also 10 without a mod's file; each tick a body gets
+/// [`crate::flight::air::body_gravity`] of the two.
 pub const GRAVITY: f64 = 10.0;
-/// `C.vehicle_friction` and the friction the original sets on tile meshes;
-/// where two things touch, the two multiply.
+/// The friction the original sets on tile meshes, and of parts that state
+/// none; a vehicle's body has `vehicle_friction` ([`crate::constants`], the
+/// same). Where two things touch, the two multiply.
 const FRICTION: f64 = 0.8;
 /// A voxel's box is this much smaller on each side.
 const SHRINK: f64 = 0.002;
-const WATER_DENSITY: f64 = 1000.0;
 /// A floor under everything, below the deepest the sea's own floor goes
 /// (about 312 m; `crate::ground::sea_floor`): what falls through a gap
 /// stops here. Rapier's only: under Bullet there is none, as in the
@@ -104,11 +108,6 @@ const DAMPING_SUBMERGED: f64 = 0.4;
 /// Below this volume, m3, the share under water is not taken
 /// (`dword_1409AD304`).
 const MIN_VOLUME: f64 = 0.01;
-/// The buoyancy damping `B+2768` (`buoyancy_damping` 0.05 and
-/// `buoyancy_damping_submerged` 0.92 times the share under water), of which
-/// the spin's damping takes a tenth (`read_aero.md` 1.3).
-const BUOYANCY_DAMPING: f32 = 0.05;
-const BUOYANCY_DAMPING_SUBMERGED: f32 = 0.92;
 /// What the surroundings keep off the wind, 0 to 1 (`sub_1401D7AA0`,
 /// `read_water.md` 7.1): the largest of the shelter zones around a place.
 /// [?] Who fills the list of zones was not read; with none it is 0.
@@ -138,7 +137,8 @@ pub const SKIN_FORCES: bool = true;
 /// kilograms (`buoyancy_mass_multiplier` and `_modifier`): a tenth of real
 /// water for a light vehicle, down to a twentieth from 25 tonnes.
 pub fn water_density(mass: f64) -> f64 {
-    WATER_DENSITY / (10.0 + 10.0 * ((mass - 2000.0) / 23000.0).clamp(0.0, 1.0))
+    let game = crate::constants::get();
+    f64::from(game.water_density) / f64::from(game.buoyancy_divisor(mass as f32))
 }
 
 /// A vehicle in the space.
@@ -350,7 +350,7 @@ pub fn body_weights(masses: &[f64], scale: f64, top: f64) -> Vec<(f64, f64)> {
 /// dropped from 3 m lands 1 mm lower and 0.002 m/s faster at 10, enough to
 /// tip the tractor on island 43's runway edge (`PHYSICS_DIFFERENTIAL_TESTS.md`,
 /// sixth round). Under Bullet the parts' bodies (balls, doors, discs) get
-/// it too (`bullet_step`). (The damping is every body's whatever this says:
+/// it too (`bullet_finish`). (The damping is every body's whatever this says:
 /// `read_aero.md` 1.1.)
 pub const AIR_FOR_EVERY_BODY: bool = true;
 
@@ -1077,7 +1077,7 @@ impl Space {
     /// An empty world: the sea and its floor.
     pub fn new() -> Space {
         let mut world = PhysicsWorld::default();
-        world.gravity = Vector::new(0.0, -GRAVITY, 0.0);
+        world.gravity = Vector::new(0.0, -f64::from(crate::constants::get().gravity), 0.0);
         world.integration_parameters.dt = STEP;
         // One friction row for each contact point, as Bullet has, not one
         // pair for a whole manifold (`bullet_solver.md`, F row 11): the
@@ -1230,7 +1230,7 @@ impl Space {
             .sensor(sensor)
             .active_hooks(VEHICLE_HOOKS)
             .density(0.0)
-            .friction(FRICTION)
+            .friction(f64::from(crate::constants::get().vehicle_friction))
             .friction_combine_rule(CoefficientCombineRule::Multiply);
         let (handle, _) = self.world.insert(body, shape);
         if let Wheels::Cores(cores) | Wheels::Mixed { cores, .. } = wheels {
@@ -1252,6 +1252,7 @@ impl Space {
             let cores = piece_cores(hull, wheels);
             self.bullet_piece(handle, &children, &cores, mass, [inertia.x, inertia.y, inertia.z], fixed, made);
         }
+        self.body_seen(handle);
         if !fixed {
             // Each body's cells displace water as heavy as it is for that
             // body: the original's `k` comes from the body's own mass, the
@@ -1345,8 +1346,8 @@ impl Space {
     /// ray-cast wheels are passed through, and so is all of the vehicle
     /// `skip`.
     ///
-    /// The ray sees the world as the last step left it; ground and
-    /// vehicles added since are seen after the next one.
+    /// The ray sees the world as it is now, what was added or moved since
+    /// the last step too.
     pub fn cast_ray(&self, from: [f64; 3], direction: [f64; 3], length: f64, skip: Option<BodyId>) -> Option<RayHit> {
         if self.bullet.is_some() {
             return self.bullet_ray(from, direction, length, skip.as_slice());
@@ -1858,21 +1859,34 @@ impl Space {
     }
 
     /// Every hit of the segment from `from` to `to` that the group and
-    /// mask let through, unsorted (`sub_1400F4BF0`). Only under Bullet.
+    /// mask let through, unsorted (`sub_1400F4BF0`).
     pub fn ray_all(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<AllHit> {
-        self.bullet_ray_all(from, to, group, mask)
+        if self.bullet.is_some() {
+            return self.bullet_ray_all(from, to, group, mask);
+        }
+        self.library_ray_all(from, to, group, mask)
+    }
+
+    /// The nearest of [`Space::ray_all`] (`sub_1400F4A50`, `sub_1401053D0`).
+    pub fn ray_first(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Option<AllHit> {
+        self.ray_all(from, to, group, mask).into_iter().min_by(|a, b| a.fraction.total_cmp(&b.fraction))
     }
 
     /// The same as the distance sensors and the cameras cast it (v1.15.33
     /// 0x140105980): a remote player's bodies and the ghosts are no hits.
     pub fn ray_solid(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<AllHit> {
-        self.bullet_ray_solid(from, to, group, mask)
+        if self.bullet.is_some() {
+            return self.bullet_ray_solid(from, to, group, mask);
+        }
+        self.library_ray_solid(from, to, group, mask)
     }
 
     /// What a sphere's box meets in the broadphase (`sub_1400F5410`).
-    /// Only under Bullet.
     pub fn sphere_overlaps(&mut self, centre: [f64; 3], radius: f64, group: i32, mask: i32) -> Vec<Option<BodyId>> {
-        self.bullet_sphere_overlaps(centre, radius, group, mask)
+        if self.bullet.is_some() {
+            return self.bullet_sphere_overlaps(centre, radius, group, mask);
+        }
+        self.library_sphere_overlaps(centre, radius, group, mask)
     }
 
     /// The hard contacts of the last step ([`HardContact`]), in the order
@@ -1976,7 +1990,8 @@ impl Space {
         // no longer what they were ([`WAKE_CHANGE`], `sub_1403F0200`): here
         // those are looked at now and then.
         {
-            let cx = WaterCx { sea: self.sea.as_ref(), skin_forces: self.skin_forces, wind: self.wind, storms: self.storms.as_ref(), weather: self.weather.as_ref() };
+            let unit = if self.bullet.is_some() { GRAVITY } else { f64::from(crate::constants::get().gravity) };
+            let cx = WaterCx { sea: self.sea.as_ref(), skin_forces: self.skin_forces, wind: self.wind, storms: self.storms.as_ref(), weather: self.weather.as_ref(), unit };
             let bodies = &self.world.bodies;
             let (holds, steps) = (&self.holds, self.steps);
             let looked = |handle: RigidBodyHandle, floating: &Floating| steps.wrapping_add(handle.into_raw_parts().0) % if floating.wetted { REST_LOOK_WET } else { REST_LOOK_DRY } == 0;
@@ -2393,12 +2408,13 @@ impl Space {
         rigid.set_linvel(v, true);
         rigid.set_angvel(s, true);
         // Bullet's speed is of the body's origin, the library's of its
-        // centre of mass ([`Space::bullet_step`] adds the difference).
+        // centre of mass ([`Space::bullet_finish`] adds the difference).
         let offset = turn * rigid.local_center_of_mass();
         let at_origin = v - s.cross(offset);
         if self.bullet.is_some() {
             self.bullet_set_frame(body.0, centre, [x, y, z, w], [at_origin.x, at_origin.y, at_origin.z], spin);
         }
+        self.body_seen(body.0);
     }
 
     /// Rouses a body at rest.
@@ -2419,6 +2435,9 @@ struct WaterCx<'a> {
     /// The game's weather, each body's wind sampled of it where the body is
     /// ([`Space::set_weather`]); without, `wind` and `storms`.
     weather: Option<&'a crate::weather::Weather>,
+    /// What a body's gravity scale is a share of: [`GRAVITY`] for Bullet's
+    /// ([`Space::bullet_send`]), the library's own world's.
+    unit: f64,
 }
 
 /// Bodies at least this many in the water pass and it is worked out on
@@ -2570,8 +2589,11 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, hold: Option<&Hold>, cx:
                 if wet.compact {
                     wet.d = if total > MIN_VOLUME { (DAMPING_IN_WATER + DAMPING_SUBMERGED * submerged) as f32 } else { DAMPING_IN_WATER as f32 };
                 }
-                wet.spin = (((speed - air::HIGH_SPEED) / 100.0).max(0.0) as f32).clamp(0.0, 0.9);
-                wet.buoyant = BUOYANCY_DAMPING + BUOYANCY_DAMPING_SUBMERGED * submerged as f32;
+                let game = crate::constants::get();
+                wet.spin = (((speed - f64::from(game.air_high_speed_threshold)) / 100.0).max(0.0) as f32).clamp(0.0, 0.9);
+                // `B+2768`, of which the spin's damping takes a tenth
+                // (`read_aero.md` 1.3).
+                wet.buoyant = game.buoyancy_damping + game.buoyancy_damping_submerged * submerged as f32;
             }
             // `sub_14039BEC0`: the same rule in the water and in the air.
             let slowed = air::damping(frame_y, speed as f32, wet.d, wet.buoyant, wet.spin);
@@ -2606,7 +2628,7 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, hold: Option<&Hold>, cx:
             // Bullet body).
             let velocity = [v.x as f32, v.y as f32, v.z as f32];
             let g = air::body_gravity(rigid.center_of_mass().y, velocity, (GRAVITY * floating.gravity) as f32);
-            ops.push(Op::GravityScale(f64::from(g) / GRAVITY));
+            ops.push(Op::GravityScale(if cx.unit != 0.0 { f64::from(g) / cx.unit } else { 0.0 }));
         }
         // The damping of every vehicle body that is not static, in the
         // water and in the air (`read_aero.md` 1.1, 1.3): the bodies of
@@ -2843,7 +2865,7 @@ mod tests {
 
     #[test]
     fn a_ray_meets_the_ground_and_vehicles() {
-        // Written for rapier's query pipeline, updated by a step; Bullet's world answers rays at once; pinned to rapier so that
+        // Written for rapier's query pipeline; pinned to rapier so that
         // `SW_PHYSICS=bullet` does not choose for it.
         crate::space::with_backend(crate::space::Backend::Rapier, a_ray_meets_the_ground_and_vehicles_on_rapier);
     }
@@ -2854,8 +2876,9 @@ mod tests {
         let mut space = Space::new();
         space.add_ground(&FLOOR);
         let body = space.add_vehicle(&crate_, [0.0, 3.125, 0.0], UPRIGHT, false);
-        // A ray sees the world as the last step left it.
-        assert_eq!(space.cast_ray([5.0, 5.0, 5.0], [0.0, -1.0, 0.0], 10.0, None), None);
+        // A ray sees at once what was put in, without a step.
+        assert_eq!(space.cast_ray([5.0, 5.0, 5.0], [0.0, -1.0, 0.0], 10.0, None).map(|hit| hit.body), Some(None));
+        assert_eq!(space.cast_ray([0.375, 5.0, 0.375], [0.0, -1.0, 0.0], 10.0, None).map(|hit| hit.body), Some(Some(body)));
         space.step();
         let down = [0.0, -1.0, 0.0];
         // Beside the crate: the floor.
@@ -2894,7 +2917,7 @@ mod tests {
             assert!((m - wm).abs() < 0.002 * wm && (g - wg).abs() < 0.002, "{got:?}");
         }
         // k per body: 20 for the heavy one, about 10.2 for the others.
-        assert!((WATER_DENSITY / water_density(got[0].0) - 20.0).abs() < 1e-9 && (WATER_DENSITY / water_density(got[1].0) - 10.19).abs() < 0.01);
+        assert!((1000.0 / water_density(got[0].0) - 20.0).abs() < 1e-9 && (1000.0 / water_density(got[1].0) - 10.19).abs() < 0.01);
     }
 
     /// A push on a part's body (here the ball of a class-4 wheel, which

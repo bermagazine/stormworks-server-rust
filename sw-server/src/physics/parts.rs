@@ -133,20 +133,14 @@ impl Placed {
         self.doors.get(door).copied().flatten().map(|(leaf, _)| leaf)
     }
 
-    /// Whether a tick of the drive moves, after the vehicle's logic,
-    /// something of these that another vehicle's tick can meet in the
-    /// world: a class-41 wheel's ball ([`move_balls`]), a class-4 wheel's
-    /// or a ski's ghost ([`slip`], [`skis`]).
-    pub(super) fn moved_by_drive(&self) -> bool {
-        self.has_balls() || self.has_ghosts()
-    }
-
-    /// Class-41 wheels' balls ([`move_balls`]).
+    /// Whether a tick of the drive moves, after the vehicle's logic, a
+    /// class-41 wheel's ball ([`move_balls`]) that another vehicle's tick
+    /// can meet in the world.
     pub(super) fn has_balls(&self) -> bool {
         self.balls.iter().any(Option::is_some)
     }
 
-    /// Class-4 wheels' and skis' ghosts ([`slip`], [`skis`]).
+    /// The same of class-4 wheels' and skis' ghosts ([`slip`], [`skis`]).
     pub(super) fn has_ghosts(&self) -> bool {
         self.ghosts.iter().any(Option::is_some) || self.ski_ghosts.iter().any(Option::is_some)
     }

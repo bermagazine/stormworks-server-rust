@@ -288,7 +288,7 @@ mod tests {
             (index, logic.misc().list[index as usize].places.clone())
         };
         let mut told = Vec::new();
-        let mut run = |physics: &mut Physics, vehicles: &mut Vec<Vehicle>, ticks: std::ops::RangeInclusive<u32>, told: &mut Vec<(u32, Event)>| {
+        let run = |physics: &mut Physics, vehicles: &mut Vec<Vehicle>, ticks: std::ops::RangeInclusive<u32>, told: &mut Vec<(u32, Event)>| {
             for tick in ticks {
                 for (_, e) in physics.tick_logic(vehicles, tick) {
                     if matches!(e, Event::UpdateMagallState { .. }) {

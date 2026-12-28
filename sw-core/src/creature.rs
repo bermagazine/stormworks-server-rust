@@ -393,6 +393,8 @@ pub struct Around {
     pub velocity: [f32; 3],
     /// It sits (`+1120`).
     pub seated: bool,
+    /// What its seat heals (`seat_health_per_sec`), none without a seat.
+    pub bed: Option<f32>,
     /// The shares of oxygen and of carbon dioxide in the air of the
     /// compartment it is in, if it is in one.
     pub air: Option<[f32; 2]>,
@@ -1108,6 +1110,14 @@ impl Creature {
         if let Some(fires) = a.fires {
             self.harm.burn += fires * 64.0;
         }
+        // Its seat's healing takes the place of what else it had by now, and
+        // brings a dead one back; the event 101 after it is never sent, for
+        // it asks for a health of 0 and over 0 at once (0x1406339CB).
+        let mut decay = -0.2f32;
+        if let Some(bed) = a.bed.filter(|bed| body.incapacitated > 0 && (*bed > 0.0 || body.health > 0.0)) {
+            self.harm.rate = bed;
+            decay = -0.2 - (bed + bed);
+        }
         let mut oxygen = 0.0;
         if !self.is(way::SWIMS) {
             if body.incapacitated > 0 {
@@ -1134,7 +1144,7 @@ impl Creature {
                 self.harm.rate -= deep * 9.5 + 0.5;
             }
         }
-        body.radiation = ((a.radiation - 0.2) * a.seconds + body.radiation).clamp(0.0, 100.0);
+        body.radiation = ((a.radiation + decay) * a.seconds + body.radiation).clamp(0.0, 100.0);
         if body.radiation > 10.0 {
             self.harm.burn -= body.radiation * 0.01;
         }
@@ -1422,7 +1432,7 @@ mod tests {
         }
     }
 
-    const AIR: Around = Around { seconds: 1.0 / 60.0, height: 10.0, velocity: [0.0; 3], seated: false, radiation: 0.0, fires: None, air: None };
+    const AIR: Around = Around { seconds: 1.0 / 60.0, height: 10.0, velocity: [0.0; 3], seated: false, bed: None, radiation: 0.0, fires: None, air: None };
 
     /// A blow comes off with the next pass; it cries, runs, and the
     /// players are told.
@@ -1443,6 +1453,21 @@ mod tests {
         assert_eq!((body.health, body.incapacitated), (0.0, 33_000));
         // That its time runs is not told.
         assert_eq!((c.fare(&mut body, &AIR, &mut || 4, &mut deeds, false).tell, body.incapacitated), (false, 32_999));
+    }
+
+    /// A bed heals, takes radiation away and brings the dead back; any other
+    /// seat does nothing for them (0x14063396F).
+    #[test]
+    fn a_bed_heals_the_living_and_the_dead() {
+        for (bed, health, after) in [(3.0, 40.0, 43.0), (3.0, 0.0, 3.0), (0.0, 40.0, 40.0), (0.0, 0.0, 0.0)] {
+            let mut c = Creature::new(0, 40, 1.0, FRAME.at).unwrap();
+            let mut body = Body { health, last_health: health, radiation: 9.0, ..whole() };
+            for _ in 0..60 {
+                c.fare(&mut body, &Around { seated: true, bed: Some(bed), ..AIR }, &mut || 4, &mut Vec::new(), false);
+            }
+            assert!((body.health - after).abs() < 0.01 && c.alive == (after > 0.0), "{bed} {health}: {body:?}");
+            assert!((body.radiation - (8.8 - 2.0 * bed)).abs() < 0.01, "{bed} {health}: {body:?}");
+        }
     }
 
     /// A dead zombie is gone at once.

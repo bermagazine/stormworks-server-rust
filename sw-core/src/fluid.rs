@@ -53,11 +53,6 @@ const TOP: f32 = 60.0;
 pub const ISLAND_CAPACITY: f32 = 4.0;
 /// One cell of a tank or compartment holds 1.5625 units (15.625 l).
 pub const PER_CELL: f32 = 1.5625;
-/// `C.water_density`, `C.water_compartment_force_factor`,
-/// `C.gas_compartment_force_factor` (game constants 27..29, fluids.md 5.2).
-pub const WATER_DENSITY: f32 = 1000.0;
-pub const WATER_FACTOR: f32 = 1.0;
-pub const GAS_FACTOR: f32 = 1.0;
 
 /// A body of fluid: the original's volume object (`V+8` cap, `V+12`
 /// thirteen amounts, `V+64` total, `V+68` temperature, `V+72` radiation).
@@ -820,18 +815,13 @@ pub fn tank_weight(v: &Volume, y: f64) -> f32 {
     (v.liquid() + v.gas()) * (fade * -10.0)
 }
 
-/// `k`, the divisor of buoyancy for a body of this mass
-/// (`physics_overview.md` 4.2): 10 to 2 t, 20 from 25 t.
-pub fn divisor(mass: f32) -> f32 {
-    10.0 + 10.0 * ((mass - 2000.0) / 23000.0).clamp(0.0, 1.0)
-}
-
 /// The force of a hull compartment's contents on its body, upwards
 /// (fluids.md 5.2): twice `rho g V / k` for the liquid, and for the gas
 /// above one atmosphere; `gravity` is the body's, m/s2 (`B+2380`).
 pub fn compartment_force(liquid: f32, gas: f32, cap: f32, mass: f32, gravity: f32) -> f32 {
-    let k = divisor(mass);
-    let f = WATER_DENSITY * WATER_FACTOR * -gravity * liquid * 0.01 / k + WATER_DENSITY * GAS_FACTOR * -gravity * (gas - cap / TOP).max(0.0) * 0.01 / k;
+    let game = crate::constants::get();
+    let k = game.buoyancy_divisor(mass);
+    let f = game.water_density * game.water_compartment_force_factor * -gravity * liquid * 0.01 / k + game.water_density * game.gas_compartment_force_factor * -gravity * (gas - cap / TOP).max(0.0) * 0.01 / k;
     if f < 0.0 {
         2.0 * f
     } else {

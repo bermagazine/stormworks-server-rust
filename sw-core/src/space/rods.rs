@@ -119,6 +119,7 @@ impl Space {
                 self.bullet_rod(RodOp::Velocity { handle, velocity, spin: [0.0; 3] });
             }
         }
+        self.body_seen(handle);
         BodyId(handle)
     }
 
@@ -140,6 +141,7 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_rod(RodOp::Resize { handle: rod.0, half, mass });
         }
+        self.body_seen(rod.0);
         self.wake(rod);
     }
 
@@ -197,6 +199,7 @@ impl Space {
         if self.bullet.is_some() {
             self.bullet_rod(RodOp::Pose { handle: body.0, position, rotation });
         }
+        self.body_seen(body.0);
     }
 
     /// Joins a rod and a body as an oil rig's part does ([`RodJoint`]);

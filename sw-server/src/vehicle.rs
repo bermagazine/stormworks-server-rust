@@ -2240,6 +2240,7 @@ impl Vehicle {
     /// after the world's Bullet step (sub_1402BCF00 copies these into the
     /// message 18 records). Frames are in drive-wheel order; None keeps the
     /// modelled pose for a ball that is not in the world.
+    #[cfg(test)]
     pub(crate) fn at_rest_with_wheel_poses(&self, tick: u32, wheel_frames: &[Option<([f64; 3], [f32; 4])>]) -> Event {
         self.motion_with_wheel_poses(tick, self.definition.moving_parts, wheel_frames)
     }

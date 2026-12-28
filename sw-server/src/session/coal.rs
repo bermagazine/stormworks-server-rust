@@ -184,6 +184,9 @@ impl Sessions {
     pub(super) fn spawn_coal(&mut self, body: &[u8]) {
         let (Some(at), Some(speed), Some(kind)) = (body.get(0..24), body.get(24..36), body.get(36..40)) else { return };
         let at: [f64; 3] = std::array::from_fn(|i| f64::from_le_bytes(at[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
+        if !crate::physics::placeable(at) {
+            return;
+        }
         let velocity: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(speed[i * 4..i * 4 + 4].try_into().expect("4 bytes")));
         let kind = u32::from_le_bytes(kind.try_into().expect("4 bytes"));
         let Some(world) = self.world.as_mut() else { return };

@@ -581,15 +581,6 @@ fn rand(seed: &mut u32) -> u32 {
     (*seed >> 16) & 0x7FFF
 }
 
-/// The name in a playlist's `playlist.xml` (`<playlist ... name="...">`).
-fn playlist_name(xml: &[u8]) -> Option<String> {
-    let head = String::from_utf8_lossy(&xml[..xml.len().min(4096)]);
-    let tag = &head[head.find("<playlist")?..];
-    let tag = &tag[..tag.find('>')?];
-    let at = tag.find(" name=\"")? + 7;
-    Some(tag[at..at + tag[at..].find('"')?].to_owned())
-}
-
 /// A matrix of where a vehicle is and how it is turned.
 fn matrix_of(t: &Transform) -> Matrix {
     let mut m = [0.0; 16];
@@ -4907,14 +4898,10 @@ mod tests {
         );
         let other = "seen = 0 function httpReply(port, request, reply) seen = seen + 1 end";
         s.set_addons(&cfg, vec![("Asker".into(), "a".into(), asker.into_bytes()), ("Other".into(), "b".into(), other.as_bytes().to_vec())]);
-        // Up to about 10 s: Windows takes some 2 s to refuse a connection
-        // to a closed local port (it tries the SYN again); Linux at once.
-        for _ in 0..2000 {
+        let start = std::time::Instant::now();
+        while s.addons().unwrap().list()[1].global_number("seen") != Some(2.0) {
+            assert!(start.elapsed() < crate::http::TEST_PATIENCE, "not answered");
             tick(&mut s, &cfg, 1, 42, &[]);
-            let done = s.addons().unwrap().list()[1].global_number("seen") == Some(2.0);
-            if done {
-                break;
-            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let sent = server.join().unwrap();
@@ -4969,16 +4956,15 @@ mod tests {
         );
         s.set_addons(&cfg, vec![("Talker".into(), "a".into(), script.into_bytes())]);
         let mut log = Vec::new();
-        for _ in 0..400 {
+        let start = std::time::Instant::now();
+        while s.addons().unwrap().list()[0].global_number("polls") != Some(4.0) {
+            assert!(start.elapsed() < crate::http::TEST_PATIENCE, "not answered");
             tick(&mut s, &cfg, 1, 42, &[]);
             log.extend(s.take_log());
-            if s.addons().unwrap().list()[0].global_number("polls") == Some(4.0) {
-                tick(&mut s, &cfg, 1, 42, &[]);
-                log.extend(s.take_log());
-                break;
-            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        tick(&mut s, &cfg, 1, 42, &[]);
+        log.extend(s.take_log());
         server.join().unwrap();
         let lines: Vec<String> = log.iter().filter(|e| e.text.contains("addon")).map(|e| format!("{} {}", e.level, e.text)).collect();
         let has = |line: &str| lines.iter().any(|l| l == line);
@@ -5408,15 +5394,6 @@ mod tests {
         assert_eq!(log_of(&s), ["load 2", "unload 2"]);
         assert_eq!((global(&s, "sim"), global(&s, "found"), global(&s, "here")), (no.clone(), yes, no));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_playlist_is_named_as_its_file_names_it() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<playlist folder_path="data/missions/default_dock_bollards" file_store="4" name="Default Dock Bollards">
-	<locations location_id_counter="36"/></playlist>"#;
-        assert_eq!(playlist_name(xml).as_deref(), Some("Default Dock Bollards"));
-        assert_eq!(playlist_name(b"<other/>"), None);
     }
 
     #[test]

@@ -477,10 +477,6 @@ impl Connections {
         grips.chain(links.map(|l| (l.a.0, l.b.0)))
     }
 
-    pub(super) fn involves(&self, id: u32) -> bool {
-        self.grips.iter().any(|g| g.a.0 == id || g.b.0 == id) || self.links.iter().chain(&self.docks).any(|l| l.a.0 == id || l.b.0 == id)
-    }
-
     /// Before a vehicle's logic ticks: the stores it shares with other
     /// vehicles, as the vehicles that ticked before it left them.
     pub(super) fn before_tick(&mut self, vehicle: &mut Vehicle) {
