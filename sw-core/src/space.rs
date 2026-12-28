@@ -708,7 +708,8 @@ pub struct RayHit {
 /// One hit of [`Space::ray_all`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AllHit {
-    /// The body hit; `None` for the ground, a ghost or anything else.
+    /// The body hit; `None` for the ground. A wheel's or a Mag-All's ghost
+    /// is told as the vehicle's body whose owner record it has.
     pub body: Option<BodyId>,
     /// Whether it is the ground (tiles, the sea floor, ground objects).
     pub ground: bool,

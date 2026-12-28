@@ -158,9 +158,10 @@ ships and towing are the weakest for now.
   not appear in the hull.
 - **NPCs and animals.** They stand still: no AI, pathfinding or AI vehicles, and
   fish do not swim.
-- **The whole career.** Money, buying islands, paying for and refunding vehicles
-  and fuel stocks work. Mission rewards, paid repair, buying fuel and selling
-  parts do not.
+- **The stock missions and fuel trade.** Money, islands, paying for and refunding
+  vehicles, ammunition, fuel stocks, loot and research work. Mission rewards and
+  fuel trade are done by the game's own addons, which still miss some of the
+  functions below.
 - **Extinguishing and some disasters.** Extinguishers and hoses do not put fires
   out. There are no forest fires, volcano or oil spills.
 - **Some parts.** Sonar works partially. Speakers and microphones make no sound;

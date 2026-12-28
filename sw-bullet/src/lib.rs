@@ -208,7 +208,7 @@ mod ffi {
         // Wheels.
         pub fn swb_wheel_ray(w: *mut SwWorld, from: *const f64, to: *const f64, ball: c_int, own: *const SwBody, out: *mut f64, user: *mut u64) -> c_int;
         pub fn swb_body_move(b: *mut SwBody, position: *const f64);
-        pub fn swb_ghost_sphere(w: *mut SwWorld, radius: f64, pose: *const f64, group: c_int, mask: c_int) -> *mut SwGhost;
+        pub fn swb_ghost_sphere(w: *mut SwWorld, radius: f64, pose: *const f64, group: c_int, mask: c_int, number: c_int) -> *mut SwGhost;
         pub fn swb_ghost_capsule(w: *mut SwWorld, radius: f64, height: f64, pose: *const f64, group: c_int, mask: c_int, user: u64) -> *mut SwGhost;
         pub fn swb_ghost_free(w: *mut SwWorld, g: *mut SwGhost);
         pub fn swb_ghost_set_pose(g: *mut SwGhost, pose: *const f64);
@@ -223,7 +223,7 @@ mod ffi {
     pub struct SwRayHit {
         pub user: u64,
         pub child: i32,
-        pub pad: i32,
+        pub ghost: i32,
         pub fraction: f64,
         pub point: [f64; 3],
         pub normal: [f64; 3],
@@ -357,6 +357,8 @@ pub struct Hit {
 pub struct RayAllHit {
     pub user: u64,
     pub child: i32,
+    /// Which of [`World::add_ghost`]'s spheres was hit.
+    pub ghost: Option<Ghost>,
     pub fraction: f64,
     pub point: [f64; 3],
     pub normal: [f64; 3],
@@ -1188,7 +1190,8 @@ impl World {
     /// Every hit of a segment the group and mask let through
     /// (`btCollisionWorld::AllHitsRayResultCallback`, as `sub_1400F4BF0`
     /// casts its projectiles' rays), in Bullet's order: the user value,
-    /// the compound child (-1 for none), the fraction, point and normal.
+    /// the compound child (-1 for none), which ghost sphere it is, the
+    /// fraction, point and normal.
     pub fn ray_all(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<RayAllHit> {
         let mut buffer = vec![ffi::SwRayHit::default(); 16];
         loop {
@@ -1199,7 +1202,7 @@ impl World {
             }
             buffer = vec![ffi::SwRayHit::default(); n];
         }
-        buffer.iter().map(|h| RayAllHit { user: h.user, child: h.child, fraction: h.fraction, point: h.point, normal: h.normal }).collect()
+        buffer.iter().map(|h| RayAllHit { user: h.user, child: h.child, ghost: u32::try_from(h.ghost).ok().map(Ghost), fraction: h.fraction, point: h.point, normal: h.normal }).collect()
     }
 
     /// The user values of the objects a sphere's box meets in the
@@ -1312,7 +1315,7 @@ impl World {
     /// A `btPairCachingGhostObject` with a sphere, in `groups` (group,
     /// mask), that never collides with the bodies `ignore`.
     pub fn add_ghost(&mut self, radius: f64, pose: Pose, groups: (i32, i32), ignore: &[Body]) -> Ghost {
-        let raw = unsafe { ffi::swb_ghost_sphere(self.raw, radius, pose.raw().as_ptr(), groups.0, groups.1) };
+        let raw = unsafe { ffi::swb_ghost_sphere(self.raw, radius, pose.raw().as_ptr(), groups.0, groups.1, self.ghosts.len() as c_int) };
         for body in ignore {
             if let Some(b) = self.body(*body) {
                 unsafe { ffi::swb_ghost_ignore(raw, b, 1) }

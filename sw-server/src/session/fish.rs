@@ -6,8 +6,7 @@
 //! `sub_1405C7680`), what the lobster pots did (195, and request 39 put to
 //! the server itself), and the requests about fish: 39 `spawn_fish`
 //! (`sub_140498D60` on the host's apply), 79 `collect_fish`
-//! (`sub_140604CF0`), 112 `load_fish` (`sub_140605680`), 7 `collect_loot`
-//! (`sub_1406027D0`).
+//! (`sub_140604CF0`), 112 `load_fish` (`sub_140605680`).
 //!
 //! The fish do not move: the per-fish update (`sub_140425080`) swims a
 //! physics body of each and is not ported. Of it only the timers are kept.
@@ -315,19 +314,6 @@ impl Sessions {
                     self.wildlife.add(kind, 0, at, heading, 1.0);
                 }
             }
-        }
-    }
-
-    /// Request 7 `collect_loot` (`sub_1406027D0`): `rand()` is drawn
-    /// whatever happens; a loot object (type 24, not yet collected) is
-    /// marked collected and its rewards rolled (`sub_1404C4CC0`) for event
-    /// 124. Nothing in this server makes loot objects, so only the draw
-    /// happens. UNVERIFIED (not ported): the rewards and event 124.
-    pub(super) fn collect_loot(&mut self, body: &[u8]) {
-        let Some(object_id) = word(body, 0) else { return };
-        let _ = fish::crt_rand();
-        if self.loose.iter().any(|o| o.id as u32 == object_id && o.kind() == sw_proto::object::kind::LOOT) {
-            self.warn(format!("collect_loot of object {object_id}: loot rewards are not ported"));
         }
     }
 }

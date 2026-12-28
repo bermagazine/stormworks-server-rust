@@ -145,6 +145,7 @@ impl Sessions {
             self.info(format!("tiles: {added} wanted, {removed} no longer"));
         }
         self.place_new_ground();
+        self.trade_fluids();
     }
 
     /// The ground the physics read since last asked: its pieces that hang

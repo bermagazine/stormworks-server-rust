@@ -1883,8 +1883,9 @@ void swb_body_move(SwBody* b, const double* position) {
 // makes the pairs of a new proxy at once (createProxy, m_deferedcollide
 // false), so the very first ghost of a world misses the pairs it is made
 // in - the ground a wheel is put on - until they part and meet again;
-// later ghosts find the callback of the one before.
-SwGhost* swb_ghost_sphere(SwWorld* w, double radius, const double* pose, int group, int mask) {
+// later ghosts find the callback of the one before. Its user index is
+// `number`: what a ray that meets it tells it by (swb_ray_all).
+SwGhost* swb_ghost_sphere(SwWorld* w, double radius, const double* pose, int group, int mask, int number) {
     static btGhostPairCallback callback;
     SwGhost* g = new SwGhost;
     g->shape = new btSphereShape(radius);
@@ -1892,6 +1893,7 @@ SwGhost* swb_ghost_sphere(SwWorld* w, double radius, const double* pose, int gro
     g->ghost->setCollisionShape(g->shape);
     g->ghost->setWorldTransform(pose_of(pose));
     g->ghost->setUserPointer((void*)(uintptr_t)(~(uint64_t)0));
+    g->ghost->setUserIndex(number);
     w->world->addCollisionObject(g->ghost, group, mask);
     w->world->getBroadphase()->getOverlappingPairCache()->setInternalGhostPairCallback(&callback);
     g->ghost->setCollisionFlags(g->ghost->getCollisionFlags() | btCollisionObject::CF_NO_CONTACT_RESPONSE);
@@ -1988,7 +1990,7 @@ int swb_ghost_contacts(SwWorld* w, SwGhost* g, SwGhostContact* out, int capacity
 struct SwRayHit {
     uint64_t user;
     int32_t child;
-    int32_t pad;
+    int32_t ghost;  // the number of a ghost sphere, -1 for anything else
     double fraction;
     double point[3];
     double normal[3];
@@ -2017,7 +2019,7 @@ struct AllRay : public btCollisionWorld::RayResultCallback {
         SwRayHit h;
         h.user = (uint64_t)(uintptr_t)r.m_collisionObject->getUserPointer();
         h.child = r.m_localShapeInfo ? r.m_localShapeInfo->m_triangleIndex : -1;
-        h.pad = 0;
+        h.ghost = r.m_collisionObject->getUserIndex();
         h.fraction = r.m_hitFraction;
         const btVector3 n = normalInWorldSpace ? r.m_hitNormalLocal : r.m_collisionObject->getWorldTransform().getBasis() * r.m_hitNormalLocal;
         btVector3 p;

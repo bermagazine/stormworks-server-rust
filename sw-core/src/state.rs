@@ -774,12 +774,11 @@ impl Layout {
 
 /// The class-44 bind/reset values from `sub_140337070` and
 /// `sub_140337C50`, after the constructor's `ammo_type = 7`; then the
-/// loader's fill of the ammunition (`sub_1403C8C10`, the free spawn: the
-/// way that pays for rounds from the money of a career world when its
-/// last two flags are set is not taken): a drum full of the kind
-/// `property_ammo_damage` unless that is 5 (none), its capacity halved
-/// for ammunition 8 and a fifth for 9; a launcher full; a large belt
-/// part (class 4 to 6) with a round unless the kind is 5.
+/// loader's fill of the ammunition (`sub_1403C8C10`; what a career world
+/// pays for it is [`crate::logic::weapon::Weapons::pay_for_fill`]): a drum
+/// full of the kind `property_ammo_damage` unless that is 5 (none), its
+/// capacity halved for ammunition 8 and a fifth for 9; a launcher full; a
+/// large belt part (class 4 to 6) with a round unless the kind is 5.
 fn weapon_spawn_fields(kind: &ComponentDefinition, extra: &Extra, [x, y, z]: [i32; 3]) -> Result<(i32, i32, u32, u32, [u32; 5]), String> {
     // `unk_140A8A480`: the second word of each 13-word class record.
     const AMMO_BY_CLASS: [i32; 7] = [6, 7, 8, 9, 12, 13, 14];

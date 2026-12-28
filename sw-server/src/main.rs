@@ -793,6 +793,8 @@ fn main() -> ExitCode {
                     log_error!("world: the game settings of the configuration cannot be sent: {e}");
                     return ExitCode::FAILURE;
                 }
+                // So is the money a new career starts with.
+                world.set_starting_currency(cfg.starting_currency);
                 // So is whether the world has wildlife (event 164).
                 if let Err(e) = world.set_wildlife_enabled(cfg.wildlife_enabled) {
                     log_error!("world: the configuration's wildlife_enabled cannot be sent: {e}");

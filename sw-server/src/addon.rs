@@ -959,21 +959,17 @@ impl Sessions {
         self.addons.as_ref().map(|h| &h.addons)
     }
 
-    /// Notes a callback for the addons to be told at the end of the tick.
-    /// The money and research points the addons keep (`game+838160`,
-    /// `+838164`), when the server runs any.
-    pub(crate) fn addon_currency(&self) -> Option<(u32, u32)> {
-        self.addons.as_ref().map(|_| (self.money, self.research))
-    }
-
     /// What a player's spawn at a workbench takes of the money, before the
-    /// vehicle is built (`sub_1405FE700`, 0x1405FE7A0 ..). Without
+    /// vehicle is built (`sub_1405FE700`, 0x1405FE7A0 ..; `sub_140653720`
+    /// of v1.15.33). A bill of more than 2^31 - 1 in all is refused whatever
+    /// the settings (new in v1.15.33). Without
     /// `unlock_all_components` (`S+0x31`) each entry of the bill whose
     /// definition there is (`sub_140381130`: its `+600` name, both lowered)
     /// adds its `value` (`def+644`) times its count to a sum, and one that is
-    /// locked (`def+636 != 37` and not `def+576`, the flag event 128 carries)
+    /// locked (`def+636 != 37` and not `def+576`, `session::research`)
     /// refuses the spawn. Without `infinite_money` (`S+8`) a sum above the
-    /// money refuses it too (`None`: the original then does nothing at all).
+    /// money - 0 when every component is unlocked, the money an `i32` -
+    /// refuses it too (`None`: the original then does nothing at all).
     /// Then, without `infinite_money`, the money is lowered entry by entry,
     /// whatever `unlock_all_components` (a u32 that wraps: with every
     /// component unlocked nothing is checked first). The cost the addons are
@@ -985,23 +981,21 @@ impl Sessions {
         let unlocked = settings.as_ref().is_none_or(|s| s.unlock_all_components);
         let before = self.money;
         let mut prices = Vec::with_capacity(bill.len());
+        let flags = if unlocked { None } else { self.world.as_ref().map(super::research::Unlocked::of) };
         let mut locked = false;
+        let mut all = 0u64;
         for entry in bill {
             let name = String::from_utf8_lossy(&entry.name).to_ascii_lowercase();
             let definition = self.catalog.as_mut().and_then(|c| c.get(&name).ok());
-            if !unlocked {
-                if let Some(definition) = &definition {
-                    let flag = self.world.as_ref().and_then(|world| world.component_unlocked(name.as_bytes()));
-                    locked |= crate::world::World::workbench_component_locked(definition.class, flag);
-                }
+            if let (Some(flags), Some(definition)) = (&flags, &definition) {
+                locked |= definition.class != 37 && !flags.component(&name, definition);
             }
+            all = all.saturating_add(definition.as_ref().map_or(0, |d| u64::from(d.value) * u64::from(entry.value)));
             prices.push(definition.map(|d| d.value.wrapping_mul(entry.value)));
         }
-        if !unlocked {
-            let sum = prices.iter().flatten().fold(0u32, |sum, p| sum.wrapping_add(*p));
-            if locked || (!free && sum > before) {
-                return None;
-            }
+        let sum = i32::try_from(all).ok()?;
+        if locked || (!free && if unlocked { 0 } else { sum } > before as i32) {
+            return None;
         }
         let mut after = before;
         if !free {
@@ -1025,6 +1019,7 @@ impl Sessions {
         self.addons.as_ref().is_some_and(|h| h.addons.handles(callback))
     }
 
+    /// Notes a callback for the addons to be told at the end of the tick.
     pub(super) fn addon_event(&mut self, callback: &'static str, args: Vec<Arg>) {
         if let Some(host) = &mut self.addons {
             host.state.pending.push_back((callback, args));
@@ -1737,6 +1732,7 @@ impl Host for Game<'_> {
         // whether at once or not; one being loaded is loaded first.
         if let Some(i) = self.s.streamer.away.iter().position(|o| o.id as u32 == object_id) {
             self.s.streamer.away.remove(i);
+            self.s.object_removed(object_id);
             if let Some(h) = self.s.addons.as_mut() {
                 h.state.object_names.remove(&object_id);
             }
@@ -1750,6 +1746,7 @@ impl Host for Game<'_> {
         if instant {
             // `obj+4`: taken out at once.
             self.s.loose.remove(index);
+            self.s.object_removed(object_id);
             self.s.tell_everyone(&Event::RemoveObject { object_id });
             if let Some(h) = self.s.addons.as_mut() {
                 h.state.object_names.remove(&object_id);
@@ -1837,6 +1834,7 @@ impl Host for Game<'_> {
             vehicle.streamed.saved = None;
             vehicle.streamed.unload_now = true;
             vehicle.streamed.fresh = true;
+            self.s.empty_seats(vehicle_id);
         }
         self.s.addon_event("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(x), Arg::Num(y), Arg::Num(z)]);
         true
@@ -2068,7 +2066,7 @@ impl Host for Game<'_> {
     }
 
     fn currency(&self) -> (i64, i64) {
-        (i64::from(self.s.money), i64::from(self.s.research))
+        (i64::from(self.s.money as i32), i64::from(self.s.research as i32))
     }
 
     fn set_currency(&mut self, money: i64, research: Option<i64>) {
@@ -3087,6 +3085,29 @@ mod tests {
         assert_eq!(Game { s: &mut s }.character_vehicle(character + 1), None);
         s.seats.detach(character);
         assert_eq!(Game { s: &mut s }.character_vehicle(character), None);
+    }
+
+    /// A seat is free again when its character is despawned
+    /// (`sub_1404A5D80`) and when its vehicle is reset (`sub_1405A7030` lets
+    /// go of it, `sub_1404A58C0`).
+    #[test]
+    fn a_despawned_character_and_a_reset_vehicle_leave_the_seat_free() {
+        let (mut s, _) = super::super::tests::two_in_the_world();
+        let mut catalog = super::super::tests::driving();
+        let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = vec![("01_block", 0, "", [0, 0, 0], ""), ("seat", 0, "", [1, 0, 0], "")];
+        let definition = crate::vehicle::Definition::parse(&super::super::tests::built(&parts, &[]), Some(&mut catalog)).unwrap();
+        s.set_definitions(catalog);
+        let id = s.spawn_vehicle("seat", definition, Transform::default()).unwrap();
+        s.stream_now();
+        let place = crate::seat::SeatPlace { vehicle: id, body: 0, voxel: [1, 0, 0] };
+        s.loose.push(Object::new_player(900, 0xFFFF, 0, b"survivor", [0.0; 3], false));
+        s.seats.attach(900, place, 0);
+        assert!(Game { s: &mut s }.despawn_object(900, true));
+        assert_eq!(s.seats.occupant(place), None);
+        let bob = s.peer(2).unwrap().character().unwrap().id as u32;
+        s.seats.attach(bob, place, 0);
+        assert!(Game { s: &mut s }.reset_vehicle_state(id));
+        assert_eq!(s.seats.occupant(place), None);
     }
 
     #[test]
@@ -4316,6 +4337,20 @@ mod tests {
         assert_eq!(body, [900u32.to_le_bytes(), 12u32.to_le_bytes()].concat());
         let saved = game.s.world_to_keep(None, &[]).unwrap();
         assert!(saved.events.iter().any(|event| event.type_id == 98 && event.body == body));
+
+        // What the original's server v1.15.33 made of the same calls: no
+        // bounds, the low 32 bits as an `i32`, and with one argument the
+        // research points stay.
+        for (money, research, left) in [
+            (-20, Some(-3), (-20, -3)),
+            (3_000_000_000, Some(5), (-1_294_967_296, 5)),
+            (2_000_000_000, Some(2_000_000_000), (2_000_000_000, 2_000_000_000)),
+            (4_294_968_296, Some(7), (1000, 7)),
+            (500, None, (500, 7)),
+        ] {
+            Host::set_currency(&mut game, money, research);
+            assert_eq!(Host::currency(&game), left);
+        }
     }
 
     #[test]

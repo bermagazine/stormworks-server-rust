@@ -265,6 +265,11 @@ fn under_bullet_the_wheels_rays_ghosts_and_balls_are_the_originals() {
             !touches.is_empty() && touches.iter().all(|t| t.body.is_none() && t.rigid && t.normal[1] > 0.99 && (t.at[1] - 3.0).abs() < 0.01 && t.ground.map(|g| g.id) == Some(1)),
             "{touches:?}"
         );
+        // A segment under the crate through the ghost is told the crate,
+        // whose owner record the ghost has, and the ball.
+        let hits = space.ray_all([b[0], b[1], b[2] - 3.0], [b[0], b[1], b[2] + 3.0], 127, 255);
+        assert!(hits.iter().all(|h| !h.ground && (h.body == Some(body) || h.body == Some(ball))), "{hits:?}");
+        assert!(hits.iter().any(|h| h.body == Some(body) && (h.point[2] - (b[2] - 0.5)).abs() < 1e-3), "{hits:?} ghost at {b:?}");
         // Put elsewhere, the ball keeps its speed; the hinge's frame moves.
         let before = space.frame(ball).unwrap();
         space.place_body(ball, [before.centre[0], before.centre[1] - 0.05, before.centre[2]]);

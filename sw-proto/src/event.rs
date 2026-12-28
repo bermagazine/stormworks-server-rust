@@ -15,7 +15,7 @@ use crate::message::WireString;
 use crate::pool::PoolItem;
 use crate::world::{
     read_list, write_list, AddVehicle, BodyMotion, CreativeMenuSettings, InventoryItem, IslandPosition, MapTile,
-    NetStats, RogueWave,
+    NetStats, Reward, RogueWave,
 };
 
 /// The number [`Event::SetVehicleBodyMotionState`] goes by here: no version
@@ -202,6 +202,13 @@ pub enum Event {
     /// 89, `set_time_of_day_stepping`: true unless the `override_time`
     /// setting is on.
     SetTimeOfDayStepping { on: bool },
+    /// 54, `purchase_fuel_from_vehicle` (made by `sub_1401B1930`, serializer
+    /// `sub_1401A6160` of v1.15.33): the compartment of a vehicle's body a
+    /// fuel trade marker of a tile fills (`amount` above 0) or empties
+    /// (below), of which fluid, for how much money, and where the marker is.
+    /// Every client pays and fills its own copy by it (`sub_14064FEA0`). From
+    /// the code alone.
+    PurchaseFuelFromVehicle { vehicle_id: u32, body_index: u32, compartment: u32, amount: f32, price: i32, fluid: u32, position: [f64; 3] },
     /// 90, `set_weather_parameters`: four values of the weather object;
     /// which is fog, rain and wind is not established.
     SetWeatherParameters { values: [f32; 4] },
@@ -287,8 +294,23 @@ pub enum Event {
     /// are N players connected" with kind 7; the others get "Player Joined" /
     /// "NAME has joined the game" with kind 5.
     AddHudNotification { title: WireString, text: WireString, kind: u32 },
-    /// 125, `add_local_research`. From the code alone.
-    AddLocalResearch { dword_10: u32, dword_14: u32, name: WireString, dword_28: u32 },
+    /// 124, `give_rewards` (`sub_140657910`, serializer `sub_1401A2810` and
+    /// `sub_140763950` of v1.15.33): what collected loot gave, which every
+    /// client adds to its own money, research points or unlocked
+    /// components (`sub_140519040`). `from_loot` is what the only sender
+    /// sets. As the original sent it for loot.
+    GiveRewards { from_loot: bool, rewards: Vec<Reward> },
+    /// 125, `add_local_research`: a research is under way, `ticks` of its
+    /// time already done (`sub_140651D00`, and `sub_1406EC5A0` for a joining
+    /// client). `kind` 0 is a technology by its `id`, 1 a component by its
+    /// `name`.
+    AddLocalResearch { kind: u32, id: u32, name: WireString, ticks: u32 },
+    /// 126, `remove_local_research` (`sub_1403D4C30`, serializer
+    /// `sub_1401A6D70`): it is no longer under way.
+    RemoveLocalResearch { kind: u32, id: u32, name: WireString },
+    /// 127, `unlock_research`, the same layout: it is done, and a client
+    /// unlocks the components it gives itself (`sub_1406473B0`).
+    UnlockResearch { kind: u32, id: u32, name: WireString },
     /// 128, `set_inventory`: every component definition the client may use.
     SetInventory { items: Vec<InventoryItem> },
     /// `set_vehicle_body_motion_state`, 129 up to v1.15.27 and gone since:
@@ -363,6 +385,7 @@ impl Event {
             Event::CreateConnection { .. } => 48,
             Event::DestroyConnection { .. } => 49,
             Event::SetTrainConnectorState { .. } => 50,
+            Event::PurchaseFuelFromVehicle { .. } => 54,
             Event::AddMapVehicle { .. } => 55,
             Event::RemoveMapVehicle { .. } => 56,
             Event::UpdateMapVehicle { .. } => 57,
@@ -402,7 +425,10 @@ impl Event {
             Event::SpawnRogueWave(_) => 110,
             Event::SetUnlockedResearch { .. } => 122,
             Event::AddHudNotification { .. } => 123,
+            Event::GiveRewards { .. } => 124,
             Event::AddLocalResearch { .. } => 125,
+            Event::RemoveLocalResearch { .. } => 126,
+            Event::UnlockResearch { .. } => 127,
             Event::SetInventory { .. } => 128,
             Event::SetVehicleBodyMotionState { .. } => OLD_BODY_MOTION,
             Event::SetDynamicMotionState { .. } => 129,
@@ -441,6 +467,7 @@ impl Event {
             48 => "create_connection",
             49 => "destroy_connection",
             50 => "set_train_connector_state",
+            54 => "purchase_fuel_from_vehicle",
             55 => "add_map_vehicle",
             56 => "remove_map_vehicle",
             57 => "update_map_vehicle",
@@ -473,7 +500,10 @@ impl Event {
             110 => "spawn_rogue_wave",
             122 => "set_unlocked_research",
             123 => "add_hud_notification",
+            124 => "give_rewards",
             125 => "add_local_research",
+            126 => "remove_local_research",
+            127 => "unlock_research",
             128 => "set_inventory",
             OLD_BODY_MOTION => "set_vehicle_body_motion_state",
             129 => "set_dynamic_motion_state",
@@ -778,11 +808,34 @@ impl Event {
                 w.string(text)?;
                 w.u32(*kind);
             }
-            Event::AddLocalResearch { dword_10, dword_14, name, dword_28 } => {
-                w.u32(*dword_10);
-                w.u32(*dword_14);
+            Event::PurchaseFuelFromVehicle { vehicle_id, body_index, compartment, amount, price, fluid, position } => {
+                w.u32(*vehicle_id);
+                w.u32(*body_index);
+                w.u32(*compartment);
+                w.f32(*amount);
+                w.i32(*price);
+                w.u32(*fluid);
+                w.vec3d(*position);
+            }
+            Event::GiveRewards { from_loot, rewards } => {
+                w.bool(*from_loot);
+                write_list(w, rewards, |w, reward| {
+                    w.string(&reward.name)?;
+                    w.u32(reward.amount);
+                    w.u32(reward.kind);
+                    Ok(())
+                })?;
+            }
+            Event::AddLocalResearch { kind, id, name, ticks } => {
+                w.u32(*kind);
+                w.u32(*id);
                 w.string(name)?;
-                w.u32(*dword_28);
+                w.u32(*ticks);
+            }
+            Event::RemoveLocalResearch { kind, id, name } | Event::UnlockResearch { kind, id, name } => {
+                w.u32(*kind);
+                w.u32(*id);
+                w.string(name)?;
             }
             Event::SetInventory { items } => write_list(w, items, |w, item| {
                 w.string(&item.name)?;
@@ -894,6 +947,15 @@ impl Event {
                 position: r.vec3d().unwrap_or_default(),
                 axis: r.vec3f().unwrap_or_default(),
                 attached: r.bool().unwrap_or(false),
+            },
+            54 => Event::PurchaseFuelFromVehicle {
+                vehicle_id: r.u32().unwrap_or(0),
+                body_index: r.u32().unwrap_or(0),
+                compartment: r.u32().unwrap_or(0),
+                amount: r.f32().unwrap_or(0.0),
+                price: r.i32().unwrap_or(0),
+                fluid: r.u32().unwrap_or(0),
+                position: r.vec3d().unwrap_or_default(),
             },
             55 => Event::AddMapVehicle {
                 vehicle_id: r.u32().unwrap_or(0),
@@ -1008,12 +1070,18 @@ impl Event {
             110 => Event::SpawnRogueWave(RogueWave::decode(r)),
             122 => Event::SetUnlockedResearch { ids: read_list(r, |r| r.u32().unwrap_or(0)) },
             123 => Event::AddHudNotification { title: r.string(), text: r.string(), kind: r.u32().unwrap_or(0) },
-            125 => Event::AddLocalResearch {
-                dword_10: r.u32().unwrap_or(0),
-                dword_14: r.u32().unwrap_or(0),
-                name: r.string(),
-                dword_28: r.u32().unwrap_or(0),
+            124 => Event::GiveRewards {
+                from_loot: r.bool().unwrap_or(false),
+                rewards: read_list(r, |r| Reward { name: r.string(), amount: r.u32().unwrap_or(0), kind: r.u32().unwrap_or(0) }),
             },
+            125 => Event::AddLocalResearch {
+                kind: r.u32().unwrap_or(0),
+                id: r.u32().unwrap_or(0),
+                name: r.string(),
+                ticks: r.u32().unwrap_or(0),
+            },
+            126 => Event::RemoveLocalResearch { kind: r.u32().unwrap_or(0), id: r.u32().unwrap_or(0), name: r.string() },
+            127 => Event::UnlockResearch { kind: r.u32().unwrap_or(0), id: r.u32().unwrap_or(0), name: r.string() },
             128 => Event::SetInventory {
                 items: read_list(r, |r| InventoryItem { name: r.string(), flag: r.bool().unwrap_or(false) }),
             },
@@ -1154,6 +1222,11 @@ mod tests {
         check(90, &[0; 16], Event::SetWeatherParameters { values: [0.0; 4] });
         check(122, &[0, 0], Event::SetUnlockedResearch { ids: vec![] });
         check(122, &hex("0200 07000000 09000000"), Event::SetUnlockedResearch { ids: vec![7, 9] });
+        // As the original sent them: a research that a save had under way,
+        // and its end 801 ticks later.
+        check(125, &hex("00000000 05000000 0000 01bc0200"), Event::AddLocalResearch { kind: 0, id: 5, name: vec![], ticks: 179_201 });
+        check(126, &hex("00000000 05000000 0000"), Event::RemoveLocalResearch { kind: 0, id: 5, name: vec![] });
+        check(127, &hex("00000000 05000000 0000"), Event::UnlockResearch { kind: 0, id: 5, name: vec![] });
         check(
             138,
             &hex("0000803f 000000c0 0000003f"),
@@ -1165,6 +1238,24 @@ mod tests {
             Event::UpdateWorkbenchInventory { qword_10: 0x0807060504030201, values: [1, 2, 3, 4, 5] },
         );
         check(98, &hex("204e0000 05000000"), Event::SetCurrency { dword_10: 20000, dword_14: 5 });
+        // sub_1401A6160: four u32, the amount, the price, then where.
+        check(
+            54,
+            &hex(concat!("05000000", "01000000", "02000000", "cdccccbd", "ffffffff", "01000000", "000000000000f03f", "0000000000000040", "00000000000008c0")),
+            Event::PurchaseFuelFromVehicle { vehicle_id: 5, body_index: 1, compartment: 2, amount: -0.1, price: -1, fluid: 1, position: [1.0, 2.0, -3.0] },
+        );
+        // sub_140763950: the name, the amount, then the kind.
+        check(
+            124,
+            &hex(concat!("01", "0200", "0000", "06000000", "02000000", "0000", "b80b0000", "01000000")),
+            Event::GiveRewards {
+                from_loot: true,
+                rewards: vec![
+                    Reward { name: vec![], amount: 6, kind: Reward::RESEARCH },
+                    Reward { name: vec![], amount: 3000, kind: Reward::MONEY },
+                ],
+            },
+        );
         check(4, &hex("0200"), Event::PlayerDisconnected { peer_id: 2 });
         check(96, &hex("0200"), Event::UseWardrobe { peer_id: 2 });
         check(100, &hex("3d0c0000"), Event::KillCharacter { object_id: 3133 });
@@ -1370,7 +1461,7 @@ mod tests {
                     InventoryItem { name: b"02_wedge".to_vec(), flag: false },
                 ],
             },
-            Event::AddLocalResearch { dword_10: 1, dword_14: 2, name: b"x".to_vec(), dword_28: 3 },
+            Event::AddLocalResearch { kind: 1, id: 2, name: b"x".to_vec(), ticks: 3 },
             Event::PlayerConnected { peer_id: 2, name: b"bob".to_vec(), flag_28: false, is_admin: false, is_auth: true },
             Event::ChatMessage { text: b"hello".to_vec(), sender: b"[Server]".to_vec() },
             Event::SetTimeOfDay { value: 54449 },
@@ -1516,7 +1607,7 @@ mod tests {
         let decodable: Vec<u32> =
             (0..256).filter(|t| Event::decode_body(*t, &mut Reader::new(&[])).is_some()).collect();
         assert_eq!(named, decodable);
-        assert_eq!(named.len(), 70);
+        assert_eq!(named.len(), 74);
         for t in named {
             let event = Event::decode_body(t, &mut Reader::new(&[])).unwrap();
             assert_eq!(event.type_id(), t);

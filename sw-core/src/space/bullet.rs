@@ -125,6 +125,8 @@ pub(super) struct Side {
     /// The ghosts of class-4 wheels, by the body that owns each (its
     /// ball): they go with it.
     ghosts: HashMap<(RigidBodyHandle, u32), sw_bullet::Ghost>,
+    /// The body whose owner record each ghost sphere carries.
+    ghost_records: HashMap<sw_bullet::Ghost, RigidBodyHandle>,
     /// The objects of the ground, by their number less one.
     grounds: Vec<super::GroundObject>,
     /// The ground's pieces that move (`super::moving_ground`).
@@ -211,6 +213,7 @@ impl Side {
             sets_applied: (true, 0),
             stepped: std::time::Duration::ZERO,
             ghosts: HashMap::default(),
+            ghost_records: HashMap::default(),
             grounds: Vec::new(),
             ground_pieces: HashMap::default(),
             ropes: HashMap::default(),
@@ -475,6 +478,7 @@ impl Space {
         let owned: Vec<(RigidBodyHandle, u32)> = side.ghosts.keys().filter(|(owner, _)| *owner == handle).copied().collect();
         for key in owned {
             if let Some(ghost) = side.ghosts.remove(&key) {
+                side.ghost_records.remove(&ghost);
                 side.world.remove_ghost(ghost);
             }
         }
@@ -937,7 +941,11 @@ impl Space {
             .ray_all(from, to, group, mask)
             .into_iter()
             .map(|h| super::AllHit {
-                body: handle_of(h.user).map(BodyId),
+                body: match h.ghost {
+                    Some(ghost) => side.ghost_records.get(&ghost).copied(),
+                    None => handle_of(h.user),
+                }
+                .map(BodyId),
                 ground: is_ground(h.user),
                 child: h.child,
                 fraction: h.fraction,
@@ -1271,7 +1279,9 @@ impl Space {
         let ignored: Vec<sw_bullet::Body> = ignore.iter().filter_map(|b| side.bodies.get(&b.0).copied()).collect();
         let (group, mask) = super::WHEEL_BALL_GROUPS;
         let ghost = side.world.add_ghost(radius, sw_bullet::Pose::at(centre), (group as i32, mask as i32), &ignored);
+        side.ghost_records.insert(ghost, ignore.last().map_or(owner, |b| b.0));
         if let Some(old) = side.ghosts.insert((owner, slot), ghost) {
+            side.ghost_records.remove(&old);
             side.world.remove_ghost(old);
         }
         Some(super::Ghost(owner, slot))

@@ -31,6 +31,21 @@ pub(crate) fn write_list<T>(
     items.iter().try_for_each(|it| item(w, it))
 }
 
+/// One entry of `give_rewards` (`sub_140763950`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reward {
+    /// The component of a [`Reward::COMPONENT`], else empty.
+    pub name: WireString,
+    pub amount: u32,
+    pub kind: u32,
+}
+
+impl Reward {
+    pub const COMPONENT: u32 = 0;
+    pub const MONEY: u32 = 1;
+    pub const RESEARCH: u32 = 2;
+}
+
 /// One entry of `initialise_island_positions` (`sub_14074F570`, 20 bytes).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IslandPosition {
@@ -69,8 +84,10 @@ pub struct MapLabel {
     pub kind: u32,
 }
 
-/// An entry of the fourth list of [`MapTile`] (`sub_140151D50`). It was empty
-/// for every tile of the recording, so the layout rests on the code alone.
+/// An entry of the fourth list of [`MapTile`] (`sub_140151D50`): a marker of
+/// the tile that trades fluid (which, and whether the players sell there). It
+/// was empty for every tile of the recording, so the layout rests on the code
+/// alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapTileItem {
     pub position: [f64; 3],

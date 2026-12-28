@@ -2686,12 +2686,14 @@ impl Logic {
     /// Takes in weapon state before the component tick; its ammo counts
     /// and reload fields remain serialized state.
     pub fn read_weapon_state(&mut self, places: &[(usize, usize)], block: &[u8]) {
-        for (part_index, part) in self.parts.iter().enumerate() {
-            let Kind::Weapon { weapon } = part.kind else { continue };
-            let Some(&(at, len)) = places.get(part_index) else { continue };
-            let Some(state) = block.get(at..).and_then(|rest| rest.get(..len)) else { continue };
-            self.weapons.read_state(weapon, state);
-        }
+        read_weapons(&self.parts, &mut self.weapons, places, block);
+    }
+
+    /// The rounds of its weapons as the state block has them.
+    pub fn ammunition(&self, places: &[(usize, usize)], block: &[u8]) -> Vec<weapon::Ammunition> {
+        let mut weapons = self.weapons.clone();
+        read_weapons(&self.parts, &mut weapons, places, block);
+        weapons.ammunition()
     }
 
     /// Writes back weapon state fields after their live component tick.
@@ -3315,6 +3317,16 @@ impl Logic {
         changed |= guarded && self.purse.is_behind();
         self.take_back_damage();
         changed
+    }
+}
+
+/// Takes in the state of each weapon from the state block.
+fn read_weapons(parts: &[Part], weapons: &mut weapon::Weapons, places: &[(usize, usize)], block: &[u8]) {
+    for (part_index, part) in parts.iter().enumerate() {
+        let Kind::Weapon { weapon } = part.kind else { continue };
+        let Some(&(at, len)) = places.get(part_index) else { continue };
+        let Some(state) = block.get(at..).and_then(|rest| rest.get(..len)) else { continue };
+        weapons.read_state(weapon, state);
     }
 }
 

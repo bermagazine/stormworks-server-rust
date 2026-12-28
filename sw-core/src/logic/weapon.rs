@@ -230,6 +230,17 @@ struct WeaponState {
     rng: u32,
 }
 
+/// The rounds of a class-44 part as a save keeps them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ammunition {
+    pub body: u32,
+    pub component: u32,
+    pub ammo_type: i32,
+    pub ammo_damage: i32,
+    pub loaded: u32,
+    pub stored: [u32; 5],
+}
+
 /// `sub_14033E900`: the price of one round of `ammo_type` in `slot`, the
 /// first slot half the others'.
 fn round_price(ammo_type: i32, slot: i32) -> u32 {
@@ -353,6 +364,95 @@ impl Weapons {
             }
         }
         money
+    }
+
+    /// The rounds of the loader's fill paid for (`sub_14041CB20` of
+    /// v1.15.33, only without `infinite_money`), component by component,
+    /// and the money left. With `charge` - the first load of what a player
+    /// spawned (`V+212`, `V+209`) - a drum and a launcher (50 a rocket)
+    /// hold no more rounds than the money buys, and pay for them. A belt
+    /// part of the large classes gets its one round only when the money is
+    /// at least its price, whoever spawned it, and pays with `charge`. The
+    /// money is an `i32`, as the original divides it: below 0 it gives a
+    /// count below 0 and money back.
+    pub fn pay_for_fill(&mut self, mut money: i32, charge: bool) -> i32 {
+        for w in &mut self.list {
+            let damage = w.property_ammo_damage;
+            let mut buy = |filled: u32, price: i32| {
+                let n = (filled as i32).min(money / price);
+                money = money.wrapping_sub(n.wrapping_mul(price));
+                n as u32
+            };
+            match w.weapon_type {
+                5 if charge && damage != 5 => {
+                    if let Some(store) = usize::try_from(damage).ok().and_then(|k| w.state.ammo_storage.get_mut(k)) {
+                        *store = buy(*store, round_price(w.property_ammo_type, damage) as i32);
+                    }
+                }
+                6 if charge => w.state.ammo_loaded = buy(w.state.ammo_loaded, 50),
+                3 if (w.weapon_class as i32) >= 4 && damage != 5 && w.state.ammo_loaded != 0 => {
+                    let price = round_price(w.state.ammo_type, damage) as i32;
+                    if money < price {
+                        w.state.ammo_loaded = 0;
+                    } else if charge {
+                        money -= price;
+                    }
+                }
+                _ => {}
+            }
+        }
+        money
+    }
+
+    /// What a vehicle pays that is a first spawn again and has a state file
+    /// (`V+212` stays set for one its batch took in, `sub_140536C30`): the
+    /// loader fills and charges as ever, then the file's rounds are read
+    /// back over the fill (`sub_140538AF0`).
+    pub fn pay_for_refill(&mut self, money: i32, charge: bool) -> i32 {
+        let kept: Vec<WeaponState> = self.list.iter().map(|w| w.state.clone()).collect();
+        for w in &mut self.list {
+            let rounds = full(w);
+            w.state.ammo_type = w.property_ammo_type;
+            match w.weapon_type {
+                5 => {
+                    if let Some(store) = usize::try_from(w.property_ammo_damage).ok().and_then(|k| w.state.ammo_storage.get_mut(k)) {
+                        *store = rounds;
+                    }
+                }
+                6 => w.state.ammo_loaded = rounds,
+                3 => w.state.ammo_loaded = 1,
+                _ => {}
+            }
+        }
+        let left = self.pay_for_fill(money, charge);
+        for (w, state) in self.list.iter_mut().zip(kept) {
+            w.state = state;
+        }
+        left
+    }
+
+    /// The rounds of every class-44 part, to keep between runs.
+    pub fn ammunition(&self) -> Vec<Ammunition> {
+        self.list
+            .iter()
+            .map(|w| Ammunition {
+                body: w.body,
+                component: w.component,
+                ammo_type: w.state.ammo_type,
+                ammo_damage: w.state.ammo_damage,
+                loaded: w.state.ammo_loaded,
+                stored: w.state.ammo_storage,
+            })
+            .collect()
+    }
+
+    /// Puts a part's rounds back as [`Weapons::ammunition`] had them.
+    /// Whether there is such a part.
+    pub fn set_ammunition(&mut self, kept: &Ammunition) -> bool {
+        let Some(w) = self.of.get(&(kept.body, kept.component)).and_then(|&at| self.list.get_mut(at as usize)) else { return false };
+        let s = &mut w.state;
+        (s.ammo_type, s.ammo_damage, s.ammo_loaded, s.ammo_storage) = (kept.ammo_type, kept.ammo_damage, kept.loaded, kept.stored);
+        true
     }
 
     /// Every class-44 part, in the list's order.
@@ -1174,13 +1274,14 @@ impl Weapons {
                 if self.list[src].weapon_type == 5 && sum(&self.list[src]) != 0 {
                     if let Some(k) = self.list[src].state.ammo_storage.iter().position(|n| *n != 0) {
                         self.list[src].state.ammo_storage[k] -= 1;
-                        self.list[me].state.ammo_storage[k] += 1;
+                        let store = &mut self.list[me].state.ammo_storage[k];
+                        *store = store.wrapping_add(1);
                         done = true;
                     }
                 } else if self.list[src].state.ammo_loaded != 0 {
                     let k = self.list[src].state.ammo_damage;
                     if let Some(slot) = self.list[me].state.ammo_storage.get_mut(k as usize) {
-                        *slot += 1;
+                        *slot = slot.wrapping_add(1);
                     }
                     self.list[src].state.ammo_loaded = 0;
                     done = true;
@@ -1299,7 +1400,10 @@ impl Weapons {
                 return;
             }
             let count = if w.weapon_type == 5 { w.state.ammo_storage.iter().fold(0u32, |a, b| a.wrapping_add(*b)) } else { w.state.ammo_loaded };
-            if count != 0 {
+            // A count of -1, which money below 0 buys, is a division by 0 in
+            // the original (`idiv` at 0x140390705), whose server ends there;
+            // here nothing flies off.
+            if count != 0 && count as i16 != -1 {
                 w.state.rng = lcg(w.state.rng);
                 let mut left = ((w.state.rng >> 16) & 0x7FFF) as i32 % ((count as i16 as i32) + 1);
                 for slot in 0..5 {
@@ -1307,7 +1411,7 @@ impl Weapons {
                     if n == 0 {
                         continue;
                     }
-                    left -= n as i32;
+                    left = left.wrapping_sub(n as i32);
                     if left > 0 {
                         continue;
                     }

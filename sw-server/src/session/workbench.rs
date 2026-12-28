@@ -50,13 +50,15 @@ impl Sessions {
     /// Recovers one loaded vehicle into its original workbench tile: the
     /// money it pays back and the document to hand the editor, when it was
     /// changed. The caller then removes the record from the world. With
-    /// `infinite_money` it is `(0, None)` and the vehicle is left as it is.
+    /// `infinite_money` it is `(0, None)` and the vehicle is left as it is;
+    /// so it is for one of a group that is not loaded (0x140652850 and
+    /// 0x140656A80 pay back what `V+224` holds), its ammunition is not paid.
     pub(super) fn return_workbench_vehicle(&mut self, vehicle_id: u32) -> Result<(u32, Option<Vec<u8>>), String> {
         let infinite_money = self.world.as_ref().and_then(World::settings).is_some_and(|settings| settings.infinite_money);
         if infinite_money {
             return Ok((0, None));
         }
-        let Some(mut vehicle) = self.world.as_ref().and_then(|world| world.record(vehicle_id)).cloned() else {
+        let Some(mut vehicle) = self.world.as_ref().and_then(|world| world.spawned().iter().find(|v| v.id == vehicle_id)).cloned() else {
             return Ok((0, None));
         };
         let (delta, refund, tile) = recover(&mut vehicle, self.catalog.as_mut())?;

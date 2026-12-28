@@ -95,6 +95,8 @@ pub struct World {
     /// recorded vehicles'.
     vehicle_counter: u32,
     group_counter: u32,
+    /// See [`World::researched`].
+    researched: Vec<String>,
 }
 
 /// The vehicles and objects of the recorded world.
@@ -284,6 +286,7 @@ impl World {
             unloaded: Vec::new(),
             vehicle_counter,
             group_counter,
+            researched: Vec::new(),
         })
     }
 
@@ -350,6 +353,13 @@ impl World {
                 Some((o, at))
             })
             .collect()
+    }
+
+    /// An object of the recorded world as it was added.
+    pub fn recorded_object(&self, object_id: u32) -> Option<Object> {
+        let item = self.contents.events.iter().find(|i| i.type_id == 77 && i.body.get(..4) == Some(&object_id.to_le_bytes()[..]))?;
+        let Some(Event::AddObject { data, .. }) = Event::decode_body(77, &mut Reader::new(&item.body)) else { return None };
+        Object::decode(&data)
     }
 
     /// Takes an object of the recorded world out of it, for good - a
@@ -878,8 +888,8 @@ impl World {
     /// Gives the world these settings in place of the recorded ones, where
     /// the recording states them: in the reply to the handshake, and in the
     /// `sync_creative_menu_settings` among the events of the world. What else
-    /// of the recorded world came from the recorded server's settings (the
-    /// money a new game starts with, say) stays as recorded.
+    /// of the recorded world came from the recorded server's settings stays as
+    /// recorded.
     pub fn set_settings(&mut self, settings: &GameSettings) -> Result<(), EncodeError> {
         self.handshake.settings = settings.encode()?;
         let menu = Event::SyncCreativeMenuSettings(settings.creative_menu_settings()).to_item()?;
@@ -953,6 +963,13 @@ impl World {
         Ok(())
     }
 
+    /// The money of the configuration and the research points a new career
+    /// starts with, in place of the recorded server's (event 98). A save read
+    /// afterwards has its own.
+    pub fn set_starting_currency(&mut self, starting_currency: i32) {
+        self.replace_or_add_recorded(crate::session::currency_item(crate::config::starting_money(starting_currency), crate::session::STARTING_RESEARCH));
+    }
+
     /// Replaces a recorded event, or adds it if this recording had none.
     /// Used for session state such as currency that must be saved even when
     /// the starting recording did not contain that event type.
@@ -982,19 +999,56 @@ impl World {
         Some(sw_core::ground::sea_floor::height_at(&islands, x, z))
     }
 
-    /// The component registry's dynamic unlock flag (`definition+576`),
-    /// carried by the recorded set_inventory event 128.
-    pub fn component_unlocked(&self, name: &[u8]) -> Option<bool> {
-        let body = self.recorded(128)?;
-        let Event::SetInventory { items } = Event::decode_body(128, &mut Reader::new(body))? else {
-            return None;
-        };
-        items.into_iter().find(|item| item.name == name).map(|item| item.flag)
+    /// The research under way as joining clients are told it (event 125,
+    /// before the finished ones, as in the original), or that there is none.
+    pub(crate) fn set_research(&mut self, begun: Option<PoolItem>) {
+        self.slots.retain(|slot| !matches!(slot, Slot::Recorded(item) if item.type_id == 125));
+        if let Some(item) = begun {
+            let at = self.slots.iter().position(|slot| matches!(slot, Slot::Recorded(item) if item.type_id == 122));
+            self.slots.insert(at.unwrap_or(self.slots.len()), Slot::Recorded(item));
+        }
     }
 
-    /// `sub_1405FE700` refuses a locked definition except for class 37.
-    pub(crate) fn workbench_component_locked(class: u32, unlocked: Option<bool>) -> bool {
-        class != 37 && unlocked == Some(false)
+    /// The components researched by name that event 128 does not list
+    /// ([`World::unlock`]), as a save has them.
+    pub(crate) fn researched(&self) -> &[String] {
+        &self.researched
+    }
+
+    pub(crate) fn set_researched(&mut self, names: Vec<String>) {
+        self.researched = names;
+    }
+
+    /// A technology done (event 122) and components unlocked, by their
+    /// lowered names (their flags in event 128), for who joins from now on.
+    /// The original puts a component researched by its name into a list of
+    /// its own (`W+769088`, `sub_1406473B0`), a hidden one too; here that
+    /// has those event 128 leaves out.
+    pub(crate) fn unlock(&mut self, technology: Option<u32>, components: &[String]) -> Result<(), EncodeError> {
+        let read = |type_id: u32| Event::decode_body(type_id, &mut Reader::new(self.recorded(type_id)?));
+        let (done, inventory) = (read(122), read(128));
+        if let Some(technology) = technology {
+            let mut ids = match done {
+                Some(Event::SetUnlockedResearch { ids }) => ids,
+                _ => Vec::new(),
+            };
+            if !ids.contains(&technology) {
+                ids.push(technology);
+            }
+            self.replace_or_add_recorded(Event::SetUnlockedResearch { ids }.to_item()?);
+        }
+        if let Some(Event::SetInventory { mut items }) = inventory {
+            for item in &mut items {
+                item.flag |= components.iter().any(|c| c.as_bytes().eq_ignore_ascii_case(&item.name));
+            }
+            if technology.is_none() {
+                let unlisted = |c: &&String| !items.iter().any(|item| c.as_bytes().eq_ignore_ascii_case(&item.name)) && !self.researched.contains(c);
+                let more: Vec<String> = components.iter().filter(unlisted).cloned().collect();
+                self.researched.extend(more);
+            }
+            self.replace_recorded(Event::SetInventory { items }.to_item()?);
+        }
+        Ok(())
     }
 
     /// The body of the recorded event of a type, when there is one.
@@ -1209,28 +1263,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn component_unlock_flags_come_from_recorded_inventory_event() {
-        let mut world = sample();
-        let inventory = Event::SetInventory {
-            items: vec![
-                sw_proto::world::InventoryItem { name: b"01_block".to_vec(), flag: true },
-                sw_proto::world::InventoryItem { name: b"02_wedge".to_vec(), flag: false },
-            ],
-        }
-        .to_item()
-        .unwrap();
-        world.replace_or_add_recorded(inventory);
-
-        assert_eq!(world.component_unlocked(b"01_block"), Some(true));
-        assert_eq!(world.component_unlocked(b"02_wedge"), Some(false));
-        assert_eq!(world.component_unlocked(b"missing"), None);
-        assert!(World::workbench_component_locked(1, world.component_unlocked(b"02_wedge")));
-        assert!(!World::workbench_component_locked(37, Some(false)));
-        assert!(!World::workbench_component_locked(1, Some(true)));
-        assert!(!World::workbench_component_locked(1, None));
-    }
-
-    #[test]
     fn session_events_can_be_added_when_the_recording_has_none() {
         let mut world = sample();
         world.slots.retain(|slot| !matches!(slot, Slot::Recorded(item) if item.type_id == 98));
@@ -1265,6 +1297,18 @@ pub(crate) mod tests {
         let menu = Event::decode_body(135, &mut Reader::new(&after.last().unwrap().body));
         assert_eq!(menu, Some(Event::SyncCreativeMenuSettings(settings.creative_menu_settings())));
         assert!(settings.creative_menu_settings().vehicle_damage && !recorded_menu.vehicle_damage);
+    }
+
+    /// The original v1.15.33, asked with `starting_currency` 5000 and with
+    /// none given: its first player was told 5000 and 5, and 20000 and 5.
+    #[test]
+    fn a_new_career_starts_with_the_configurations_money() {
+        let mut world = sample();
+        world.replace_or_add_recorded(Event::SetCurrency { dword_10: 123, dword_14: 456 }.to_item().unwrap());
+        for (asked, money) in [(5000, 5000), (20000, 20000), (-1, 1_000_000_000)] {
+            world.set_starting_currency(asked);
+            assert_eq!(world.recorded(98), Some(&Event::SetCurrency { dword_10: money, dword_14: 5 }.to_item().unwrap().body[..]));
+        }
     }
 
     #[test]

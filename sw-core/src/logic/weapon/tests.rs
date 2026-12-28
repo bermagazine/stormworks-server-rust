@@ -476,3 +476,129 @@ fn a_round_is_priced_as_sub_14033e900_prices_it() {
     let table: Vec<(u32, u32)> = [8, 9, 12, 13, 14, 7, 6, -1].iter().map(|&t| (round_price(t, 0), round_price(t, 3))).collect();
     assert_eq!(table, [(2, 4), (5, 10), (50, 100), (100, 200), (500, 1000), (1, 2), (1, 2), (1, 2)]);
 }
+
+/// What a career world pays for the ammunition of a spawn, part by part in
+/// the list's order (`sub_14041CB20` of v1.15.33, and its server's answers).
+#[test]
+fn the_first_fill_is_paid_for_and_cut_to_what_the_money_buys() {
+    let part = |weapon_type: u32, class: u32, ammo_type: i32, damage: i32, filled: u32| {
+        let mut weapons = Weapons::default();
+        weapons.add(&definition(weapon_type, class), &[]);
+        let w = &mut weapons.list[0];
+        (w.property_ammo_type, w.property_ammo_damage, w.state.ammo_type) = (ammo_type, damage, ammo_type);
+        match weapon_type {
+            5 => w.state.ammo_storage[damage as usize] = filled,
+            _ => w.state.ammo_loaded = filled,
+        }
+        weapons
+    };
+    let pay = |mut weapons: Weapons, money: i32, charge: bool| {
+        let left = weapons.pay_for_fill(money, charge);
+        let s = &weapons.list[0].state;
+        (s.ammo_loaded.wrapping_add(s.ammo_storage.iter().fold(0, |n, k| n.wrapping_add(*k))), left)
+    };
+    // A drum of 100: 2 a round, 1 of the first kind.
+    assert_eq!(pay(part(5, 0, 7, 1, 100), 1000, true), (100, 800));
+    assert_eq!(pay(part(5, 0, 7, 0, 100), 1000, true), (100, 900));
+    assert_eq!(pay(part(5, 0, 7, 1, 100), 151, true), (75, 1));
+    assert_eq!(pay(part(5, 0, 7, 1, 100), 0, true), (0, 0));
+    // Free for what no player spawned.
+    assert_eq!(pay(part(5, 0, 7, 1, 100), 0, false), (100, 0));
+    // The original's own: money below 0 buys a count below 0.
+    assert_eq!(pay(part(5, 0, 7, 1, 100), -5, true), (-2i32 as u32, -1));
+    // A launcher: 50 a rocket.
+    assert_eq!(pay(part(6, 0, 7, 0, 4), 120, true), (2, 20));
+    assert_eq!(pay(part(6, 0, 7, 0, 4), 120, false), (4, 120));
+    // A large belt's one round, at 100: only when the money is there,
+    // whoever spawned it.
+    assert_eq!(pay(part(3, 4, 12, 1, 1), 100, true), (1, 0));
+    assert_eq!(pay(part(3, 4, 12, 1, 1), 100, false), (1, 100));
+    assert_eq!(pay(part(3, 4, 12, 1, 1), 99, true), (0, 99));
+    assert_eq!(pay(part(3, 4, 12, 1, 1), 99, false), (0, 99));
+    // A small belt and a breech have none to pay for.
+    assert_eq!(pay(part(3, 0, 7, 1, 0), 100, true), (0, 100));
+    assert_eq!(pay(part(2, 4, 12, 1, 0), 100, true), (0, 100));
+    // One money for all of them.
+    let mut two = part(6, 0, 7, 0, 4);
+    two.list.extend(part(5, 0, 7, 1, 100).list);
+    assert_eq!(two.pay_for_fill(260, true), 0);
+    assert_eq!((two.list[0].state.ammo_loaded, two.list[1].state.ammo_storage[1]), (4, 30));
+
+    // One vehicle as the original's server v1.15.33 filled it for the money
+    // there was, and the money it left: four kinds of drum, one set to no
+    // rounds, a launcher and a belt part of each of the two large classes.
+    let parts = [(5, 0, 7, 1, 100), (5, 0, 7, 0, 100), (5, 2, 8, 2, 50), (5, 2, 9, 3, 20), (6, 0, 7, 0, 4), (3, 4, 12, 1, 1), (3, 5, 13, 0, 1)];
+    let mut arms = Weapons::default();
+    for (weapon_type, class, ammo_type, damage, filled) in parts {
+        arms.list.extend(part(weapon_type, class, ammo_type, damage, filled).list);
+    }
+    for (money, charge, rounds, left) in [
+        (20_000, true, [100, 100, 50, 20, 4, 1, 1], 18_900),
+        (350, true, [100, 100, 12, 0, 0, 0, 0], 2),
+        (199, true, [99, 1, 0, 0, 0, 0, 0], 0),
+        (100, true, [50, 0, 0, 0, 0, 0, 0], 0),
+        (99, true, [49, 1, 0, 0, 0, 0, 0], 0),
+        // Spawned by an addon.
+        (100, false, [100, 100, 50, 20, 4, 1, 1], 100),
+    ] {
+        let mut arms = arms.clone();
+        assert_eq!(arms.pay_for_fill(money, charge), left);
+        let held = |w: &Weapon| w.state.ammo_loaded + w.state.ammo_storage.iter().sum::<u32>();
+        assert_eq!(arms.list.iter().map(held).collect::<Vec<_>>(), rounds, "with {money}");
+    }
+}
+
+/// Money below 0 buys a count below 0; one of -1 in a drum on fire is the
+/// original's division by zero (`idiv` at 0x140390705), which ends its
+/// server. Not this one.
+#[test]
+fn a_drum_with_a_count_of_minus_one_burns_without_a_division_by_zero() {
+    let mut weapons = Weapons::default();
+    let index = weapons.add(&ComponentDefinition { weapon_ammo_capacity: 100, ..definition(5, 1) }, &slots(0));
+    let w = &mut weapons.list[0];
+    (w.property_ammo_type, w.property_ammo_damage) = (7, 1);
+    w.state.ammo_storage = [0, 100, 0, 0, 0];
+    assert_eq!(weapons.pay_for_fill(-2, true), 0);
+    assert_eq!(weapons.list[0].state.ammo_storage, [0, u32::MAX, 0, 0, 0]);
+    let mut b = Bench::new(6);
+    b.frame = Some(still([0.0; 3]));
+    b.damage = 11;
+    for _ in 0..2000 {
+        b.tick(&mut weapons, index);
+    }
+    assert!(weapons.list[0].state.is_detonated);
+}
+
+/// A first spawn that has a state file: a full fill is paid for, the
+/// file's rounds stay.
+#[test]
+fn a_first_spawn_with_a_state_file_pays_for_a_fill_and_keeps_its_rounds() {
+    let mut weapons = Weapons::default();
+    weapons.add(&ComponentDefinition { weapon_ammo_capacity: 4, ..definition(6, 0) }, &slots(0));
+    weapons.list[0].state.ammo_loaded = 1;
+    assert_eq!(weapons.pay_for_refill(1000, true), 800);
+    assert_eq!(weapons.list[0].state.ammo_loaded, 1);
+    assert_eq!(weapons.pay_for_refill(1000, false), 1000);
+    assert_eq!(weapons.pay_for_refill(120, true), 20);
+    assert_eq!(weapons.list[0].state.ammo_loaded, 1);
+}
+
+#[test]
+fn the_rounds_are_put_back_as_they_were_kept() {
+    let armed = || {
+        let mut weapons = Weapons::default();
+        weapons.add(&definition(5, 0), &slots(0));
+        (weapons.list[0].body, weapons.list[0].component) = (2, 3);
+        weapons.of.insert((2, 3), 0);
+        weapons
+    };
+    let mut weapons = armed();
+    let s = &mut weapons.list[0].state;
+    (s.ammo_type, s.ammo_damage, s.ammo_loaded, s.ammo_storage) = (8, 2, 1, [0, 5, 6, 0, 7]);
+    let kept = weapons.ammunition();
+    assert_eq!(kept, [Ammunition { body: 2, component: 3, ammo_type: 8, ammo_damage: 2, loaded: 1, stored: [0, 5, 6, 0, 7] }]);
+    let mut fresh = armed();
+    assert!(fresh.set_ammunition(&kept[0]));
+    assert_eq!(fresh.ammunition(), kept);
+    assert!(!fresh.set_ammunition(&Ammunition { component: 4, ..kept[0] }));
+}

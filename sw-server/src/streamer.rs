@@ -280,6 +280,9 @@ pub struct Streamer {
     /// distance it was loaded at (0 for one made loaded, as the
     /// constructor leaves it).
     pub object_d2: sw_core::hash::HashMap<u32, f32>,
+    /// The objects loaded again that are still to sit down where their
+    /// attach state has them.
+    pub to_sit: Vec<u32>,
 }
 
 /// A batch being loaded: since which tick, its vehicles and its objects.

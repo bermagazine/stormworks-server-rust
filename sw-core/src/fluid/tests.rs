@@ -1197,3 +1197,28 @@ fn a_connection_evens_out_two_vehicles_fluid_as_two_islands_of_one() {
     c.slots.push(slot(NONE));
     assert_eq!(a.exchange(0, Some(&mut c), 0, 0.5).total, 0.0);
 }
+
+/// What a tile's fluid trade marker looks for and does (`sub_1404D1D20`,
+/// `sub_14064FEA0` of v1.15.33).
+#[test]
+fn a_fluid_trade_takes_the_first_largest_compartment_and_its_one_fluid() {
+    use net::{Compartment, Fluids};
+    let mut fluids = Fluids::default();
+    assert_eq!(fluids.largest_compartment(), None);
+    for (body, cap) in [(0, 50.0), (0, 100.0), (1, 80.0), (1, 100.0)] {
+        fluids.compartments.push(Compartment { body, v: Volume::empty(cap), around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], state: usize::MAX });
+    }
+    let held = fluids.compartments[1].v.total;
+    assert_eq!(fluids.largest_compartment(), Some((0, 1, 100.0, held)));
+    let before = fluids.compartments[1].v.vol[DIESEL];
+    assert!(!fluids.is_due(&[], &[]));
+    assert!(fluids.trade(0, 1, DIESEL as u32, 0.1));
+    let v = &fluids.compartments[1].v;
+    assert_eq!((v.vol[DIESEL], v.total), (before + 0.1, held + 0.1));
+    // Something moved: the vehicle's fluids tick again.
+    assert!(fluids.is_due(&[], &[]));
+    // No such fluid, compartment or body: nothing.
+    let same = fluids.clone();
+    assert!(!fluids.trade(0, 1, 13, 0.1) && !fluids.trade(0, 2, 1, 0.1) && !fluids.trade(2, 0, 1, 0.1));
+    assert_eq!(fluids, same);
+}

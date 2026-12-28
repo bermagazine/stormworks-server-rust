@@ -1199,6 +1199,35 @@ impl Fluids {
         }
     }
 
+    /// The compartment a fuel trade marker of a tile fills or empties
+    /// (`sub_1404D1D20` of v1.15.33): the first of those with the largest
+    /// capacity (`+76`), over all the bodies. Its body, its place in the
+    /// body's list, its capacity and what it holds (`+132`).
+    pub fn largest_compartment(&self) -> Option<(u32, u32, f32, f32)> {
+        let mut best: Option<(u32, u32, f32, f32)> = None;
+        let (mut body, mut nth) = (u32::MAX, 0);
+        for c in &self.compartments {
+            nth = if c.body == body { nth + 1 } else { 0 };
+            body = c.body;
+            if best.is_none_or(|b| c.v.cap > b.2) {
+                best = Some((body, nth, c.v.cap, c.v.total));
+            }
+        }
+        best
+    }
+
+    /// What event 54 does to a compartment (`sub_14064FEA0` of v1.15.33):
+    /// the amount added to its total and to the fluid's own, unchecked;
+    /// nothing for a compartment there is not or a fluid past the thirteen.
+    pub fn trade(&mut self, body: u32, nth: u32, fluid: u32, amount: f32) -> bool {
+        let Some(c) = self.compartments.iter_mut().filter(|c| c.body == body).nth(nth as usize) else { return false };
+        let Some(held) = c.v.vol.get_mut(fluid as usize) else { return false };
+        *held += amount;
+        c.v.total += amount;
+        self.moved = 1.0;
+        true
+    }
+
     /// Class-39 heater step B (sub_1403005D0): after its local heat factor
     /// has moved, warm the attached compartment toward 40 C. Preserve
     /// the source's f32 subtraction/addition sequence and cap based on

@@ -7,8 +7,18 @@
 //! those not loaded - things in the space worlds moved, and what the
 //! addons are told of it.
 
+use sw_proto::object::{VehicleAttachment, Vitals};
+
 use super::*;
 use crate::streamer::{self, Pending, Record, Stage, Thing, Viewer};
+
+/// The block of a living thing, with what it holds on to.
+fn vitals_mut(object: &mut Object) -> Option<&mut Vitals> {
+    match &mut object.body {
+        Body::Character { vitals, .. } | Body::Animal { vitals, .. } | Body::Creature { vitals, .. } => Some(vitals),
+        _ => None,
+    }
+}
 
 /// The 4x4 of a move by `d` (identity, translation `d`), as events 181
 /// and 183 carry it.
@@ -151,6 +161,7 @@ impl Sessions {
         }
         let _z = sw_core::prof::zone(sw_core::prof::Zone::Streamer);
         self.unload_flagged();
+        self.sit_again();
         let plan = if self.streamer.due() {
             let _z = sw_core::prof::zone(sw_core::prof::Zone::StreamerPass);
             self.streamer_pass(tick)
@@ -229,6 +240,24 @@ impl Sessions {
         plan
     }
 
+    /// Who came back with a seat in its attach state sits down there once the
+    /// vehicle is loaded too (`sub_1406363A0`, for each character every
+    /// tick), as by request 12.
+    fn sit_again(&mut self) {
+        for id in std::mem::take(&mut self.streamer.to_sit) {
+            let Some(vitals) = self.loose.iter_mut().find(|o| o.id as u32 == id).and_then(vitals_mut) else { continue };
+            let at = vitals.attach.vehicle_seat;
+            if !self.world.as_ref().is_some_and(|w| w.spawned().iter().any(|v| v.id == at.vehicle_id as u32)) {
+                self.streamer.to_sit.push(id);
+                continue;
+            }
+            vitals.attach.vehicle_seat = VehicleAttachment::default();
+            let [x, y, z] = at.voxel_position;
+            let request = [id as i32, at.vehicle_id, at.body_index, x, y, z].map(i32::to_le_bytes).concat();
+            self.seat_request(crate::seat::ATTACH_TO_SEAT, None, &request);
+        }
+    }
+
     /// The batches being loaded whose vehicles are read - begun before
     /// this tick, or with none (`sub_1404E45B0`: a batch is done when none
     /// of its containers is still in state 2): the objects first, then each
@@ -249,8 +278,11 @@ impl Sessions {
     /// An object loaded (`sub_1404E45B0` 0x1404E4700 ..): into the physics
     /// and the loaded list (state 4), `onObjectLoad` queued (entry 5), and
     /// every peer but the host told (event 77).
-    fn finish_object_load(&mut self, object: Object) {
+    fn finish_object_load(&mut self, mut object: Object) {
         let id = object.id as u32;
+        if vitals_mut(&mut object).is_some_and(|v| v.attach.vehicle_seat.is_attached) {
+            self.streamer.to_sit.push(id);
+        }
         self.add_loose(object);
         self.addon_event("onObjectLoad", vec![sw_script::addon::Arg::Int(i64::from(id))]);
     }
@@ -271,9 +303,19 @@ impl Sessions {
                 Some(o)
             }),
         };
-        let Some(object) = object else { return };
+        let Some(mut object) = object else { return };
         self.tell_everyone(&Event::RemoveObject { object_id });
+        // Its seat is free while it is away (`sub_140441E60`), but it keeps
+        // the place in its attach state (`obj+1104`), to sit there again.
+        if let Some(left) = self.seats.detach(object_id) {
+            self.occupy(&left, false);
+            if let Some(vitals) = vitals_mut(&mut object) {
+                let (vehicle_id, body_index) = (left.place.vehicle as i32, left.place.body as i32);
+                vitals.attach.vehicle_seat = VehicleAttachment { vehicle_id, body_index, voxel_position: left.place.voxel, is_attached: true };
+            }
+        }
         if object.is_discard {
+            self.object_removed(object_id);
             self.forget_object_name(object_id);
             self.streamer.object_d2.remove(&object_id);
         } else {
@@ -294,10 +336,17 @@ impl Sessions {
         let Some(world) = &mut self.world else { return };
         let Some(vehicle) = world.take_up(vehicle_id) else { return };
         let (_, first, keep_first) = vehicle.streamed.loading.take().unwrap_or((0, vehicle.first_spawn, false));
+        let reloaded = vehicle.streamed.saved.is_some();
+        // The loader fills the weapons (`sub_140420BF0` -> `sub_14041CB20`):
+        // paid for by every load that is a first spawn, one sent home too.
+        // What it leaves on another load the state file overrides.
+        if first {
+            self.pay_for_ammunition(vehicle_id, reloaded);
+        }
+        let Some(vehicle) = self.world.as_mut().and_then(|w| w.record_mut(vehicle_id)) else { return };
         // The load does what a first spawn does when it is one (`S+69`),
         // and says so in its announcement.
         vehicle.first_spawn = first;
-        let reloaded = vehicle.streamed.saved.is_some();
         if let Some(physics) = &mut self.physics {
             physics.add(vehicle);
         }
@@ -314,13 +363,10 @@ impl Sessions {
             if reloaded { ", as it was let go" } else if first { " as spawned" } else { "" }
         );
         // To every peer but the host: event 43, then event 98 with the
-        // money (`sub_1404E45B0` 0x1404E6457 ..): the addons' when the
-        // server runs any (UNVERIFIED without them: the port keeps no
-        // money of its own, and nothing is sent).
+        // money (`sub_1404E45B0` 0x1404E6457 ..; `sub_140538AF0` of
+        // v1.15.33), which the load may have paid for ammunition out of.
         self.tell_everyone(&added);
-        if let Some((money, research)) = self.addon_currency() {
-            self.tell_everyone(&Event::SetCurrency { dword_10: money, dword_14: research });
-        }
+        self.tell_everyone(&Event::SetCurrency { dword_10: self.money, dword_14: self.research });
         self.info(text);
         self.addon_event("onVehicleLoad", vec![sw_script::addon::Arg::Int(i64::from(vehicle_id))]);
     }
@@ -333,6 +379,7 @@ impl Sessions {
     /// It stays on the maps. A discarded one (`V+1`) is then despawned
     /// (`onVehicleDespawn`, the record removed).
     fn let_vehicle_go(&mut self, vehicle_id: u32, keep: bool) {
+        self.empty_seats(vehicle_id);
         let Some(world) = &mut self.world else { return };
         let pieces = if keep { self.physics.as_ref().map(|p| p.saved_pieces(vehicle_id)).unwrap_or_default() } else { Vec::new() };
         let Some(vehicle) = world.let_go(vehicle_id) else { return };

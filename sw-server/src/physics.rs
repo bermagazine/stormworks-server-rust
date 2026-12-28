@@ -2116,6 +2116,14 @@ impl Physics {
         self.space.cast_ray_past([x, top, z], [0.0, -1.0, 0.0], 100.0, &all).map(|hit| top - hit.distance)
     }
 
+    /// A ghost sphere of the vehicle's first body with its middle at `at`,
+    /// as a wheel's is made.
+    #[cfg(test)]
+    pub(crate) fn put_ghost(&mut self, vehicle: u32, at: [f64; 3], radius: f64) -> bool {
+        let Some(id) = self.bodies.iter().find(|b| b.vehicle == vehicle).and_then(|b| b.pieces.first()).map(|p| p.id) else { return false };
+        self.space.add_ghost(id, radius, at, &[id]).is_some()
+    }
+
     /// For tests: flat ground, a square of `half` metres around `centre`
     /// at the height `y`.
     #[cfg(test)]

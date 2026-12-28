@@ -700,6 +700,50 @@ mod tests {
         std::fs::remove_dir_all(&rom).unwrap();
     }
 
+    /// The ghost sphere a wheel keeps round its ball carries its vehicle's
+    /// owner record: between an advanced radar and a plate 40 m ahead, the
+    /// radar's own or the plate's hides nothing, another vehicle's does.
+    #[test]
+    fn a_wheels_ghost_hides_only_what_is_behind_another_vehicle() {
+        let rom = floored("radar-ghost", 10.0);
+        let mut catalog = signal_catalog();
+        let radar = "<c d=\"radar_advanced\"><o r=\"1,0,0,0,1,0,0,0,1\" m_fov_x=\"0.25\" m_fov_y=\"0.25\" m_sweep_mode=\"0\"><vp y=\"1\"/></o></c>";
+        let mut seen = Vec::new();
+        for owner in [None, Some(1), Some(2), Some(3)] {
+            let mut physics = Physics::new(Some(rom.clone()), vec![(0, 0, "data/tiles/yard.xml".to_owned())]);
+            let mut vehicles = vec![
+                vehicle(&mut catalog, 1, [0.0, 20.0, 0.0], true, radar),
+                vehicle(&mut catalog, 2, [0.0, 10.5, 40.0], false, ""),
+                vehicle(&mut catalog, 3, [40.0, 20.0, 0.0], true, ""),
+            ];
+            vehicles[0].logic.as_mut().unwrap().set_infinite_batteries(true);
+            for v in &mut vehicles {
+                assert!(physics.add(v));
+            }
+            let r = vehicles[0].logic.as_ref().unwrap().signals().iter().find_map(|s| if let Signal::Radar(r) = s { Some(*r) } else { None }).expect("a radar");
+            vehicles[0].logic.as_mut().unwrap().values_mut().0[r.active as usize] = true;
+            for tick in 1..=60 {
+                physics.tick_logic(&mut vehicles, tick);
+                physics.step(&mut vehicles, tick);
+            }
+            // Half way to the plate, where only the ghost can be in the way.
+            let at = vehicles[1].transform.pos;
+            let middle = [at[0] / 2.0, (20.25 + at[1]) / 2.0, at[2] / 2.0];
+            if let Some(owner) = owner {
+                assert!(physics.put_ghost(owner, middle, 1.0));
+            }
+            let mut found = 0;
+            for tick in 61..=120 {
+                physics.tick_logic(&mut vehicles, tick);
+                physics.step(&mut vehicles, tick);
+                found += usize::from(vehicles[0].logic.as_ref().unwrap().composite(r.data).bools & 1 != 0);
+            }
+            seen.push(found > 0);
+        }
+        assert_eq!(seen, [true, true, true, false], "no ghost, the radar's own, the target's, another vehicle's");
+        std::fs::remove_dir_all(&rom).unwrap();
+    }
+
     /// A cloud of chaff 25 m ahead of an advanced radar, between it and a
     /// plate 40 m ahead: the radar takes the cloud first (it scores 1e7
     /// against the plate's mass) and the plate second, and only the plate

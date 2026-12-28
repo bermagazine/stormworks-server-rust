@@ -28,13 +28,13 @@
 //!   the area's number and the document, and event 85
 //!   `teleport_player(sender, place, false)` to everybody, the sender too.
 //!
-//! Not ported: the check that a vehicle is held (`sub_1403D7040`: a part
-//! with a rope at `+328`/`+336` behind its vtable +80, or one whose vtable
-//! +152 object has a count at `+184 -> +120`; which classes those are was
-//! not read), the ropes, the money paid back (the server keeps money only
-//! through addons, whose figure event 98 carries) and the host's own
-//! keypad and popups (`a1+163`, `+171`, `+172`). The document given back is
-//! the one the client spawned the vehicle from, as the workbench port does.
+//! Held (`sub_1403D7040`): somebody sits in a seat of it (vtable +80 is a
+//! seat's, `+328` / `+336` who) or is on one of its ladders (vtable +152,
+//! `+184 -> +120`; not ported, see `Sessions::group_held`).
+//!
+//! Not ported: the ropes and the host's own keypad and popups (`a1+163`,
+//! `+171`, `+172`). The document given back is the one the client spawned
+//! the vehicle from, as the workbench port does.
 
 use super::*;
 
@@ -51,6 +51,12 @@ impl Sessions {
             return;
         }
         let refused = |why: &str| format!("{label} asked to edit vehicle {id}: {why}");
+        // The original looks at the vehicle here and at its whole group
+        // below; nothing is answered either way.
+        let group = self.world.as_ref().map_or_else(Vec::new, |world| world.group_of(id));
+        if self.group_held(&group) {
+            return self.info(refused("somebody sits in it"));
+        }
         let Some(world) = &self.world else { return };
         let Some(vehicle) = world.spawned().iter().find(|v| v.id == id) else {
             // A client asks again until it is answered: one taken already
@@ -68,7 +74,6 @@ impl Sessions {
         let bounds = vehicle.definition.voxel_bounds();
         let record_at = vehicle.transform.pos;
         let mut packed = from.packed.clone();
-        let group = world.group_of(id);
         let Some((bench_size, bench_at, bench_beside, bench_number)) = self
             .tiles
             .as_mut()
@@ -122,11 +127,7 @@ impl Sessions {
         let Some(beside) = bench_beside else {
             return self.info(format!("{label}: workbench {bench_number} has no workbench interactable: the editor is not opened"));
         };
-        let currency = if refund == 0 {
-            self.addon_currency().map(|(money, research)| Event::SetCurrency { dword_10: money, dword_14: research })
-        } else {
-            Some(self.set_currency(i64::from(self.money.wrapping_add(refund)), None))
-        };
+        let currency = self.set_currency(i64::from(self.money.wrapping_add(refund)), None);
         let [x, y, z] = beside;
         self.info(format!("{label} is put beside workbench {bench_number} at ({x:.2}, {y:.2}, {z:.2})"));
         let teleport: Vec<u8> = [&sender.to_le_bytes()[..], &beside.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), &[0]].concat();
@@ -136,9 +137,7 @@ impl Sessions {
             bytes.copy_from_slice(&v.to_le_bytes());
         }
         for p in self.peers.iter_mut().filter(|p| p.state == PeerState::Loaded && p.update_at.is_some()) {
-            if let Some(currency) = &currency {
-                send_event(p, currency, &mut self.log);
-            }
+            send_event(p, &currency, &mut self.log);
             if p.peer_id == sender {
                 p.queue.push(Message::UseWorkbench(UseWorkbench { peer_id: sender, position, zone_id: bench_number, vehicle: packed.clone() }));
             }

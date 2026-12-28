@@ -563,7 +563,7 @@ fn every_event_round_trips_and_keeps_its_type_id() {
         }),
         Event::SetUnlockedResearch { ids: vec![3, 17, 42] },
         Event::AddHudNotification { title: b"Warning".to_vec(), text: b"Low fuel".to_vec(), kind: 7 },
-        Event::AddLocalResearch { dword_10: 1, dword_14: 2, name: b"diesel_engine".to_vec(), dword_28: 4 },
+        Event::AddLocalResearch { kind: 1, id: 2, name: b"diesel_engine".to_vec(), ticks: 4 },
         Event::SetInventory {
             items: vec![
                 InventoryItem { name: b"01_block".to_vec(), flag: true },

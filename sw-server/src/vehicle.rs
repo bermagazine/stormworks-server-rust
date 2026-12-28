@@ -38,6 +38,7 @@ use sw_core::definition::Catalog;
 use sw_core::drive::{BodyFrame, Surroundings};
 use sw_core::hull::Hull;
 use sw_core::item::Item;
+use sw_core::logic::weapon::Ammunition;
 use sw_core::logic::Logic;
 use sw_proto::pack::pack;
 use sw_proto::world::{AddVehicle, BodyPhysics, PartPhysics, RigidBody, RopeLink, RopeNode, VehiclePhysics};
@@ -1544,7 +1545,12 @@ impl Vehicle {
             vehicle_id: self.id,
             // See the module's description.
             is_first_spawn: true,
-            player_created: true,
+            // Not `V+209`: all a client's load does with it is to pay for
+            // the first fill of the ammunition out of its own copy of the
+            // money (`sub_14041CB20` of v1.15.33, with both flags). The
+            // original never sends the two together: the server's load has
+            // cleared `is_first_spawn` by then, and has paid.
+            player_created: false,
             definition: self.definition.client_packed.as_ref().unwrap_or(&self.definition.packed).clone(),
             bins: Vec::new(),
             state: self.state.as_ref().map_or_else(Vec::new, |s| s.block.clone()),
@@ -1672,6 +1678,41 @@ impl Vehicle {
             let block = self.state.as_mut().map(|state| state.block.as_mut_slice());
             logic.drive_mut().fluids.initialize_air(block, None);
         }
+    }
+
+    /// The rounds its weapons are filled with, paid out of `money` (see
+    /// [`sw_core::logic::weapon::Weapons::pay_for_fill`], and `pay_for_refill`
+    /// for one with a state file); the money left.
+    pub fn pay_for_ammunition(&mut self, money: i32, charge: bool, state_file: bool) -> i32 {
+        let (Some(logic), Some(state)) = (self.logic.as_mut(), self.state.as_mut()) else { return money };
+        if !logic.has_weapons() {
+            return money;
+        }
+        logic.read_weapon_state(&state.places, &state.block);
+        let weapons = logic.weapons_mut();
+        let left = if state_file { weapons.pay_for_refill(money, charge) } else { weapons.pay_for_fill(money, charge) };
+        logic.write_weapon_state(&state.places, &mut state.block);
+        left
+    }
+
+    /// The rounds of its weapons, from its state block (its logic has them
+    /// only once it has ticked).
+    pub fn ammunition(&self) -> Vec<Ammunition> {
+        let (Some(logic), Some(state)) = (self.logic.as_ref(), self.state.as_ref()) else { return Vec::new() };
+        logic.ammunition(&state.places, &state.block)
+    }
+
+    /// Puts the rounds back as [`Vehicle::ammunition`] had them; how many
+    /// weapons are no longer there.
+    pub fn set_ammunition(&mut self, kept: &[Ammunition]) -> usize {
+        let (Some(logic), Some(state)) = (self.logic.as_mut(), self.state.as_mut()) else { return kept.len() };
+        if kept.is_empty() {
+            return 0;
+        }
+        logic.read_weapon_state(&state.places, &state.block);
+        let lost = kept.iter().filter(|a| !logic.weapons_mut().set_ammunition(a)).count();
+        logic.write_weapon_state(&state.places, &mut state.block);
+        lost
     }
 
     /// What a workbench return gives the tile's warehouse (`sub_1405FD1D0`,
@@ -2514,7 +2555,7 @@ pub(crate) mod tests {
         // 2. What it is made of; the client is to set it up itself.
         let data = v.data();
         assert_eq!(unpack(&data.definition).as_deref(), Some(SMALL.as_bytes()));
-        assert!(data.is_first_spawn && data.player_created && data.bins.is_empty() && data.state.is_empty());
+        assert!(data.is_first_spawn && !data.player_created && data.bins.is_empty() && data.state.is_empty());
         // 3. Its state: unchanged, its body where the vehicle is, at rest.
         let [Event::SetInitialVehicleState { vehicle_id: 9, delta }, Event::SyncVehiclePhysics { vehicle_id: 9, data }, Event::SetVehicleBodyMotionState { vehicle_id: 9, due_tick: 105, bodies }] =
             v.state(100)

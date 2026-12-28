@@ -134,8 +134,10 @@ impl Space {
     /// A ghost sphere of `radius` with its middle at `centre`, in the
     /// collision group and mask of a class-4 wheel's ([`WHEEL_BALL_GROUPS`]),
     /// told to ignore the bodies `ignore` (`sub_1402B7DB0`: the wheel's
-    /// ball and the vehicle's body). It goes when `owner` goes. `None`
-    /// under rapier.
+    /// ball and the vehicle's body). The last of `ignore` is the vehicle's
+    /// body: the ghost has its owner record (v1.15.33 `sub_14030C610`,
+    /// `ghost+192 = body+192`), by which a radar's ray passes it. It goes
+    /// when `owner` goes. `None` under rapier.
     pub fn add_ghost(&mut self, owner: BodyId, radius: f64, centre: [f64; 3], ignore: &[BodyId]) -> Option<Ghost> {
         if self.bullet.is_none() || !(radius > 0.0) {
             return None;

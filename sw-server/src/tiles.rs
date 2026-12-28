@@ -164,6 +164,20 @@ pub enum Told {
     Peer(u16, Event),
 }
 
+/// A fluid trade marker of a tile that was activated (`tile+128`, entries
+/// of 56 bytes, `sub_1404CF020` case 14 of v1.15.33).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FluidTrade {
+    pub tile: (i32, i32),
+    pub marker: sw_core::tile_scene::FluidMarker,
+    /// The vehicle it trades with (`+24`), 0 for none yet.
+    pub vehicle: u32,
+    /// Whether the tile is active.
+    pub active: bool,
+    /// The tile was activated since it was last looked for a vehicle.
+    pub look: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Tiles {
     rom: Option<PathBuf>,
@@ -199,6 +213,9 @@ pub struct Tiles {
     /// `sub_140479D90`), so the physics reads ahead the ground of those
     /// ([`Tiles::take_ground_changes`]).
     ground_changes: Vec<((i32, i32), bool)>,
+    /// The markers that trade fluid, of every tile activated so far; empty
+    /// with the game's own tiles.
+    pub trades: Vec<FluidTrade>,
     /// What there is to say in the server's log: (is a warning, text).
     notes: Vec<(bool, String)>,
 }
@@ -505,6 +522,7 @@ impl Tiles {
                 // with the task and ticks no more.
                 let rec = &mut self.worlds[w].records[r];
                 rec.stage = Stage::Saving;
+                self.trades.iter_mut().filter(|t| t.tile == (x, y)).for_each(|t| t.active = false);
                 let state = match &rec.scene {
                     Some(scene) => {
                         let state = scene.state();
@@ -563,6 +581,12 @@ impl Tiles {
         let moved = scene.take_moved();
         if !moved.is_empty() {
             self.moved.entry((x, y)).or_default().extend(moved);
+        }
+        if self.trades.iter().any(|t| t.tile == (x, y)) {
+            self.trades.iter_mut().filter(|t| t.tile == (x, y)).for_each(|t| (t.active, t.look) = (true, true));
+        } else {
+            let markers = scene.fluid_markers();
+            self.trades.extend(markers.into_iter().map(|marker| FluidTrade { tile: (x, y), marker, vehicle: 0, active: true, look: true }));
         }
         let open = scene.doors.iter().filter(|d| d.pos_index == 1).count();
         self.notes.push((

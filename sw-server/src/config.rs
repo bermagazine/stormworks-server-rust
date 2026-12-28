@@ -285,6 +285,11 @@ fn write_paths(out: &mut String, list: &str, paths: &[String]) {
     let _ = writeln!(out, "\t</{list}>");
 }
 
+/// The money of a new career (0x1406B54F3..): a billion at most, as unsigned.
+pub(crate) fn starting_money(starting_currency: i32) -> u32 {
+    (starting_currency as u32).min(1_000_000_000)
+}
+
 impl ServerConfig {
     /// Parses a config document. Missing attributes keep their defaults;
     /// present but malformed ones are an error rather than a silent default.
@@ -374,7 +379,7 @@ impl ServerConfig {
             player_damage: self.player_damage,
             npc_damage: self.npc_damage,
             sharks: self.sharks || self.aggressive_animals,
-            starting_currency: (self.starting_currency as u32).min(1_000_000_000),
+            starting_currency: starting_money(self.starting_currency),
             fast_travel: self.fast_travel,
             teleport_vehicle: self.teleport_vehicle,
             rogue_mode: false,

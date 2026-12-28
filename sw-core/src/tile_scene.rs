@@ -341,6 +341,18 @@ impl Object {
     }
 }
 
+/// `marker_type` of a marker that trades fluid.
+const MARKER_FLUID: u32 = 14;
+
+/// A place where a tile trades fluid ([`TileScene::fluid_markers`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FluidMarker {
+    pub at: [f64; 3],
+    pub fluid: u32,
+    /// Whether the players sell there (the fluid goes, money comes).
+    pub sell: bool,
+}
+
 /// `interact_type` of the interactable that opens a workbench.
 const INTERACT_WORKBENCH: u32 = 2;
 
@@ -1049,6 +1061,18 @@ impl TileScene {
     pub fn edit_area_named(&self, name: &[u8]) -> Option<(Matrix, [f32; 3])> {
         let area = self.objects.iter().find(|o| o.list == List::EditAreas && o.id.as_bytes() == name)?;
         Some((area.world, area.size()))
+    }
+
+    /// The places where the tile trades fluid for money: its markers of
+    /// `marker_type` 14 (`sub_14021E1E0`, `sub_1404CF020` case 14 of
+    /// v1.15.33) - where, `fluid_type` (1, diesel, when not said) and
+    /// `fluid_is_sell`. No tile of the game has one; a mod's may.
+    pub fn fluid_markers(&self) -> Vec<FluidMarker> {
+        let markers = self.list(List::TileMarkers).iter().map(|&k| &self.objects[k]);
+        markers
+            .filter(|o| o.whole("marker_type", 0) == MARKER_FLUID)
+            .map(|o| FluidMarker { at: [o.world[12], o.world[13], o.world[14]], fluid: o.whole("fluid_type", 1), sell: o.truth("fluid_is_sell") })
+            .collect()
     }
 
     /// The edit area of a number (`+288`, the zone id `use_workbench`
@@ -1808,6 +1832,22 @@ mod tests {
         assert_eq!(winter.objects[xmas].number, 2);
         assert_eq!(winter.state_len, out.state_len + 80);
         assert_eq!(halloween.state_len, out.state_len);
+    }
+
+    /// Markers of type 14 trade fluid (`sub_14021E1E0` of v1.15.33): diesel
+    /// (1) bought unless the marker says otherwise. No other marker does.
+    #[test]
+    fn a_tiles_fluid_trade_markers_are_read_with_their_place() {
+        assert_eq!(TileScene::parse(TILE_TEXT, 0, 0).unwrap().fluid_markers(), []);
+        let more = "<markers id=\"a\" marker_type=\"14\"/>\
+          <markers id=\"b\" marker_type=\"14\" fluid_type=\"2\" fluid_is_sell=\"true\"><transform 30=\"7\" 31=\"1.5\" 32=\"-4\"/></markers></tile_markers>";
+        let scene = TileScene::parse(&TILE_TEXT.replace("</tile_markers>", more), 2, 0).unwrap();
+        let markers = scene.fluid_markers();
+        assert_eq!(markers.len(), 2);
+        assert_eq!((markers[0].fluid, markers[0].sell), (1, false));
+        assert_eq!((markers[1].fluid, markers[1].sell), (2, true));
+        assert_eq!([0, 1, 2].map(|i| markers[1].at[i] - markers[0].at[i]), [7.0, 1.5, -4.0]);
+        assert_eq!(markers[0].at[0], 2000.0);
     }
 
     #[test]

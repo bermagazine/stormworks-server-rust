@@ -90,7 +90,10 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
     /// configuration; see [`Sessions::set_game`]. After the world is set.
     pub fn set_game(&mut self, rom: Option<&std::path::Path>) {
         let day_minutes = (self.config.day_length as u32).clamp(1, 60);
-        self.sessions.menu_locked = self.config.settings_menu_lock;
+        // The world's menu switches, the configuration's or a save's.
+        let settings = self.sessions.world().and_then(|w| w.settings());
+        self.sessions.menu_locked = settings.as_ref().map_or(self.config.settings_menu_lock, |s| s.host_lock);
+        self.sessions.no_respawning = !settings.as_ref().map_or(self.config.respawning, |s| s.respawning);
         self.sessions.set_game(rom, self.config.unlock_all_islands, day_minutes);
         let c = &self.config;
         if c.override_time || c.override_weather || c.override_wind {
@@ -420,6 +423,22 @@ mod tests {
         s.take_log().into_iter().map(|e| format!("{} {}", e.level, e.text)).collect()
     }
 
+    /// A menu locked, or respawning turned off, by players holds after a
+    /// restart, whatever the configuration started with.
+    #[test]
+    fn the_menus_lock_and_respawning_are_the_worlds() {
+        for on in [false, true] {
+            let (mut s, _) = server();
+            let mut settings = s.config.game_settings(0);
+            (settings.host_lock, settings.respawning) = (on, on);
+            let mut world = crate::world::tests::sample();
+            world.set_settings(&settings).unwrap();
+            s.set_world(world);
+            s.set_game(None);
+            assert_eq!((s.sessions.menu_locked, s.sessions.no_respawning), (on, !on));
+        }
+    }
+
     #[test]
     fn a_client_joins_loads_asks_to_spawn_and_leaves() {
         let (mut s, rec) = server();
@@ -447,7 +466,7 @@ mod tests {
             panic!("got {messages:?}")
         };
         assert_eq!((*tick + 1, first.delta_ms), (first.tick, 0));
-        assert_eq!(first.events.events().unwrap(), [GameEvent::SetCurrency { dword_10: 20000, dword_14: 0 }]);
+        assert_eq!(first.events.events().unwrap(), [GameEvent::SetCurrency { dword_10: 20000, dword_14: 5 }]);
         assert_eq!(players.len(), 1);
 
         let waiting = Requests { items: vec![Request::NotifyWaitingToSpawn], rest: None };
