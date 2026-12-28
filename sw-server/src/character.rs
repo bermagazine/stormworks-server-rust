@@ -12,6 +12,13 @@
 use sw_proto::object::{Body, Item, Object};
 use sw_proto::PoolItem;
 
+/// The items whose use event 40 shows on the character.
+const PARACHUTE: u32 = 4;
+const FLASHLIGHT: u32 = 15;
+/// The items that spray.
+pub const EXTINGUISHER: u32 = 10;
+pub const HOSE: u32 = 16;
+
 /// Slots a character's inventory has on the wire: 1 to 10; slot 10 is the
 /// outfit. The original keeps a slot 0 as well, which is never sent or
 /// saved and which its request handlers take for "no slot"
@@ -69,6 +76,30 @@ pub fn set_active(object: &mut Object, slot: u32) {
             character.inventory.active_item_index = slot as i32;
         }
     }
+}
+
+/// Event 40 `on_use_inventory_equipment` applied (v1.15.33
+/// `sub_14063BB90`): the slot holds the item as its owner says, so that a
+/// fire extinguisher sprays here too; a parachute opens or closes and a
+/// flashlight goes on or off with its item. What it does for the
+/// equipment sensors and a rope in the hand is the session's.
+pub fn use_equipment(object: &mut Object, slot: u32, item: Item) -> bool {
+    if !set_slot(object, slot, item) {
+        return false;
+    }
+    if let Body::Character { character, .. } = &mut object.body {
+        match item.item {
+            PARACHUTE => {
+                if item.is_active && !character.is_parachute_open {
+                    character.parachute_factor = 0.0;
+                }
+                character.is_parachute_open = item.is_active;
+            }
+            FLASHLIGHT => character.is_flashlight = item.is_active,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The items of the outfit kind (type 3 in the game's table, entry +0x30),

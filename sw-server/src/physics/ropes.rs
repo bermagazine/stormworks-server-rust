@@ -1171,6 +1171,13 @@ impl Ropes {
 }
 
 impl super::Physics {
+    /// The vehicle and the hook a hose in a character's hand comes from
+    /// (v1.15.33 `sub_14063F630`: the component of the rope it holds, of a
+    /// subtype 1, 3 or 8).
+    pub(crate) fn hose_of(&self, character: u32) -> Option<(u32, u32)> {
+        self.ropes.hose_of(character)
+    }
+
     /// Request 83 `use_rope_hook` of a player's character (`character`,
     /// its object id), applied as the original's own copy applies event 34
     /// (`sub_1405F3130`, [`held`]): `active` is the item in its hand.

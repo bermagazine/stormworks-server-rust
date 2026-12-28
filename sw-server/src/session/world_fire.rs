@@ -64,8 +64,19 @@ impl Sessions {
     /// The fire manager's tick (`sub_1403FF510`, world step 0x1404F4936),
     /// with what comes before it in the world step: the loaded objects
     /// take their records' lit, magnitude and gone-off (`sub_1404483E0`,
-    /// 0x140448B3E), and a record whose object is gone goes.
+    /// 0x140448B3E), and a record whose object is gone goes; then what
+    /// the drops of what sprays do to them, and the forest's fires as the
+    /// addons know them (v1.15.33 `sub_140547AD0`, in its order).
     pub(super) fn world_fire_step(&mut self) {
+        self.fire_manager_tick();
+        self.hand_drops_step();
+        self.track_forest_fires();
+        self.douse_world_fires();
+        self.douse_trees();
+        self.flares_light();
+    }
+
+    fn fire_manager_tick(&mut self) {
         let fires = &mut self.world_fires;
         fires.fires.retain(|f| f.object < 0 || self.loose.iter().any(|o| o.id == f.object && o.kind() == FIRE));
         for o in self.loose.iter_mut().filter(|o| o.kind() == FIRE) {

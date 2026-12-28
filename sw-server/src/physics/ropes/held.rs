@@ -239,6 +239,15 @@ impl Ropes {
         self.ropes.iter().filter(|r| r.character == Some(character)).map(|r| (r.ends[0].hook().map_or(u32::MAX, |h| h.0), r.length, r.free)).collect()
     }
 
+    /// The vehicle and hook of the rope a character holds, when a hose can
+    /// come from it (the tick of what it holds takes the rope's component
+    /// at `+232`, else at `+288`).
+    pub(in crate::physics) fn hose_of(&self, character: u32) -> Option<(u32, u32)> {
+        let rope = self.ropes.iter().find(|r| r.character == Some(character))?;
+        let end = rope.ends.iter().find(|e| e.hook().is_some())?;
+        matches!(end.subtype(), Some(hook::subtypes::HOSE | hook::subtypes::WINCH | hook::subtypes::HOSE_PULLEY)).then(|| end.hook().map(|(h, _)| (end.vehicle, h))).flatten()
+    }
+
     /// Event 34 applied on the server's copy (`sub_1405F3130`): `character`
     /// (its object id and standing body) uses a rope node of a hook with
     /// `active`, the item in its hand. Returns what its slot gets.

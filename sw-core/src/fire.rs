@@ -493,33 +493,51 @@ impl BodyFire {
         burnt
     }
 
-    /// A burning cell put out (`sub_1403A40B0`): its fires leave the list,
-    /// the cell leaves its record, and the fires of the cells about it
-    /// that were done spreading spread again.
+    /// A burning cell put out (`sub_1403A40B0`, v1.15.33 `sub_1403F79F0`):
+    /// its fires leave the list, the cell leaves its record, and the cells
+    /// about it that were done spreading spread again.
     fn quench(&mut self, record: i32, cell: Cell) {
         let Some(r) = self.record(record) else { return };
-        let near: Vec<u64> = r.iter().filter(|(_, b)| (0..3).all(|i| (b.cell[i] - cell[i]).abs() <= 1)).map(|(k, _)| *k).collect();
-        for key in near {
-            let Some(b) = self.record(record).and_then(|r| r.get(&key)) else { continue };
-            if b.cell == cell {
-                self.live.retain(|l| !(l.record == record && l.key == key));
+        let near: Vec<(u64, bool)> = r.iter().filter(|(_, b)| (0..3).all(|i| (b.cell[i] - cell[i]).abs() <= 1)).map(|(k, b)| (*k, b.cell == cell)).collect();
+        self.put_out_cells(record, &near);
+    }
+
+    /// What a drop of a spray does where it meets the body (v1.15.33
+    /// `sub_1403F85A0`, the end of the vehicles' tick `sub_1404AC420` and
+    /// the world step `sub_140547AD0`): in every compartment, then outside,
+    /// the burning cells within 8 of `cell` along each axis go out, and
+    /// those at 9 spread again.
+    pub fn put_out_near(&mut self, cell: Cell) {
+        for record in (0..self.compartments.len() as i32).chain([-1]) {
+            let Some(r) = self.record(record).filter(|r| !r.is_empty()) else { continue };
+            let within = |b: &Burning, reach: i32| (0..3).all(|i| (b.cell[i] - cell[i]).abs() <= reach);
+            let near: Vec<(u64, bool)> = r.iter().filter(|(_, b)| within(b, 9)).map(|(k, b)| (*k, within(b, 8))).collect();
+            self.put_out_cells(record, &near);
+        }
+    }
+
+    /// Of cells of a record, in the octree's order: those marked go out;
+    /// each other one none of whose fires is on the list has its first put
+    /// back there (the original asks for every fire of the cell whether
+    /// one of the cell's is on the list, and the first then is).
+    fn put_out_cells(&mut self, record: i32, cells: &[(u64, bool)]) {
+        let out = |key: u64| cells.binary_search_by_key(&key, |(k, _)| *k).is_ok_and(|i| cells[i].1);
+        self.live.retain(|l| l.record != record || !out(l.key));
+        for &(key, goes) in cells {
+            if goes {
                 if let Some(r) = self.record_mut(record) {
                     r.remove(&key);
                 }
                 continue;
             }
-            let kinds: Vec<u8> = b.fires.iter().map(|f| f.kind).collect();
-            for kind in kinds {
-                let live = Live { record, key, kind };
-                if self.live.contains(&live) {
-                    continue;
-                }
-                self.live.push(live);
-                if let Some(fire) = self.fire_mut(live) {
-                    fire.active = true;
-                    fire.age = 0;
-                }
+            if self.live.iter().any(|l| l.record == record && l.key == key) {
+                continue;
             }
+            let Some(fire) = self.record_mut(record).and_then(|r| r.get_mut(&key)).and_then(|b| b.fires.first_mut()) else { continue };
+            fire.active = true;
+            fire.age = 0;
+            let kind = fire.kind;
+            self.live.push(Live { record, key, kind });
         }
     }
 

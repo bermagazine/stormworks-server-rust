@@ -178,6 +178,17 @@ impl Logic {
         }
     }
 
+    /// A drop of a spray met the body at `at` (its grid, metres; v1.15.33
+    /// `sub_1403F85A0`): what burns within 8 cells of it goes out. The
+    /// body's next tick finds nothing left and asks for event 152.
+    pub fn put_out_near(&mut self, body: u32, at: [f32; 3]) {
+        if let Some(fire) = self.fires.bodies.get_mut(body as usize) {
+            if !fire.is_quiet() {
+                fire.put_out_near(crate::damage::voxel(at));
+            }
+        }
+    }
+
     /// Every body's fire put out (a workbench, a teleport).
     pub fn extinguish_all(&mut self) {
         for fire in &mut self.fires.bodies {

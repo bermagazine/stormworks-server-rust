@@ -96,6 +96,7 @@ mod damage;
 mod disasters;
 mod doors;
 mod fish;
+mod forest;
 mod handles;
 mod items;
 mod commands;
@@ -105,6 +106,7 @@ mod minerals;
 mod nature;
 mod research;
 mod rods;
+mod spraying;
 mod workbench;
 mod players;
 mod respawn;
@@ -597,6 +599,11 @@ pub struct Sessions {
     /// The fire manager of the scene (`scene+761416`,
     /// `sw_core::world_fire`, `session::world_fire`).
     world_fires: sw_core::world_fire::WorldFires,
+    /// What sprays, and its drops (`sw_core::spray`, `session::spraying`).
+    spraying: spraying::Spraying,
+    /// The trees and their fires (`scene+765632`, `sw_core::forest`,
+    /// `session::forest`).
+    woods: forest::Woods,
     /// Not the original's: the events 52 of collisions told since the last
     /// report, by the pair of vehicles that met (the lower id first), and
     /// the ticks since (`session::damage::report_contacts`).
@@ -735,13 +742,6 @@ fn without_player(character: &Object) -> Object {
         character.char_type = 1;
     }
     kept
-}
-
-/// Event 62 with the trees that are down, once the forest is read and any
-/// is; else what the world began with holds.
-fn trees_now(physics: &crate::physics::Physics) -> Option<PoolItem> {
-    let forest = physics.forest();
-    forest.is_changed().then(|| Event::LoadTreeStates { data: forest.state() }.to_item().ok()).flatten()
 }
 
 /// Event 65 with ropes, nets and sails added to those of its second blob;
@@ -1198,6 +1198,16 @@ impl Sessions {
             save.events.retain(|e| e.type_id != event.type_id);
             save.events.push(event);
         }
+        // The trees that burnt or fell (the original's `tree_state.bin`),
+        // and the forest fires the addons know of. A server without the
+        // game's files hands on what it was given, if any did.
+        if self.woods.forest.is_empty() {
+            let given = world.recorded(62).filter(|body| sw_core::forest::Forest::changed_in(body.get(4..).unwrap_or(&[])));
+            save.events.extend(given.map(|body| PoolItem { type_id: 62, body: body.to_vec() }));
+        } else {
+            save.events.extend(self.trees_now());
+            save.forest_fires = self.woods.tracked.fires().to_vec();
+        }
         save.addon_world = self.addon_world_to_keep(leave_out);
         if let Some(now) = self.begun.as_ref().and_then(|b| b.item(self.clock_went)) {
             save.events.retain(|e| e.type_id != now.type_id);
@@ -1205,9 +1215,6 @@ impl Sessions {
         }
         // The drill rods where their bodies are now.
         if let Some(physics) = self.physics.as_ref() {
-            // The trees that are down, when any is.
-            let began = || world.recorded(62).filter(|body| sw_core::forest::Forest::state_is_changed(body.get(4..).unwrap_or(&[])));
-            save.events.extend(trees_now(physics).or_else(|| began().map(|body| PoolItem { type_id: 62, body: body.to_vec() })));
             save.rods = physics.rod_transforms().into_iter().map(|(_, transform, segments)| crate::save::SavedRod { transform, segments }).collect();
         }
         Some(save)
@@ -1406,6 +1413,7 @@ impl Sessions {
         if let Some(physics) = &mut self.physics {
             physics.sea_step(self.sky.wave_params(), tick);
         }
+        self.forest_step();
         // The explosions' shells (`sub_14049E060`, 0x1404F46E7, after the
         // sea's tick), then the meteors fly on (0x1404F5218..): what a
         // meteor's fall or `spawnExplosion` makes is worked from the next
@@ -1665,8 +1673,12 @@ impl Sessions {
                 self.tell_everyone_item(&PoolItem { type_id: 148, body: vehicle.to_le_bytes().to_vec() });
             }
         }
-        // The fires of the bodies, at the end of each body's tick.
+        // The bodies' drops fly in each body's tick, then its fires; what
+        // the drops met is put out after all bodies (v1.15.33
+        // `sub_1404AC420`).
+        let sprayed = self.spray_step();
         self.fire_step();
+        self.put_out_met(&sprayed);
         // The players' characters: those in the game have bodies, moved
         // toward where their clients last said they are
         // (`physics::characters`, `sub_1405DB6B0`).
@@ -1694,9 +1706,13 @@ impl Sessions {
             physics.keep_movables(&self.loose);
             physics.hold_bombs(&mut self.loose, world.spawned());
             physics.movables_tick();
+            // The trees near the vehicles are solid, the fallen ones lie.
+            physics.keep_trees(&mut self.woods.forest);
         }
         self.flares_step();
         self.hands_step();
+        // What the characters hold (v1.15.33 `sub_14063F630`).
+        self.hand_spray_step();
         self.locators_step();
         // The world's step starts here, the end of the original's scene tick
         // (`physics_overview.md` 1.4 (c)): under Bullet on its own thread,
@@ -1741,6 +1757,7 @@ impl Sessions {
                 }
             }
         }
+        self.trees_stepped();
         self.place_new_ground();
         self.collision_damage();
         // The drills against the world's deposits, after the physics step
@@ -2146,6 +2163,7 @@ impl Sessions {
             self.game_date = GameDate::from_recorded(world.recorded(88));
         }
         self.make_tiles(rom.map(std::path::Path::to_path_buf));
+        self.make_forest(rom);
         self.read_tile_vehicles(rom);
         let tile_files = self.world.as_ref().map_or_else(Vec::new, World::tiles);
         let mut purchasable: sw_core::hash::HashSet<(i32, i32)> = Default::default();
@@ -2232,10 +2250,6 @@ impl Sessions {
         physics.set_sea(world.seed(), self.sky.told());
         physics.board_mut().weather.clone_from(&self.sky.weather);
         let taken = world.spawned_mut().iter_mut().filter_map(|v| physics.add(v).then_some(())).count();
-        // The trees that are down, of the saved or the recorded world.
-        if let Some(Event::LoadTreeStates { data }) = world.recorded(62).and_then(|body| Event::decode_body(62, &mut sw_proto::Reader::new(body))) {
-            physics.set_tree_state(data);
-        }
         // `sub_140547100` hands every record's own transponder to the
         // locators when the world is loaded.
         for v in world.unloaded().iter().filter(|v| v.record.transponder.is_some()) {
@@ -2695,6 +2709,7 @@ impl Sessions {
     /// sent the world with everybody's characters in it, and is announced to
     /// those already playing.
     fn loaded_into_world(&mut self, index: usize) {
+        let trees = self.trees_now();
         let nature = self.nature_now();
         // The character a returning player gets back lets go of what it held,
         // its seat too (`sub_14054E260` -> `sub_1404A56E0`).
@@ -2767,6 +2782,9 @@ impl Sessions {
             self.oil_recorded |= item.type_id == 66;
             world.replace_or_add_recorded(item);
         }
+        if let Some(trees) = trees {
+            world.replace_recorded(trees);
+        }
         // How far the research under way is.
         if let Some(begun) = &self.begun {
             world.set_research(begun.item(self.clock_went));
@@ -2783,10 +2801,6 @@ impl Sessions {
                 if let Some(told) = with_ropes(env, ours) {
                     *env = told;
                 }
-            }
-            // The trees as they stand now.
-            if let (Some(item), Some(now)) = (items.iter_mut().find(|i| i.type_id == 62), self.physics.as_ref().and_then(trees_now)) {
-                *item = now;
             }
             items
         });
@@ -3061,15 +3075,8 @@ impl Sessions {
             Request::Other { type_id: 7, body } => self.collect_loot(index, &body),
             Request::Other { type_id: 70, body } => self.begin_research(index, &body),
             Request::Other { type_id: 19, body } if !self.picks_up(&body) => {}
-            // sync_tree_velocity: event 173 to who asks (`sub_1406EF370`,
-            // case 0x68), nothing when that tree has no body any more.
-            Request::Other { type_id: 104, body } => {
-                let number = body.get(..4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
-                let velocity = number.zip(self.physics.as_ref()).and_then(|(number, physics)| physics.fallen_tree_velocity(number));
-                if let (Some(number), Some(velocity)) = (number, velocity) {
-                    send_event(&mut self.peers[index], &Event::SyncTreeVelocity { number, velocity }, &mut self.log);
-                }
-            }
+            // sync_tree_velocity (`session::forest`).
+            Request::Other { type_id: 104, body } => self.tree_velocity(index, &body),
             // What the original only passes on (see `relay`): keys, ladders,
             // seats, gestures. Everybody in the game gets the event, the
             // sender too.
@@ -6662,80 +6669,6 @@ mod tests {
         assert_eq!(now, blobs);
     }
 
-    /// A tree that is down is down for who joins (event 62), in the save
-    /// and after a restart; who asks for its speed (request 104) is told it
-    /// (event 173), nobody else.
-    #[test]
-    fn a_fallen_tree_stays_down() {
-        const TREES: &str = "<p x=\"5\" y=\"20\" z=\"5\" w=\"1\"/><p x=\"9\" y=\"20\" z=\"5\" w=\"0.7\"/>";
-        let (mut s, cfg) = two_in_the_world();
-        let mut standing = sw_core::forest::Forest::default();
-        standing.add_tile(0, 0, TREES);
-        let item = |forest: &sw_core::forest::Forest| Event::LoadTreeStates { data: forest.state() }.to_item().unwrap();
-        crate::world::tests::add_recorded(s.world.as_mut().unwrap(), item(&standing));
-        s.set_physics(None);
-        s.physics.as_mut().unwrap().plant(TREES);
-        let saved = s.world_to_keep(None, &[]).unwrap();
-        assert!(!saved.events.iter().any(|e| e.type_id == 62), "all stand");
-        assert!(s.physics.as_mut().unwrap().fell(0, 1).is_some());
-        let down = item(s.physics.as_ref().unwrap().forest());
-        assert_ne!(down, item(&standing));
-        let out = tick(&mut s, &cfg, 2, 43, &[menu(104, vec![0; 4])]);
-        let told = of_type(&out, 2, 173);
-        assert_eq!((told.len(), told[0].len(), &told[0][..4]), (1, 16, &[0u8; 4][..]));
-        assert!(of_type(&out, 1, 173).is_empty());
-        let out = tick(&mut s, &cfg, 2, 43, &[menu(104, vec![7, 0, 0, 0])]);
-        assert!(of_type(&out, 2, 173).is_empty(), "no such tree");
-        // Who joins.
-        let mut out = tick(&mut s, &cfg, 3, 44, &[named("carol")]);
-        out.extend(tick(&mut s, &cfg, 3, 44, &[Message::SetLoaded]));
-        let given: Vec<PoolItem> = out
-            .iter()
-            .filter(|o| o.peer_id == 3)
-            .flat_map(|o| &o.messages)
-            .filter_map(|m| if let Message::Update(Update { events: Pool::Items(items), .. }) = m { Some(items) } else { None })
-            .flat_map(|items| items.iter().filter(|i| i.type_id == 62).cloned())
-            .collect();
-        assert_eq!(given, [down.clone()]);
-        // A restart.
-        let saved = s.world_to_keep(None, &[]).unwrap();
-        let (read, _) = crate::save::WorldSave::decode(&saved.encode()).unwrap();
-        let mut world = crate::world::tests::sample();
-        read.restore(&mut world, None, None);
-        assert_eq!(world.recorded(62), Some(&down.body[..]));
-        let mut next = Sessions::new();
-        next.set_world(world);
-        next.set_physics(None);
-        assert_eq!(next.world_to_keep(None, &[]).unwrap().events.iter().find(|e| e.type_id == 62), Some(&down), "kept before the forest is read");
-        next.physics.as_mut().unwrap().plant(TREES);
-        assert_eq!(item(next.physics.as_ref().unwrap().forest()), down);
-    }
-
-    /// An addon's explosion among the trees (`sub_1404F2320`): its shell
-    /// fells some of those within 100 m for a magnitude of 10, one in ten a
-    /// tick, and everybody is told each; none farther off.
-    #[test]
-    fn an_explosion_fells_trees_for_everybody() {
-        let trees: String = (0..40).map(|i| format!("<p x=\"{}\" y=\"20\" z=\"5\" w=\"1\"/>", if i < 20 { i } else { 130 + i })).collect();
-        let (mut s, cfg) = two_in_the_world();
-        s.set_physics(None);
-        s.physics.as_mut().unwrap().plant(&trees);
-        s.spawn_explosion([0.0, 20.0, 5.0], 10.0);
-        let mut told = [Vec::new(), Vec::new()];
-        for _ in 0..60 {
-            let out = tick(&mut s, &cfg, 2, 43, &[]);
-            for (told, peer) in told.iter_mut().zip([1, 2]) {
-                told.extend(of_type(&out, peer, 63));
-            }
-        }
-        let forest = s.physics.as_ref().unwrap().forest();
-        let down: Vec<usize> = (0..40).filter(|&t| forest.cells[0].is_down(t)).collect();
-        // It ends at 200 m: half of it never gets to those at 150 m.
-        assert!(!down.is_empty() && down.iter().all(|t| *t < 20), "{down:?}");
-        assert_eq!(told[0].len(), down.len());
-        assert_eq!(told[0], told[1]);
-    }
-
     /// Each body's wind is of the weather as the tick found it: sampled
     /// first in the world step, before the weather's tick and the
     /// tornadoes' moves (`sub_1404F34E0` -> `sub_1403CBAE0`), at the body.
@@ -6836,6 +6769,653 @@ mod tests {
         assert_eq!((special.x, special.z, special.maximum), (500.0, 500.0, 1.0));
         assert!(special.magnitude >= 0.5);
         assert_eq!(s.world().unwrap().recorded(110).map(|b| f32_at(b, 20)), Some(1.0));
+    }
+
+    /// Request 81 `on_use_inventory_equipment` as a client sends it: the
+    /// slot, the item (switched on or off), three floats.
+    fn uses(slot: u32, item: u32, on: bool) -> Message {
+        let mut body = [slot, item, 0, 5].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        body.push(u8::from(on));
+        body.extend([255; 4]);
+        body.extend([0; 5]);
+        body.extend([0; 12]);
+        request(2, vec![Request::Other { type_id: 81, body }])
+    }
+
+    fn bob(s: &mut Sessions) -> &mut Object {
+        s.peers.iter_mut().find(|p| p.peer_id == 2).unwrap().character.as_mut().unwrap()
+    }
+
+    /// Bob looks this far up (radians, less than 0 down) along +z.
+    fn looks(s: &mut Sessions, up: f32) {
+        if let Body::Character { character, .. } = &mut bob(s).body {
+            character.orientation = [0.0, -up];
+        }
+    }
+
+    /// A fire extinguisher in a player's hand (request 81, v1.15.33
+    /// `sub_14063BB90`, `sub_14063F630`): its drops take 0.06 each from a
+    /// fire of the world they come near, everybody is told each tick it
+    /// loses (event 84), and it goes out; one that nobody sprays burns on
+    /// and nothing is told. Switched off, its drops fly out and are gone.
+    #[test]
+    fn a_fire_extinguisher_puts_out_a_fire_of_the_world() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let id = bob(&mut s).id as u32;
+        looks(&mut s, 0.0);
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let stand = s.physics.as_ref().unwrap().character_position(id).unwrap();
+        let fire = s.spawn_fire(sw_proto::object::translation([stand[0], stand[1] + 1.0, stand[2] + 4.0]), 1.0, 0.7, true, false, 0, 0.5, 1.0).unwrap();
+        let mut told = Vec::new();
+        for _ in 0..100 {
+            s.host_teleport(2, stand);
+            told.extend(of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 84));
+        }
+        let before = s.world_fires.of_object(fire).unwrap().clone();
+        assert!(before.lit && before.magnitude > 0.7, "{before:?}");
+        assert!(told.is_empty() && !s.spraying.hands.moves());
+        tick(&mut s, &cfg, 2, 43, &[uses(1, crate::character::EXTINGUISHER, true)]);
+        assert!(crate::character::slot(bob(&mut s), 1).unwrap().is_active);
+        let mut ticks = 0;
+        let mut others = Vec::new();
+        while s.world_fires.of_object(fire).unwrap().lit {
+            s.host_teleport(2, stand);
+            let out = tick(&mut s, &cfg, 2, 43, &[]);
+            told.extend(of_type(&out, 1, 84));
+            others.extend(of_type(&out, 2, 84));
+            ticks += 1;
+            assert!(ticks < 300, "{:?}", s.world_fires.of_object(fire));
+        }
+        assert_eq!(told, others);
+        let read = |b: &Vec<u8>| (u32::from_le_bytes(b[..4].try_into().unwrap()), f32::from_le_bytes(b[4..8].try_into().unwrap()), b[8], b.len());
+        let told: Vec<_> = told.iter().map(read).collect();
+        assert!(told.len() > 5 && told.windows(2).all(|w| w[1].1 < w[0].1), "{told:?}");
+        assert!(told[..told.len() - 1].iter().all(|t| (t.0, t.2, t.3) == (fire as u32, 1, 9)));
+        assert_eq!(*told.last().unwrap(), (fire as u32, 0.0, 0, 9));
+        // Who joins later is given it out.
+        tick(&mut s, &cfg, 2, 43, &[]);
+        assert!(!s.loose.iter().find(|o| o.id == fire).unwrap().is_fire_lit);
+        tick(&mut s, &cfg, 2, 43, &[uses(1, crate::character::EXTINGUISHER, false)]);
+        for _ in 0..310 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert!(!s.spraying.hands.moves());
+        assert_eq!(s.counters.unhandled_requests, 0);
+    }
+
+    /// The same on a vehicle: where a drop meets it, what burns within 8
+    /// cells goes out (v1.15.33 `sub_1403F85A0`), and the body, now
+    /// without fire, is told to everybody (event 152). Not sprayed, it
+    /// burns on.
+    #[test]
+    fn a_fire_extinguisher_puts_out_a_burning_vehicle() {
+        use sw_proto::damage::VehicleDamage;
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = (0..9).map(|i| ("01_block", 0, "", [i % 3, 0, i / 3], "")).collect();
+        let text = built(&parts, &[]).replacen("<vehicle>", "<vehicle is_static=\"true\">", 1);
+        let definition = Definition::parse(&text, Some(&mut driving())).unwrap();
+        s.spawn_vehicle("plate", definition, Transform { pos: [0.0, 50.0, 0.0], ..Transform::default() }).unwrap();
+        s.stream_now();
+        let cells = |s: &Sessions| s.world().unwrap().spawned()[0].logic.as_ref().unwrap().fires().body(0).map_or(0, |f| f.count());
+        s.begin_tick((s.network_tick() as u64 + 1) * 16, 16);
+        s.damage_vehicle(VehicleDamage { vehicle_id: s.world().unwrap().spawned()[0].id, body: 0, position: [0.0; 3], amount: 1.0, radius: 0.0, ignite: true, effects: false });
+        s.end_tick();
+        assert!(cells(&s) > 0);
+        // Two metres over it and two before it, looking down at it: the
+        // throw goes half a radian above the look.
+        let stand = [0.4, 52.0, -1.75];
+        looks(&mut s, -std::f32::consts::FRAC_PI_4 - 0.5);
+        let mut told = Vec::new();
+        for _ in 0..60 {
+            s.host_teleport(2, stand);
+            told.extend(of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 152));
+        }
+        assert!(cells(&s) > 0 && told.is_empty());
+        tick(&mut s, &cfg, 2, 43, &[uses(1, crate::character::EXTINGUISHER, true)]);
+        for _ in 0..60 {
+            s.host_teleport(2, stand);
+            told.extend(of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 152));
+        }
+        assert_eq!((cells(&s), told.len()), (0, 1));
+    }
+
+    /// A full `fluid_tank_small` right under a fluid nozzle and under a
+    /// fluid cannon, each before a fire of size 1 and magnitude 0.7, as run
+    /// on the original server v1.15.33 (2026-12-28): the events 84 of each
+    /// fire, by the ticks since its first and the magnitudes.
+    #[test]
+    fn nozzles_and_cannons_put_out_fires_as_the_original_does() {
+        let Ok(rom) = std::env::var("SW_GAME_ROM") else {
+            eprintln!("SW_GAME_ROM is not set: nothing checked");
+            return;
+        };
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let mut catalog = Catalog::new(std::path::Path::new(&rom).join("data/definitions"));
+        let stand = [100.0, 60.0, 100.0];
+        s.host_teleport(2, stand);
+        let mut fires = Vec::new();
+        for (spray, x, z, turn) in [("water_nozzle", 14.0, 5.0, std::f64::consts::FRAC_PI_3), ("watercannon", 24.0, 6.0, 0.0)] {
+            let at = [stand[0] + x, stand[1] + 1.0, stand[2] + z];
+            fires.push(s.spawn_fire(sw_proto::object::translation(at), 1.0, 0.7, true, false, 0, 0.5, 1.0).unwrap());
+            let text = built(&[("fluid_tank_small", 0, "", [0, 0, 0], ""), (spray, 0, "", [0, 1, 0], "")], &[]).replacen("<vehicle>", "<vehicle is_static=\"true\">", 1);
+            let definition = Definition::parse(&text, Some(&mut catalog)).unwrap();
+            let rot = [(turn / 2.0).sin() as f32, 0.0, 0.0, (turn / 2.0).cos() as f32];
+            s.spawn_vehicle(spray, definition, Transform { pos: [stand[0] + x, stand[1] + 1.0, stand[2]], rot, ..Transform::default() }).unwrap();
+        }
+        s.stream_now();
+        let mut told: Vec<Vec<(u32, f32, u8)>> = vec![Vec::new(); 2];
+        for _ in 0..400 {
+            s.host_teleport(2, stand);
+            for body in of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 84) {
+                let id = i32::from_le_bytes(body[..4].try_into().unwrap());
+                let k = fires.iter().position(|f| *f == id).unwrap();
+                told[k].push((s.network_tick(), f32::from_le_bytes(body[4..8].try_into().unwrap()), body[8]));
+            }
+        }
+        let original: [[(u32, f32); 11]; 2] = [
+            [(0, 0.6406), (3, 0.5809), (6, 0.5212), (9, 0.4615), (12, 0.4018), (15, 0.3421), (18, 0.2824), (22, 0.2228), (25, 0.1631), (31, 0.1025), (43, 0.0413)],
+            [(0, 0.6407), (3, 0.581), (6, 0.5213), (9, 0.4616), (12, 0.4019), (15, 0.3422), (18, 0.2825), (21, 0.2228), (25, 0.1632), (31, 0.1026), (45, 0.0412)],
+        ];
+        for (told, original) in told.iter().zip(original) {
+            assert_eq!(told.iter().map(|t| t.0 - told[0].0).collect::<Vec<_>>(), original.map(|t| t.0));
+            assert!(told.iter().zip(original).all(|(t, o)| (t.1 - o.1).abs() < 2e-4 && t.2 == 1), "{told:?}");
+        }
+        // The cannon's first drop came a tick after the nozzle's.
+        assert_eq!(told[1][0].0 - told[0][0].0, 1);
+    }
+
+    /// A fire extinguisher at a character's feet's place looking along +z,
+    /// a fire 4 m before it and one 2 m beside it, as run on the original
+    /// server v1.15.33 (2026-12-28): the drop at the mouth takes from the
+    /// near one every tick; the far one loses what one drop takes every 14
+    /// ticks, and its last five ten-thousandths die down by themselves,
+    /// which the addons are not told.
+    #[test]
+    fn a_fire_extinguisher_takes_as_long_as_the_originals() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let id = bob(&mut s).id as u32;
+        looks(&mut s, 0.0);
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let stand = s.physics.as_ref().unwrap().character_position(id).unwrap();
+        let fires = [[-2.0, 0.0], [0.0, 4.0]].map(|[x, z]| s.spawn_fire(sw_proto::object::translation([stand[0] + x, stand[1] + 1.371, stand[2] + z]), 1.0, 0.7, true, false, 0, 0.5, 1.0).unwrap());
+        // As grown as they were there when it was switched on.
+        while s.world_fires.of_object(fires[0]).is_none_or(|f| f.magnitude < 0.7114) {
+            s.host_teleport(2, stand);
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        let mut told: [Vec<(u32, f32, u8)>; 2] = Default::default();
+        for n in 0..250 {
+            s.host_teleport(2, stand);
+            let said = if n == 0 { vec![uses(1, crate::character::EXTINGUISHER, true)] } else { Vec::new() };
+            for body in of_type(&tick(&mut s, &cfg, 2, 43, &said), 1, 84) {
+                let id = i32::from_le_bytes(body[..4].try_into().unwrap());
+                let k = fires.iter().position(|f| *f == id).unwrap();
+                told[k].push((s.network_tick(), f32::from_le_bytes(body[4..8].try_into().unwrap()), body[8]));
+            }
+        }
+        let first = told[0][0].0;
+        let near = [0.6517, 0.5918, 0.5319, 0.472, 0.4121, 0.3522, 0.2923, 0.2324, 0.1725, 0.1124, 0.0523, 0.0];
+        let far = [0.6535, 0.5949, 0.5363, 0.4777, 0.4191, 0.3605, 0.3019, 0.2433, 0.1847, 0.1233, 0.0619, 0.0005, 0.0];
+        let near: Vec<(u32, f32)> = near.iter().enumerate().map(|(i, m)| (i as u32, *m)).collect();
+        let far: Vec<(u32, f32)> = far.iter().enumerate().map(|(i, m)| (18 + if i < 12 { 14 * i as u32 } else { 160 }, *m)).collect();
+        for (told, original) in told.iter().zip([near, far]) {
+            assert_eq!(told.iter().map(|t| t.0 - first).collect::<Vec<_>>(), original.iter().map(|t| t.0).collect::<Vec<_>>());
+            assert!(told.iter().zip(&original).all(|(t, o)| (t.1 - o.1).abs() < 3e-4), "{told:?}");
+            assert!(told.iter().rev().skip(1).all(|t| t.2 == 1) && told.last().unwrap().2 == 0);
+        }
+    }
+
+    /// Request 83 (`UseHook`): takes a hose from the hook `y` cells up.
+    fn takes_hose(vehicle: u32, y: u32) -> Message {
+        let mut body: Vec<u8> = [vehicle, 0, 0, y, 0, 1, crate::character::HOSE, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        body.push(0);
+        body.extend([255; 4]);
+        body.extend([0; 5]);
+        body.push(1);
+        body.extend([0u32, 1, 0].iter().flat_map(|v| v.to_le_bytes()));
+        request(2, vec![Request::Other { type_id: 83, body }])
+    }
+
+    /// A hose let out by who stands in a closed compartment fills it, as run
+    /// on the original server v1.15.33 (2026-12-28, `sub_1404962A0`): a room
+    /// of blocks around the player, a full `fluid_tank_small` under a
+    /// `rope_hook_fluid` on its roof. What its liquid meter said, tick by
+    /// tick, then once filled every tick; it still sprays from the origin.
+    #[test]
+    fn a_hose_fills_the_room_its_holder_stands_in_as_the_original_does() {
+        let Ok(rom) = std::env::var("SW_GAME_ROM") else {
+            eprintln!("SW_GAME_ROM is not set: nothing checked");
+            return;
+        };
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let mut catalog = Catalog::new(std::path::Path::new(&rom).join("data/definitions"));
+        let mut parts = vec![("fluid_tank_small", 0, "", [0, 13, 0], ""), ("rope_hook_fluid", 0, "", [0, 14, 0], ""), ("water_measure", 0, "", [3, -4, 3], "")];
+        for x in -7..=7i32 {
+            for y in -5..=12i32 {
+                for z in -7..=7i32 {
+                    if x.abs() == 7 || z.abs() == 7 || y == -5 || y == 12 {
+                        parts.push(("01_block", 0, "", [x, y, z], ""));
+                    }
+                }
+            }
+        }
+        let text = built(&parts, &[]).replacen("<vehicle>", "<vehicle is_static=\"true\">", 1);
+        let definition = Definition::parse(&text, Some(&mut catalog)).unwrap();
+        let stand = [-56.565, 24.946, -0.52];
+        s.host_teleport(2, stand);
+        s.spawn_vehicle("room", definition, Transform { pos: stand, ..Transform::default() }).unwrap();
+        s.stream_now();
+        let vehicle = s.world().unwrap().spawned()[0].id;
+        fn fluids(s: &mut Sessions) -> &mut sw_core::fluid::net::Fluids {
+            &mut s.world.as_mut().unwrap().spawned_mut()[0].logic.as_mut().unwrap().drive_mut().fluids
+        }
+        crate::character::set_active(bob(&mut s), 1);
+        tick(&mut s, &cfg, 2, 43, &[uses(1, crate::character::HOSE, false)]);
+        tick(&mut s, &cfg, 2, 43, &[takes_hose(vehicle, 14)]);
+        let id = bob(&mut s).id as u32;
+        assert!(s.physics.as_ref().unwrap().hose_of(id).is_some());
+        for _ in 0..1500 {
+            assert!(fluids(&mut s).set_tank_level(0, 0, 10.0, 0));
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert_eq!(fluids(&mut s).compartments.len(), 1);
+        let liquid = |s: &mut Sessions| fluids(s).compartments[0].v.liquid() * 10.0;
+        assert_eq!(liquid(&mut s), 0.0);
+        let item = sw_proto::object::Item { item: crate::character::HOSE, uses: 1, is_active: true, ..sw_proto::object::Item::EMPTY };
+        crate::character::set_slot(bob(&mut s), 1, item);
+        let mut room = Vec::new();
+        for _ in 0..30 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+            room.push(liquid(&mut s));
+        }
+        let original = [
+            6.6181, 13.2362, 19.8543, 26.4723, 33.0904, 38.9857, 43.8319, 47.8749, 51.2718, 54.1356, 56.5537, 58.5969, 60.324, 61.7841, 63.0186, 64.0624, 64.945, 65.6912, 66.3221, 66.8556, 67.3067, 67.6881,
+            68.0106, 68.2832, 68.5138, 68.7087,
+        ];
+        let from = room.iter().position(|r| *r > 0.0).unwrap();
+        for (port, original) in room[from..].iter().zip(original) {
+            assert!((port - original).abs() < 0.05, "{port} {original} {room:?}");
+        }
+        // Filled each tick: 312.4924 of its litres in 60.
+        let mut last = 0.0;
+        for n in 0..240 {
+            if n == 180 {
+                last = liquid(&mut s);
+            }
+            assert!(fluids(&mut s).set_tank_level(0, 0, 10.0, 0));
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        let more = liquid(&mut s) - last;
+        assert!((more - 312.4924).abs() < 0.5, "{more}");
+        assert!(s.spraying.hands.places().all(|at| at[0].abs() < 1e-6), "from the origin");
+    }
+
+    /// A hose in the hand sprays on the server from the origin of the
+    /// world along +z, wherever its holder stands (`session::spraying`), as
+    /// run on the original server v1.15.33 (2026-12-28): a full
+    /// `fluid_tank_small` under a `rope_hook_fluid`, the hose taken from it
+    /// and switched on. How the tank empties, tick by tick, and the events
+    /// 84 of two fires near the world's origin; one beside the player
+    /// burns on.
+    #[test]
+    fn a_hose_empties_its_tank_and_sprays_from_the_origin_as_the_original_does() {
+        let Ok(rom) = std::env::var("SW_GAME_ROM") else {
+            eprintln!("SW_GAME_ROM is not set: nothing checked");
+            return;
+        };
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let mut catalog = Catalog::new(std::path::Path::new(&rom).join("data/definitions"));
+        let text = built(&[("fluid_tank_small", 0, "", [0, 0, 0], ""), ("rope_hook_fluid", 0, "", [0, 1, 0], "")], &[]).replacen("<vehicle>", "<vehicle is_static=\"true\">", 1);
+        let definition = Definition::parse(&text, Some(&mut catalog)).unwrap();
+        s.spawn_vehicle("hook", definition, Transform { pos: [-10.0, 25.0, 0.0], ..Transform::default() }).unwrap();
+        s.stream_now();
+        let vehicle = s.world().unwrap().spawned()[0].id;
+        fn fluids(s: &mut Sessions) -> &mut sw_core::fluid::net::Fluids {
+            &mut s.world.as_mut().unwrap().spawned_mut()[0].logic.as_mut().unwrap().drive_mut().fluids
+        }
+        let stand = [-11.0, 25.0, 0.0];
+        let fires = [[0.0, 1.5, 4.0], [0.0, 1.5, 40.0], [-11.0, 26.0, 4.0]].map(|at| s.spawn_fire(sw_proto::object::translation(at), 1.0, 0.7, true, false, 0, 0.5, 1.0).unwrap());
+        s.host_teleport(2, stand);
+        crate::character::set_active(bob(&mut s), 1);
+        tick(&mut s, &cfg, 2, 43, &[uses(1, crate::character::HOSE, false)]);
+        tick(&mut s, &cfg, 2, 43, &[takes_hose(vehicle, 1)]);
+        let id = bob(&mut s).id as u32;
+        assert!(s.physics.as_ref().unwrap().hose_of(id).is_some());
+        // As long as there, for the tank and the fires to be as they were.
+        for _ in 0..1500 {
+            assert!(fluids(&mut s).set_tank_level(0, 0, 10.0, 0));
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert!(!s.spraying.hands.moves(), "it is off");
+        assert!(s.physics.as_ref().unwrap().hose_of(id).is_some());
+        // On, as request 76 or the addons' `setCharacterItem` says it.
+        let item = sw_proto::object::Item { item: crate::character::HOSE, uses: 1, is_active: true, ..sw_proto::object::Item::EMPTY };
+        crate::character::set_slot(bob(&mut s), 1, item);
+        let mut tank = Vec::new();
+        let mut told: [Vec<(u32, f32)>; 3] = Default::default();
+        for _ in 0..60 {
+            for body in of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 84) {
+                let id = i32::from_le_bytes(body[..4].try_into().unwrap());
+                let k = fires.iter().position(|f| *f == id).unwrap();
+                told[k].push((s.network_tick(), f32::from_le_bytes(body[4..8].try_into().unwrap())));
+            }
+            tank.push((s.network_tick(), fluids(&mut s).tank(0, 0).unwrap().0.total * 10.0));
+        }
+        // `getVehicleTank`'s numbers.
+        let original = [
+            31.479, 28.491, 25.53482, 22.59475, 19.66272, 16.8945, 14.43989, 12.3195, 10.50892, 8.97102, 7.66791, 6.56499, 5.63201, 4.84298, 4.17575, 3.61156, 3.13452, 2.73116, 2.3901, 2.10173, 1.85791,
+            1.65176, 1.47745, 1.33008, 1.20548, 1.10013, 1.01106,
+        ];
+        let from = tank.iter().position(|(_, t)| *t < 31.0).unwrap() - 1;
+        for ((_, port), original) in tank[from..].iter().zip(original) {
+            assert!((port - original).abs() < 0.02, "{port} {original}");
+        }
+        let first = told[0][0].0;
+        let original = [(0, 0.78732), (2, 0.72752), (4, 0.66772), (6, 0.60792), (8, 0.54812), (10, 0.48832), (12, 0.42852), (14, 0.36872), (16, 0.30892), (19, 0.24922), (22, 0.18952), (32, 0.12852)];
+        // The last drop is slow, thrown by what little pressure the tank has
+        // left over the air outside, which is not quite the same here (the
+        // tank stops at 0.5235, there at 0.5263): it comes at 28. There it
+        // was told at 32, in the first update after that of 28.
+        let ticks: Vec<_> = told[0].iter().map(|t| t.0 - first).collect();
+        assert_eq!(ticks[..11], original.map(|t| t.0)[..11]);
+        assert!(ticks.len() == 12 && (28..=32).contains(&ticks[11]), "{ticks:?}");
+        assert!(told[0].iter().zip(original).all(|(t, o)| (t.1 - o.1).abs() < 3e-3), "{:?}", told[0]);
+        assert_eq!(told[1].iter().map(|t| t.0 - first).collect::<Vec<_>>(), [1, 3]);
+        assert!(told[2].is_empty());
+        tick(&mut s, &cfg, 2, 43, &[uses(1, crate::character::HOSE, false)]);
+        assert!(s.physics.as_ref().unwrap().hose_of(id).is_none());
+    }
+
+    /// A world with trees at `at` on its one tile, read from files as the
+    /// game's.
+    fn plant(s: &mut Sessions, name: &str, at: &[[f64; 3]]) {
+        let dir = std::env::temp_dir().join(format!("sw-forest-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data/tiles")).unwrap();
+        let trees: String = at.iter().map(|[x, y, z]| format!("<T><p x=\"{x}\" y=\"{y}\" z=\"{z}\" w=\"0.9\"/></T>")).collect();
+        std::fs::write(dir.join("data/tiles/island12_instances.xml"), format!("<Trees>{trees}</Trees>")).unwrap();
+        s.make_forest(Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(s.woods.forest.cells().iter().map(|c| c.trees.len()).sum::<usize>(), at.len());
+    }
+
+    /// A burning tree: who plays is told that it caught, an extinguisher's
+    /// drops take 25 off it each and put it out, and event 62 for who
+    /// joins has the trees as they are.
+    #[test]
+    fn a_burning_tree_is_told_and_an_extinguisher_puts_it_out() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let id = bob(&mut s).id as u32;
+        looks(&mut s, 0.0);
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let stand = s.physics.as_ref().unwrap().character_position(id).unwrap();
+        let tree = [stand[0], stand[1], stand[2] + 5.0];
+        plant(&mut s, "out", &[tree]);
+        assert!(s.trees_now().is_none());
+        s.woods.forest.light_at(tree, 1.0);
+        let mut told = Vec::new();
+        // 35 steps of its fire, and a few ticks in which nothing is told.
+        for _ in 0..35 * 30 {
+            s.host_teleport(2, stand);
+            told.extend(of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 63));
+        }
+        let key = s.woods.forest.cells()[0].key;
+        let event = |kind: u32, burns: u8| [&kind.to_le_bytes()[..], &key.0.to_le_bytes(), &key.1.to_le_bytes(), &[0; 8], &[burns, 0]].concat();
+        assert_eq!(told, [event(1, 1)]);
+        assert_eq!(s.woods.forest.cells()[0].state[0], [36, 0]);
+        assert_eq!(s.trees_now().unwrap(), Event::LoadTreeStates { data: s.woods.forest.save() }.to_item().unwrap());
+        told.clear();
+        for n in 0..60 {
+            s.host_teleport(2, stand);
+            let said = if n == 0 { vec![uses(1, crate::character::EXTINGUISHER, true)] } else { Vec::new() };
+            told.extend(of_type(&tick(&mut s, &cfg, 2, 43, &said), 1, 63));
+        }
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told[0][..20], event(3, 0)[..20]);
+        // A step of its fire may fall between.
+        assert!([11, 12].contains(&told[0][20]), "{told:?}");
+        assert_eq!(told[1], event(2, 0));
+        assert!(!s.woods.forest.burns());
+    }
+
+    /// An explosion lights and fells the trees its shell reaches, and
+    /// lights the fires of the world there; more than five burning trees
+    /// are a forest fire.
+    #[test]
+    fn an_explosion_lights_trees_and_fires() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let at = [30.0, 5.0, 100.0];
+        let trees: Vec<[f64; 3]> = (0..100).map(|i| [at[0] + f64::from(i % 10), at[1], at[2] + f64::from(i / 10)]).collect();
+        plant(&mut s, "blast", &trees);
+        let fire = s.spawn_fire(sw_proto::object::translation([at[0], at[1], at[2] - 3.0]), 1.0, 0.0, false, false, 0, 0.5, 1.0).unwrap();
+        for _ in 0..120 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert!(!s.world_fires.of_object(fire).unwrap().lit && !s.woods.forest.burns());
+        s.spawn_explosion(at, 2.0);
+        let mut told = Vec::new();
+        for _ in 0..12 {
+            told.extend(of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 63));
+            // The addons hear of it in the tick it is one.
+            assert_eq!(s.woods.tracked.fires().is_empty(), s.woods.forest.cells()[0].alight.len() <= 5);
+        }
+        assert_eq!(s.woods.tracked.fires().len(), 1);
+        let fire = s.world_fires.of_object(fire).unwrap();
+        assert!(fire.lit && fire.magnitude > 0.39, "{fire:?}");
+        let kinds = |k: u8| told.iter().filter(|b| b[0] == k).count();
+        let cell = &s.woods.forest.cells()[0];
+        assert!(kinds(0) > 0 && kinds(1) > 5, "{} fell, {} burn", kinds(0), kinds(1));
+        assert!(s.woods.forest.felled().len() == kinds(0).min(50) && cell.alight.len() <= kinds(1));
+        assert!(told.iter().filter(|b| b[0] == 1).all(|b| (100..200).contains(&b[20])));
+    }
+
+    /// A vehicle heavy enough fells the tree it falls on: everybody is told
+    /// (event 63), and whose copy fell too is told how fast it goes when he
+    /// asks (request 104, event 173), and nothing of one there is not.
+    #[test]
+    fn a_vehicle_fells_a_tree_and_who_asks_is_told_its_spin() {
+        use sw_core::space::{with_backend, Backend};
+        with_backend(Backend::Bullet, || {
+            let (mut s, cfg) = two_in_the_world();
+            s.set_physics(None);
+            plant(&mut s, "felled", &[[30.0, 50.0, 100.0], [60.0, 50.0, 100.0]]);
+            // A hundred blocks of a tonne, the tree's top at 59.5.
+            let mut catalog = driving();
+            let cell = sw_core::definition::Voxel { position: [0; 3], flags: 1, shape: 0 };
+            catalog.insert("tonne", sw_core::definition::ComponentDefinition { class: 0, mass: 1000.0, voxels: vec![cell], buoyancy: sw_core::definition::Surface::squares([0; 3]), ..Default::default() });
+            let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = (0..100).map(|i| ("tonne", 0, "", [i % 10 - 5, 0, i / 10 - 5], "")).collect();
+            let definition = Definition::parse(&built(&parts, &[]), Some(&mut catalog)).unwrap();
+            s.spawn_vehicle("anvil", definition, Transform { pos: [30.0, 62.0, 100.0], ..Transform::default() }).unwrap();
+            s.stream_now();
+            let ask = |id: u32| request(2, vec![Request::Other { type_id: 104, body: id.to_le_bytes().to_vec() }]);
+            let mut told = Vec::new();
+            for _ in 0..90 {
+                let out = tick(&mut s, &cfg, 2, 43, &[ask(0)]);
+                told.extend(of_type(&out, 1, 63));
+                assert!(told.len() == 1 || of_type(&out, 2, 173).is_empty());
+            }
+            let key = s.woods.forest.cells()[0].key;
+            let fell = [&[0; 4][..], &key.0.to_le_bytes(), &key.1.to_le_bytes(), &[0; 10]].concat();
+            assert_eq!(told, [fell]);
+            let out = tick(&mut s, &cfg, 2, 43, &[ask(0)]);
+            let said = of_type(&out, 2, 173);
+            assert_eq!((said.len(), said[0].len(), &said[0][..4]), (1, 16, &[0; 4][..]));
+            // The spin of the body, not its speed.
+            let spin = s.physics.as_ref().unwrap().trunk_spin(0).unwrap();
+            assert!(spin.iter().any(|v| v.abs() > 0.001), "it topples: {spin:?}");
+            let sent: Vec<u8> = spin.into_iter().flat_map(f32::to_le_bytes).collect();
+            assert_eq!(said[0][4..], sent[..]);
+            assert!(of_type(&out, 1, 173).is_empty(), "the asker alone");
+            assert!(of_type(&tick(&mut s, &cfg, 2, 43, &[ask(1)]), 2, 173).is_empty());
+            assert_eq!(s.counters.unhandled_requests, 0);
+        });
+    }
+
+    /// A tree that is down is down for who joins (event 62), in the save
+    /// and after a restart; while all stand none is kept.
+    #[test]
+    fn a_fallen_tree_stays_down() {
+        const TREES: [[f64; 3]; 2] = [[5.0, 20.0, 5.0], [9.0, 20.0, 5.0]];
+        let (mut s, cfg) = two_in_the_world();
+        plant(&mut s, "down", &TREES);
+        let item = |s: &Sessions| Event::LoadTreeStates { data: s.woods.forest.save() }.to_item().unwrap();
+        let standing = item(&s);
+        crate::world::tests::add_recorded(s.world.as_mut().unwrap(), standing.clone());
+        s.set_physics(None);
+        let kept = |s: &Sessions| s.world_to_keep(None, &[]).unwrap().events.into_iter().find(|e| e.type_id == 62);
+        assert_eq!(kept(&s), None, "all stand");
+        s.woods.forest.hit(0, 1, &mut || 0);
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let down = item(&s);
+        assert_ne!(down, standing);
+        // Who joins.
+        tick(&mut s, &cfg, 3, 44, &[named("carol")]);
+        let out = tick(&mut s, &cfg, 3, 44, &[Message::SetLoaded]);
+        let told = |kind: u32| of_type(&out, 3, kind);
+        assert_eq!((told(62), told(63).len()), (vec![down.body.clone()], 0));
+        // A restart.
+        let saved = s.world_to_keep(None, &[]).unwrap();
+        let (read, _) = crate::save::WorldSave::decode(&saved.encode()).unwrap();
+        let mut world = crate::world::tests::sample();
+        read.restore(&mut world, None, None);
+        assert_eq!(world.recorded(62), Some(&down.body[..]));
+        let mut next = Sessions::new();
+        next.set_world(world);
+        next.set_physics(None);
+        assert_eq!(kept(&next), Some(down.clone()), "kept without the game's files too");
+        plant(&mut next, "down again", &TREES);
+        assert_eq!((item(&next), kept(&next)), (down.clone(), Some(down)));
+    }
+
+    /// The forest's fires come back with the world: the trees as they burn,
+    /// and what the addons were told of, which are not told again. A server
+    /// without the game's files hands both on (v1.15.33 `sub_140531A40`).
+    #[test]
+    fn a_forest_fire_is_kept_with_the_world() {
+        let trees: Vec<[f64; 3]> = (0..8).map(|i| [30.0 + 3.0 * f64::from(i), 5.0, 100.0]).collect();
+        let (mut s, cfg) = two_in_the_world();
+        plant(&mut s, "kept", &trees);
+        for at in &trees {
+            s.woods.forest.light_at(*at, 1.0);
+        }
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let fires = s.woods.tracked.fires().to_vec();
+        assert_eq!(fires.len(), 1);
+        let state = s.woods.forest.save();
+        let file = s.world_to_keep(None, &[]).unwrap().encode();
+        let (saved, bad) = crate::save::WorldSave::decode(&file).unwrap();
+        assert_eq!((bad, &saved.forest_fires), (0, &fires));
+        let again = || {
+            let mut world = crate::world::tests::sample();
+            saved.restore(&mut world, None, None);
+            let mut s = Sessions::new();
+            s.set_world(world);
+            s
+        };
+        let mut s = again();
+        let without = s.world_to_keep(None, &[]).unwrap();
+        assert_eq!(without.forest_fires, fires);
+        assert_eq!(without.events.iter().find(|e| e.type_id == 62), Event::LoadTreeStates { data: state.clone() }.to_item().ok().as_ref());
+        plant(&mut s, "again", &trees);
+        assert_eq!((s.woods.forest.save(), s.woods.tracked.fires()), (state, &fires[..]));
+        assert_eq!(s.woods.tracked.tick(&s.woods.forest), []);
+        assert_eq!(s.world_to_keep(None, &[]).unwrap().encode(), file);
+    }
+
+    /// The trees' fires go by the wind the weather had a tick before their
+    /// step (v1.15.33 `sub_1404BAE70`).
+    #[test]
+    fn the_forests_wind_is_that_of_the_tick_before() {
+        let (mut s, _) = two_in_the_world();
+        plant(&mut s, "wind", &[[30.0, 5.0, 100.0]]);
+        for _ in 0..90 {
+            s.woods.forest.wind = [9.0; 3];
+            s.forest_step();
+            assert_eq!(s.woods.forest.wind != [9.0; 3], s.woods.forest.counter() == 0);
+        }
+    }
+
+    /// A lit flare - state 3, and no smoke - lights the tree nearest to it
+    /// within a metre (v1.15.33 `sub_1404BDAC0`).
+    #[test]
+    fn a_lit_flare_lights_a_tree() {
+        let (mut s, cfg) = two_in_the_world();
+        plant(&mut s, "flare", &[[30.0, 5.0, 100.0], [31.5, 5.0, 100.0]]);
+        s.loose.push(Object::new(900, Body::Other(63), sw_proto::object::translation([30.9, 5.0, 100.0])));
+        let mut lit = |state: u32, smoke: bool| {
+            let flare = s.loose.last_mut().unwrap();
+            (flare.flare_state, flare.flare_smoke) = (state, smoke);
+            of_type(&tick(&mut s, &cfg, 2, 43, &[]), 1, 63).iter().map(|b| (b[0], b[12])).collect::<Vec<_>>()
+        };
+        assert_eq!(lit(2, false), []);
+        assert_eq!(lit(3, true), []);
+        assert_eq!(lit(3, false), [(1, 1)]);
+        // The other is within reach too.
+        assert_eq!(lit(3, false), [(1, 0)]);
+        assert_eq!(lit(3, false), []);
+    }
+
+    /// An extinguisher that is on in the hand of a character nobody plays
+    /// sprays as a player's does (v1.15.33 `sub_140613750`).
+    #[test]
+    fn an_npcs_fire_extinguisher_puts_out_a_fire() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        looks(&mut s, 0.0);
+        let mut npc = bob(&mut s).clone();
+        npc.id = 900;
+        let stand = [npc.transform[12], npc.transform[13], npc.transform[14]];
+        let on = sw_proto::object::Item { item: crate::character::EXTINGUISHER, uses: 1, is_active: true, ..sw_proto::object::Item::EMPTY };
+        crate::character::set_slot(&mut npc, 1, on);
+        s.loose.push(npc);
+        let fire = s.spawn_fire(sw_proto::object::translation([stand[0], stand[1] + 1.0, stand[2] + 4.0]), 1.0, 0.7, true, false, 0, 0.5, 1.0).unwrap();
+        let mut ticks = 0;
+        while s.world_fires.of_object(fire).is_none_or(|f| f.lit) {
+            tick(&mut s, &cfg, 2, 43, &[]);
+            ticks += 1;
+            assert!(ticks < 400, "{:?}", s.world_fires.of_object(fire));
+        }
+        crate::character::set_slot(s.loose.iter_mut().find(|o| o.id == 900).unwrap(), 1, sw_proto::object::Item::EMPTY);
+        for _ in 0..310 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert!(!s.spraying.hands.moves());
+    }
+
+    /// The drops of an oil rig's blowout fly with its body's, through
+    /// everything, and put out a fire in their way; they hang there no
+    /// longer than others when it stops (v1.15.33 `sub_1403B6400`).
+    #[test]
+    fn a_blowout_puts_out_a_fire() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let stand = [100.0, 60.0, 100.0];
+        s.host_teleport(2, stand);
+        let definition = Definition::parse(crate::vehicle::tests::SMALL, None).unwrap();
+        s.spawn_vehicle("rig", definition, Transform { pos: [130.0, 60.0, 100.0], ..Transform::default() }).unwrap();
+        let fire = s.spawn_fire(sw_proto::object::translation([120.0, 60.0, 100.0]), 1.0, 0.7, true, false, 0, 0.5, 1.0).unwrap();
+        s.stream_now();
+        let vehicle = s.world().unwrap().spawned()[0].id;
+        let gush = crate::physics::oil_rig::Gush { vehicle, body: 0, mouth: u32::MAX - 3, at: [120.0, 80.0, 100.0], velocity: [0.0, -2.0, 0.0] };
+        let mut ticks = 0;
+        while s.world_fires.of_object(fire).is_none_or(|f| f.lit) {
+            s.physics.as_mut().unwrap().rigs.gushes.push(gush);
+            tick(&mut s, &cfg, 2, 43, &[]);
+            ticks += 1;
+            assert!(ticks < 300, "{:?}", s.world_fires.of_object(fire));
+        }
+        assert!(s.spraying.bodies[&(vehicle, 0)].moves());
+        for _ in 0..302 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert!(!s.spraying.bodies[&(vehicle, 0)].moves());
     }
 
     /// `server.spawnFire` / `setFireData` / `getFireData` (`sub_1405A4D60`,

@@ -43,6 +43,7 @@ use crate::definition::{Catalog, ComponentDefinition, CLASS_MICROPROCESSOR};
 use crate::drive::power::{Grid, Wiring};
 use crate::drive::{add, cross, dot, limited, scale, BodyFrame, Mount, Push, Surroundings};
 use crate::space::Wake;
+use crate::spray::{Barrel, Sprayed};
 
 /// The class of tanks, ports, valves and the like, and of electric pumps.
 pub const CLASS_FLUID: u32 = 24;
@@ -179,7 +180,8 @@ pub enum Kind {
     /// A nozzle or water cannon (type 2): its pivot and pitch inputs
     /// latch in input_rotation after an electric draw when they change;
     /// fluid can leave through slot 0 but cannot enter it.
-    Nozzle { slot: u32, rotation: [f32; 2], has_pitch: bool, pivot_negative: bool, pitch_positive: bool, mouth: Option<[f32; 3]> },
+    /// What leaves is sprayed ([`crate::spray`]): `barrel` is where from.
+    Nozzle { slot: u32, rotation: [f32; 2], has_pitch: bool, pivot_negative: bool, pitch_positive: bool, mouth: Option<[f32; 3]>, barrel: Option<Barrel> },
     /// Type 11: damped RPS, outside intake, powered deflectors and three
     /// host force events (sub_140302340, case 0xB). Spray and audio
     /// effects remain open.
@@ -302,6 +304,8 @@ pub struct Fluids {
     pub slots: Vec<Slot>,
     pub parts: Vec<Part>,
     pub compartments: Vec<Compartment>,
+    /// Each body's cells in its compartments ([`crate::state::Layout::inside`]).
+    inside: Vec<std::sync::Arc<crate::state::Inside>>,
     /// Where each island's record is in the state; empty when the
     /// layout's islands are not these.
     island_state: Vec<usize>,
@@ -318,6 +322,10 @@ pub struct Fluids {
     /// asked.
     moved: f32,
     asked: bool,
+    /// What the nozzles threw out in the last tick, for the drops.
+    sprayed: Vec<Sprayed>,
+    /// Whether it has nozzles or fluid cannons.
+    nozzles: bool,
     fitted: bool,
     /// First-spawn air and fuel are initialized exactly once, whether the
     /// tile warehouse is applied before or during the first physics add.
@@ -801,6 +809,10 @@ impl Fluids {
                                     let mount = Mount::new(component.position, component.rotation, mirror, centre);
                                     add(mount.position, mount.turn([0.0, 0.5, 0.0]))
                                 }),
+                                barrel: body_centres[b].map(|centre| Barrel {
+                                    mount: Mount::new(component.position, component.rotation, mirror, centre),
+                                    pivot: kind.dynamic_body_position.map(|v| v as f32 * crate::definition::VOXEL),
+                                }),
                             }
                         },
                         WATER_JET => Kind::WaterJet {
@@ -905,6 +917,7 @@ impl Fluids {
         fluids.sums.reserve(count);
         // A first tick, for the tanks' outputs and weight.
         fluids.moved = if fluids.parts.is_empty() { 0.0 } else { 1.0 };
+        fluids.nozzles = fluids.parts.iter().any(|p| matches!(p.kind, Kind::Nozzle { .. }));
         fluids
     }
 
@@ -1004,6 +1017,7 @@ impl Fluids {
             .iter()
             .map(|c| Compartment { body: c.body, v: Volume::empty(c.capacity()), around: Blend::COMPARTMENT, centre: c.centre, low: c.low, high: c.high, walls: c.walls, state: c.at })
             .collect();
+        self.inside.clone_from(&layout.inside);
         self.pushes.reserve(self.compartments.len()
             + self.parts.iter().filter(|p| matches!(p.kind, Kind::Rcs { .. })).count());
         for (body, component, compartment) in &layout.mouths {
@@ -1512,6 +1526,43 @@ impl Fluids {
         moved
     }
 
+    /// The liquid a hose lets out at its end (v1.15.33 `sub_14063F630`,
+    /// `sub_140254750(slot, outside, 0, 1, one way, all)`): out of the
+    /// island of the slot `mine` into `outside`. What went; asked again
+    /// next tick as [`Fluids::exchange`] is.
+    pub fn let_out(&mut self, mine: u32, outside: &mut Volume) -> Option<Volume> {
+        let slot = self.slots.get_mut(mine as usize)?;
+        let island = self.islands.get_mut(slot.island as usize)?;
+        let went = to_volume(slot, island, outside, 0.0, 1.0, true, false, ALL);
+        if slot.request.abs() > AT_REST {
+            self.asked = true;
+        }
+        Some(went)
+    }
+
+    /// The compartment a cell of a body is in (v1.15.33 `sub_1403F3700`),
+    /// as an index into [`Fluids::compartments`].
+    pub fn compartment_at(&self, body: u32, cell: [i32; 3]) -> Option<usize> {
+        let of_body = usize::try_from(self.inside.get(body as usize)?.at(cell)?).ok()?;
+        Some(self.compartments.iter().position(|c| c.body == body)? + of_body)
+    }
+
+    /// The pressure in the island of a slot, 0 without one.
+    pub fn pressure(&self, slot: u32) -> f32 {
+        self.slots.get(slot as usize).and_then(|s| self.islands.get(s.island as usize)).map_or(0.0, Volume::level)
+    }
+
+    /// Whether something here sprays: a nozzle lets its liquid out where
+    /// its body is.
+    pub fn sprays(&self) -> bool {
+        self.nozzles
+    }
+
+    /// What the nozzles threw out since it was last taken.
+    pub fn take_sprayed(&mut self) -> Vec<Sprayed> {
+        std::mem::take(&mut self.sprayed)
+    }
+
     /// Something from outside the parts' ticks changed what is held, by
     /// `amount`: the vehicle's weights are to be worked out again.
     pub(crate) fn stir(&mut self, amount: f32) {
@@ -1528,6 +1579,7 @@ impl Fluids {
         self.moved = 0.0;
         self.asked = false;
         self.pushes.clear();
+        self.sprayed.clear();
         if !self.slots.is_empty() {
             solve(&self.islands, &mut self.slots, &mut self.sums);
         }
@@ -2034,7 +2086,7 @@ impl Fluids {
                     }
                 }
             }
-            Kind::Nozzle { slot, rotation, has_pitch, pivot_negative, pitch_positive, mouth } => {
+            Kind::Nozzle { slot, rotation, has_pitch, pivot_negative, pitch_positive, mouth, barrel } => {
                 // sub_140302340 case 2: first read both axes only with
                 // power and no damage. The second numeric node selects
                 // the -1..1 two-axis mount; the single-axis mount takes
@@ -2099,6 +2151,12 @@ impl Fluids {
                             }
                         };
                         flow += moved(&rec);
+                        // The spray (v1.15.33 `sub_1403561D0`, case 2): any
+                        // liquid that left is thrown out of the mouth.
+                        if let (Some((frame, _)), Some(barrel)) = (place, barrel.as_ref()) {
+                            let liquid = if rec.total > 0.0 { rec.liquid() } else { 0.0 };
+                            self.sprayed.extend(barrel.spray(part.body, part.component, frame, *rotation, *has_pitch, liquid));
+                        }
                     }
                 }
             }

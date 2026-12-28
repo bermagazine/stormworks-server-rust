@@ -45,7 +45,7 @@ pub(crate) mod bombs;
 mod carrying;
 mod characters;
 mod movables;
-pub(crate) use characters::Place as CharacterPlace;
+pub(crate) use characters::{extinguisher, Place as CharacterPlace};
 pub(crate) use movables::{has_movable, read_movable_blob};
 pub(crate) use characters::Live as CharacterLive;
 pub(crate) use characters::SeatAt;
@@ -228,7 +228,7 @@ pub struct Physics {
     /// ([`Physics::tick_batch`]).
     logic_pairs: sw_core::hash::HashMap<(u32, u32), u32>,
     /// The world's drill rods and the oil rigs' grips on them (`oil_rig`).
-    rigs: oil_rig::Rigs,
+    pub(crate) rigs: oil_rig::Rigs,
     /// The world's oil deposits, which the well heads draw from; the
     /// session lends its own for the tick.
     pub oil: sw_core::oil::Oil,
@@ -254,7 +254,7 @@ pub struct Physics {
     characters: characters::Characters,
     /// The host's loose objects' bodies (`movables`).
     movables: movables::Movables,
-    /// The tiles' trees (`trees`).
+    /// The trees in the world (`trees`).
     trees: trees::Trees,
     /// What the characters' hands hold (`carrying`).
     carrying: carrying::Carrying,
@@ -563,7 +563,7 @@ impl Physics {
         let order = self.tile_order.clone();
         self.prepared = std::thread::Builder::new()
             .name("tiles".into())
-            .spawn(move || Prepared { islands: read_islands(&rom, &tiles, &order), rails: read_rails(&rom, &tiles, &order), forest: read_forest(&rom, &tiles, &order) })
+            .spawn(move || Prepared { islands: read_islands(&rom, &tiles, &order), rails: read_rails(&rom, &tiles, &order) })
             .ok();
     }
 
@@ -576,7 +576,6 @@ impl Physics {
                 self.notes.push((false, prepared.islands.1));
             }
             self.rails_ready = Some(prepared.rails);
-            self.trees.set_forest(prepared.forest);
         }
     }
 
@@ -784,6 +783,8 @@ impl Physics {
             self.rigid.extend((0..body.pieces.len()).map(|piece| (at, piece)));
             self.part_bodies.extend(body.parts.bodies());
         }
+        // A fallen tree gives under a wheel as a part's body does.
+        self.part_bodies.extend(self.trees.trunks());
         // Every body of a vehicle carries an owner record with the
         // vehicle's id, its parts' too (`parts::Placed::vehicle_kind_bodies`).
         self.board.owners = self.bodies.iter().flat_map(|b| b.ids.iter().copied().chain(b.parts.bodies()).map(move |id| (id, b.vehicle))).collect();
@@ -1277,8 +1278,9 @@ impl Physics {
             // The original also samples each compartment every tick,
             // including fixed bodies and moving bodies at rest
             // (`sub_1403AE9C0`, before the component loop).
-            // A weapon fires from where its body is, at rest too.
-            let sensed = at.filter(|_| vehicle.circles.is_none() && (logic.senses() || logic.has_weapons() || !logic.drive().fluids.compartments.is_empty()));
+            // A weapon fires from where its body is, at rest too, and a
+            // nozzle sprays from there.
+            let sensed = at.filter(|_| vehicle.circles.is_none() && (logic.senses() || logic.has_weapons() || logic.drive().fluids.sprays() || !logic.drive().fluids.compartments.is_empty()));
             let frames = sensed.map(|at| self.body_frames(at));
             return Some(Plan { at, full: None, frames, stir });
         };
@@ -1771,7 +1773,6 @@ impl Physics {
         // take in what is (`sub_1405E7B70`, after the vehicles' ticks).
         self.tool_pass(vehicles);
         told.extend(self.vacuum_pass(vehicles, tick));
-        self.trees_before_step();
         drop(before);
         {
             let _timed = sw_core::prof::zone(sw_core::prof::Zone::Space);
@@ -1808,7 +1809,6 @@ impl Physics {
             let _timed = sw_core::prof::zone(sw_core::prof::Zone::Space);
             self.space.step_finish();
         }
-        told.extend(self.fell_trees());
         let _after = sw_core::prof::zone(sw_core::prof::Zone::StepAfter);
         self.update_rods();
         let due = tick % MOTION_PERIOD_TICKS == 0;
@@ -2292,20 +2292,26 @@ impl Physics {
     /// Whether the ground around `place` is in the space, put there now
     /// when it is made; else asked for, first in line.
     fn ground_ready(&mut self, place: [f64; 3]) -> bool {
+        let Err(missing) = self.ground_made(place) else { return true };
+        for (x, y) in missing {
+            self.tile_ahead(x, y, true);
+        }
+        false
+    }
+
+    /// The same without asking for it: the tiles that are missing.
+    fn ground_made(&mut self, place: [f64; 3]) -> Result<(), Vec<(i32, i32)>> {
         let tiles: Vec<(i32, i32)> = tiles_near(place[0], TILE_MARGIN).into_iter().flat_map(|x| tiles_near(place[2], TILE_MARGIN).into_iter().map(move |y| (x, y))).collect();
         if tiles.iter().all(|t| self.wanted.contains(t)) {
-            return true;
+            return Ok(());
         }
         let known = self.rom.is_some();
         let missing: Vec<(i32, i32)> = tiles.into_iter().filter(|t| known && !self.wanted.contains(t) && self.tiles.contains_key(t)).collect();
         if missing.iter().all(|t| self.ahead.as_ref().is_some_and(|a| a.has(*t))) {
             self.want_ground(place);
-            return true;
+            return Ok(());
         }
-        for (x, y) in missing {
-            self.tile_ahead(x, y, true);
-        }
-        false
+        Err(missing)
     }
 
     /// How the ground is made for this space ([`ground_ahead::Way`]).
@@ -2381,7 +2387,6 @@ fn tiles_near(v: f64, margin: f64) -> Vec<i32> {
 struct Prepared {
     islands: (Vec<ground::sea_floor::Island>, String),
     rails: (sw_core::rail::Rails, usize),
-    forest: sw_core::forest::Forest,
 }
 
 /// The islands that shape the floor of the sea, looked up in the tiles'
@@ -2411,11 +2416,6 @@ fn read_islands(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, orde
         started.elapsed().as_millis()
     );
     (islands, note)
-}
-
-/// The trees of the world's tiles, in the world's order (`trees`).
-fn read_forest(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, order: &[(i32, i32)]) -> sw_core::forest::Forest {
-    sw_core::forest::Forest::read(rom, order.iter().filter_map(|&(x, y)| Some((x, y, tiles.get(&(x, y))?.as_str()))))
 }
 
 /// The world's rails from its tiles' files, in the world's order, and how

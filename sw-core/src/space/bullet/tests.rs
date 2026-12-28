@@ -5,6 +5,8 @@ use crate::hull::Hull;
 use crate::mass::{BodyMass, Solid};
 use crate::space::{with_backend, Backend, JointSpec, Space, Wake, CONTACT_SLOP, GRAVITY, STEP};
 
+mod trees;
+
 fn crate_of(mass: f32, lo: [i32; 3], hi: [i32; 3]) -> Hull {
     let mut solid = Vec::new();
     for x in lo[0]..=hi[0] {

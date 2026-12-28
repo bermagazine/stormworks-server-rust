@@ -92,6 +92,20 @@ struct Grip {
     hinge_frames: Option<[RodFrame; 2]>,
     kind: u32,
     piece: Option<BodyId>,
+    /// A swivel's own random numbers, for its blowout (`+1984`).
+    seed: u32,
+}
+
+/// What a swivel throws in a tick of its deposit's blowout, for the drops
+/// of its body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gush {
+    pub vehicle: u32,
+    pub body: u32,
+    /// Its stream's mouth, which no component's index is.
+    pub mouth: u32,
+    pub at: [f64; 3],
+    pub velocity: [f32; 3],
 }
 
 /// A request a part puts to the server's own queue (`a23+832`).
@@ -119,6 +133,7 @@ pub struct Rigs {
     /// peer (163 sounds: `sub_140162550(.., 150, at, 5.0, 20.0, 1, 1, 1)`).
     pub told: Vec<Event>,
     pub sounds: Vec<[f64; 3]>,
+    pub gushes: Vec<Gush>,
 }
 
 /// A vehicle's piece as the pass sees it: its body in the physics, its
@@ -217,6 +232,23 @@ fn frame(r: &M3, origin: [f64; 3]) -> RodFrame {
 
 const PI: f32 = 3.1415927;
 const HALF_PI: f32 = 1.5707964;
+
+/// Where a blowout's drop starts and how it is thrown, from the swivel's
+/// frame `m` (v1.15.33 `sub_1403B6400`): within an eighth of a metre of it,
+/// down its y by one to one and a half, a little to the sides, times twice
+/// the pressure.
+fn blowout(m: &[f64; 16], pressure: f32, seed: &mut u32) -> ([f64; 3], [f32; 3]) {
+    let mut draw = |range: f32, less: f32| {
+        *seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+        (*seed >> 16 & 0x7FFF) as f32 / 32767.0 * range - less
+    };
+    let z = draw(0.2, 0.1);
+    let y = -1.0 - draw(0.5, 0.0);
+    let x = draw(0.2, 0.1);
+    let velocity = turn(m, [x, y, z].map(f64::from)).map(|v| pressure * v as f32 * 2.0);
+    let (oz, oy, ox) = (draw(0.25, 0.125), draw(0.25, 0.125), draw(0.25, 0.125));
+    ([0, 1, 2].map(|k| f64::from([ox, oy, oz][k]) + m[12 + k]), velocity)
+}
 
 /// One part, placed: its mount (from the grid's origin) and its piece.
 struct Place {
@@ -398,6 +430,11 @@ impl Physics {
         (std::mem::take(&mut self.rigs.requests), std::mem::take(&mut self.rigs.told), std::mem::take(&mut self.rigs.sounds))
     }
 
+    /// The blowouts of this tick.
+    pub fn take_gushes(&mut self) -> Vec<Gush> {
+        std::mem::take(&mut self.rigs.gushes)
+    }
+
     pub fn rods(&self) -> &[Rod] {
         &self.rigs.rods
     }
@@ -482,7 +519,7 @@ impl Physics {
         self.common(vehicle, holder, kind, &place, at, magnet, up, on, number);
         match kind {
             CONNECTOR => self.connector(vehicle, holder, &place, at, magnet, flags, second),
-            SWIVEL => self.swivel(vehicle, holder),
+            SWIVEL => self.swivel(vehicle, holder, &place, body),
             DRIVER => self.driver_hold(vehicle, holder),
             WELL_HEAD => self.well_head(vehicle, holder, &place, at, on),
             _ => {}
@@ -911,8 +948,9 @@ impl Physics {
     /// same rod (the rod's `+96` / `+104`) its fluids go into and out of the
     /// well head's first volume ([`sw_core::logic::misc::Parts::tick_oil_fluids`],
     /// for a well head of the same vehicle), and past 97 % of what its
-    /// deposit held at most the deposit blows out through it, one a tick.
-    fn swivel(&mut self, vehicle: &mut Vehicle, holder: Holder) {
+    /// deposit held at most the deposit blows out through it, one a tick,
+    /// in drops thrown down its y (v1.15.33 `sub_1403B6400`).
+    fn swivel(&mut self, vehicle: &mut Vehicle, holder: Holder, place: &Place, body: u32) {
         let partner = self.rigs.grips[&holder].rod.and_then(|r| self.rigs.rod(r)).and_then(|rod| match rod.holders {
             [Some(a), Some(b)] if a == holder => Some(b),
             [Some(a), Some(b)] if b == holder => Some(a),
@@ -920,8 +958,12 @@ impl Physics {
         });
         let head = partner.filter(|h| self.rigs.grips.get(h).is_some_and(|g| g.kind == WELL_HEAD));
         if let Some(d) = head.and_then(|h| self.rigs.grips.get(&h)).and_then(|g| g.deposit) {
-            if self.oil.pressure(d) > 0.1 {
+            let pressure = self.oil.pressure(d);
+            if pressure > 0.1 {
                 self.oil.blow(d);
+                let seed = &mut self.rigs.grips.entry(holder).or_default().seed;
+                let (at, velocity) = blowout(&place.frame(), pressure, seed);
+                self.rigs.gushes.push(Gush { vehicle: holder.vehicle, body, mouth: u32::MAX - holder.part, at, velocity });
             }
         }
         let same = head.filter(|h| h.vehicle == holder.vehicle).map(|h| h.part);
@@ -1568,6 +1610,40 @@ mod tests {
         assert!((rig.volumes[0].vol[8] + rig.volumes[0].vol[9] - 50.0).abs() < 1e-3 && rig.volumes[0].vol[9] > 0.0, "{rig:?}");
         let oil = rig.volumes[1].vol[5];
         assert!(oil > 0.0 && (physics.oil.deposits[0].oil + oil - 1000.0).abs() < 1e-2, "{oil} {:?}", physics.oil.deposits);
+    }
+
+    /// A swivel over a well head with its deposit above 97 % of the most:
+    /// each tick one of oil goes and a drop is thrown down its y, by its own
+    /// random numbers (v1.15.33 `sub_1403B6400`); below that none is.
+    #[test]
+    fn a_full_deposit_blows_out_through_the_swivel() {
+        let Some(mut v) = vehicle(&[("oil_rig_drill_storage", 0, 0, 0)], [0.0, 20.0, 0.0], true) else { return };
+        let mut physics = Physics::new(None, Vec::new());
+        physics.add_rod(9, &IDENTITY, 1, [0.0; 3]);
+        let [swivel, head] = [7, 8].map(|part| Holder { vehicle: 5, part });
+        physics.rigs.rods[0].holders = [Some(swivel), Some(head)];
+        physics.rigs.grips.insert(swivel, Grip { rod: Some(9), kind: SWIVEL, ..Grip::default() });
+        physics.rigs.grips.insert(head, Grip { rod: Some(9), kind: WELL_HEAD, deposit: Some(0), ..Grip::default() });
+        physics.oil.deposits.push(sw_core::oil::Deposit { position: [0.0; 3], radius: 30.0, oil: 1000.0, oil_max: 1000.0 });
+        let mut m = IDENTITY;
+        m[12..15].copy_from_slice(&[10.0, 30.0, -5.0]);
+        let piece = Piece { id: physics.rigs.rods[0].body, m, com: [0.0; 3] };
+        let place = Place { mount: Mount::new([0; 3], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3]), piece };
+        physics.swivel(&mut v, swivel, &place, 2);
+        assert_eq!(physics.oil.deposits[0].oil, 999.0);
+        let gushes = physics.take_gushes();
+        assert_eq!(gushes.iter().map(|g| (g.vehicle, g.body, g.mouth)).collect::<Vec<_>>(), [(5, 2, u32::MAX - 7)]);
+        // The first six of `rand()` from 0: 38, 7719, 21238, 2437, 8855, 11797.
+        let r = [38.0f32, 7719.0, 21238.0, 2437.0, 8855.0, 11797.0].map(|v| v / 32767.0);
+        let velocity = [(r[2] * 0.2 - 0.1) * 2.0, (-1.0 - r[1] * 0.5) * 2.0, (r[0] * 0.2 - 0.1) * 2.0];
+        let at = [r[5], r[4], r[3]].map(|v| f64::from(v * 0.25 - 0.125));
+        for k in 0..3 {
+            assert!((gushes[0].velocity[k] - velocity[k]).abs() < 1e-6, "{gushes:?} {velocity:?}");
+            assert!((gushes[0].at[k] - m[12 + k] - at[k]).abs() < 1e-6, "{gushes:?} {at:?}");
+        }
+        physics.oil.deposits[0].oil = 972.0;
+        physics.swivel(&mut v, swivel, &place, 2);
+        assert_eq!((physics.oil.deposits[0].oil, physics.take_gushes().len()), (972.0, 0));
     }
 
     #[test]

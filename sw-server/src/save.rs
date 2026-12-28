@@ -28,6 +28,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sw_core::definition::Catalog;
+use sw_core::forest::ForestFire;
 use sw_core::item::Item;
 use sw_core::logic::weapon::Ammunition;
 use sw_core::logic::{ButtonState, Logic};
@@ -275,16 +276,20 @@ const WORLD_EXT_V5_MAGIC: u32 = 0x5357_4635; // "SWF5", as SWF4 with the addons'
 /// research (122), active research (125), component inventory (128), and
 /// custom menu settings (135).
 pub const KEPT_EVENTS: [u32; 11] = [65, 87, 88, 89, 90, 93, 98, 122, 125, 128, 135];
-/// And event 62, which trees are down: only once any is
-/// (`Sessions::world_to_keep`; the original's `tree_state.bin`).
-const TREE_STATE_EVENT: u32 = 62;
 const MENU_EVENT: u32 = 135;
+/// The state of the trees, kept once any burnt or fell
+/// (`Sessions::world_to_keep`; the original's `tree_state.bin`).
+const TREES_EVENT: u32 = 62;
 /// The event of the oil on the sea (half a megabyte): kept only when a
 /// world has or had some.
 pub const OIL_SPILL_EVENT: u32 = 66;
 /// The menu settings' number in the file: what it was up to v1.15.27, so
 /// that saves made then still read.
 const MENU_EVENT_IN_FILE: u32 = 136;
+/// Not an event: the entry among them that has the forest fires the addons
+/// know of ([`WorldSave::forest_fires`]); a server that does not know it
+/// passes it over.
+const FOREST_FIRES_IN_FILE: u32 = 0x5357_0001;
 
 /// More than this many of anything is not a file of ours.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -333,6 +338,10 @@ pub struct WorldSave {
     /// The components researched by name that event 128 does not list
     /// ([`World::researched`]).
     pub researched: Vec<String>,
+    /// The forest fires the addons were told of and that still burn (the
+    /// original's `missions_global/tracked_fires`, v1.15.33
+    /// `sub_140531A40`). Written among the events.
+    pub forest_fires: Vec<ForestFire>,
 }
 
 /// The addons' part of the world that the original's `scene.xml` keeps
@@ -463,6 +472,7 @@ impl WorldSave {
             day_length: None,
             addon_world: None,
             researched: world.researched().to_vec(),
+            forest_fires: world.forest_fires().to_vec(),
         }
     }
 
@@ -471,10 +481,21 @@ impl WorldSave {
         let mut b = Out::default();
         b.u32(self.time_of_day);
         b.u8(u8::from(self.time_stands));
-        b.u32(self.events.len() as u32);
+        b.u32(self.events.len() as u32 + u32::from(!self.forest_fires.is_empty()));
         for e in &self.events {
             b.u32(if e.type_id == MENU_EVENT { MENU_EVENT_IN_FILE } else { e.type_id });
             b.bytes(&e.body);
+        }
+        if !self.forest_fires.is_empty() {
+            let mut fires = Out::default();
+            for ((x, z), at, id) in &self.forest_fires {
+                fires.i32(*x);
+                fires.i32(*z);
+                at.iter().for_each(|v| fires.f64(*v));
+                fires.u32(*id);
+            }
+            b.u32(FOREST_FIRES_IN_FILE);
+            b.bytes(&fires.0);
         }
         b.option(self.config_menu.as_ref(), |b, menu| b.bytes(menu));
         b.u32(self.owned.len() as u32);
@@ -578,10 +599,17 @@ impl WorldSave {
         let mut r = In(body);
         let time_of_day = r.u32()?;
         let time_stands = r.u8()? != 0;
-        let mut events = Vec::new();
+        let (mut events, mut forest_fires) = (Vec::new(), Vec::new());
         for _ in 0..r.count()? {
             let type_id = match r.u32()? {
                 MENU_EVENT_IN_FILE => MENU_EVENT,
+                FOREST_FIRES_IN_FILE => {
+                    let mut fires = In(r.bytes()?);
+                    while !fires.0.is_empty() {
+                        forest_fires.push(((fires.i32()?, fires.i32()?), [fires.f64()?, fires.f64()?, fires.f64()?], fires.u32()?));
+                    }
+                    continue;
+                }
                 other => other,
             };
             events.push(PoolItem { type_id, body: r.bytes()?.to_vec() });
@@ -713,7 +741,7 @@ impl WorldSave {
                 value.copy_from_slice(&most.to_le_bytes());
             }
         }
-        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched, addon_world }, bad))
+        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched, addon_world, forest_fires }, bad))
     }
 
     /// Puts what was kept into a world just made, or set up from a
@@ -727,7 +755,7 @@ impl WorldSave {
         // One that is done by now is not begun again.
         world.set_research(self.events.iter().find(|e| e.type_id == 125).cloned());
         for event in &self.events {
-            if !KEPT_EVENTS.contains(&event.type_id) && ![OIL_SPILL_EVENT, TREE_STATE_EVENT].contains(&event.type_id) || event.type_id == 125 {
+            if !KEPT_EVENTS.contains(&event.type_id) && ![TREES_EVENT, OIL_SPILL_EVENT].contains(&event.type_id) || event.type_id == 125 {
                 continue;
             }
             if event.type_id == MENU_EVENT && self.config_menu.as_deref() != menu_now {
@@ -744,6 +772,7 @@ impl WorldSave {
             }
         }
         world.set_researched(self.researched.clone());
+        world.set_forest_fires(self.forest_fires.clone());
         world.replace_recorded(PoolItem { type_id: 87, body: self.time_of_day.to_le_bytes().to_vec() });
         // The world's settings are the configuration's by now (`main`).
         if let Some((config, game)) = self.day_length {
@@ -1805,6 +1834,7 @@ mod tests {
             day_length: None,
             addon_world: None,
             researched: Vec::new(),
+            forest_fires: Vec::new(),
         };
         let encoded = empty.encode();
         let body_start = WORLD_MAGIC.len() + 4;

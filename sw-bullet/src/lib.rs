@@ -86,6 +86,13 @@ mod ffi {
 
     extern "C" {
         pub fn swb_hard_contacts(w: *const SwWorld, out: *mut SwHard, capacity: c_int) -> c_int;
+        pub fn swb_trees_leans(w: *mut SwWorld, rows: *const f64);
+        pub fn swb_trees_add(w: *mut SwWorld, cell: u32, x: c_int, z: c_int, trees: *const f64, count: c_int);
+        pub fn swb_trees_free(w: *mut SwWorld, cell: u32);
+        pub fn swb_tree_remove(w: *mut SwWorld, tree: u64);
+        pub fn swb_tree_place(w: *const SwWorld, tree: u64, centre: *mut f64) -> c_int;
+        pub fn swb_trees_bodies(w: *const SwWorld) -> c_int;
+        pub fn swb_trees_felled(w: *const SwWorld, out: *mut u64, capacity: c_int) -> c_int;
         pub fn swb_world_new(rate: c_int) -> *mut SwWorld;
         pub fn swb_world_free(w: *mut SwWorld);
         pub fn swb_world_set_rate(w: *mut SwWorld, rate: c_int);
@@ -156,6 +163,7 @@ mod ffi {
         pub fn swb_body_mass(b: *const SwBody, out: *mut f64);
         pub fn swb_body_ignore(w: *mut SwWorld, a: *mut SwBody, b: *mut SwBody, ignore: c_int);
         pub fn swb_body_aabb(b: *const SwBody, skip: c_int, out: *mut f64) -> c_int;
+        pub fn swb_body_wide_aabb(b: *const SwBody, out: *mut f64);
         pub fn swb_body_child(b: *const SwBody, index: c_int, pose: *mut f64, kind: *mut c_int, tag: *mut c_int) -> c_int;
 
         pub fn swb_hinge(w: *mut SwWorld, a: *mut SwBody, b: *mut SwBody, fa: *const f64, fb: *const f64, nocollide: c_int) -> *mut SwJoint;
@@ -590,8 +598,6 @@ pub fn profile_reset() {
 pub struct World {
     raw: *mut ffi::SwWorld,
     bodies: Vec<*mut ffi::SwBody>,
-    /// Places in `bodies` to be given again ([`World::remove_only`]).
-    unused: Vec<u32>,
     joints: Vec<(*mut ffi::SwJoint, Body, Body)>,
     ghosts: Vec<*mut ffi::SwGhost>,
     ropes: Vec<*mut ffi::SwRope>,
@@ -631,6 +637,20 @@ impl std::fmt::Debug for World {
     }
 }
 
+/// A tree's bit of a user value.
+const TREE: u64 = 1 << 61;
+
+/// The user value of a tree: its cell's number and its place in the cell
+/// (below 2^20).
+pub fn tree_user(cell: u32, tree: u32) -> u64 {
+    TREE | u64::from(cell) << 20 | u64::from(tree)
+}
+
+/// The tree a user value is, `(cell, tree)`.
+pub fn tree_of(user: u64) -> Option<(u32, u32)> {
+    (user >> 61 == 1).then(|| (((user & !TREE) >> 20) as u32, (user & 0xF_FFFF) as u32))
+}
+
 fn filter(groups: Option<(i32, i32)>) -> (c_int, c_int) {
     groups.unwrap_or((0, 0))
 }
@@ -640,7 +660,7 @@ impl World {
     /// [`RATES`]; anything else is taken as 180).
     pub fn new(rate: u32) -> World {
         let rate = if RATES.contains(&rate) { rate } else { 180 };
-        World { raw: unsafe { ffi::swb_world_new(rate as c_int) }, bodies: Vec::new(), unused: Vec::new(), joints: Vec::new(), ghosts: Vec::new(), ropes: Vec::new(), rate }
+        World { raw: unsafe { ffi::swb_world_new(rate as c_int) }, bodies: Vec::new(), joints: Vec::new(), ghosts: Vec::new(), ropes: Vec::new(), rate }
     }
 
     pub fn rate(&self) -> u32 {
@@ -694,6 +714,62 @@ impl World {
         unsafe { ffi::swb_world_step(self.raw) as usize }
     }
 
+    /// The eight ways a tree leans, a matrix each (rows; its columns are
+    /// the tree's axes). For the cells added after it.
+    pub fn set_tree_leans(&mut self, leans: &[[f64; 9]; 8]) {
+        // SAFETY: 72 numbers, read before it returns.
+        unsafe { ffi::swb_trees_leans(self.raw, leans.as_flattened().as_ptr()) }
+    }
+
+    /// The trees of a cell are solid from now on (`trees.h`): static
+    /// capsules of radius 0.5 about their axis, `(middle, height of the
+    /// cylinder)` each, in their order; no height for one that is not there.
+    /// `at` is the cell's place in steps of 500 m. Their user values are
+    /// [`tree_user`]'s.
+    pub fn add_trees(&mut self, cell: u32, at: (i32, i32), trees: &[[f64; 4]]) {
+        // SAFETY: four numbers a tree, read before it returns.
+        unsafe { ffi::swb_trees_add(self.raw, cell, at.0, at.1, trees.as_flattened().as_ptr(), trees.len() as c_int) }
+    }
+
+    /// The trees of a cell are no longer solid.
+    pub fn remove_trees(&mut self, cell: u32) {
+        // SAFETY: an unknown cell is passed over.
+        unsafe { ffi::swb_trees_free(self.raw, cell) }
+    }
+
+    /// One tree is gone.
+    pub fn remove_tree(&mut self, cell: u32, tree: u32) {
+        // SAFETY: an unknown tree is passed over.
+        unsafe { ffi::swb_tree_remove(self.raw, tree_user(cell, tree)) }
+    }
+
+    /// Where a tree's capsule has its middle.
+    pub fn tree_place(&self, cell: u32, tree: u32) -> Option<[f64; 3]> {
+        let mut centre = [0.0; 3];
+        // SAFETY: room for the three numbers.
+        (unsafe { ffi::swb_tree_place(self.raw, tree_user(cell, tree), centre.as_mut_ptr()) } != 0).then_some(centre)
+    }
+
+    /// How many of the trees have a body now: those near something that
+    /// moves.
+    pub fn tree_bodies(&self) -> usize {
+        // SAFETY: reads a number.
+        unsafe { ffi::swb_trees_bodies(self.raw) as usize }
+    }
+
+    /// The trees the last step hit hard enough to fell (a contact point of
+    /// more than 10000 N s), `(cell, tree)`. They are solid until
+    /// [`World::remove_tree`].
+    pub fn trees_felled(&self) -> Vec<(u32, u32)> {
+        // SAFETY: with no room it only counts; then there is room.
+        let n = unsafe { ffi::swb_trees_felled(self.raw, std::ptr::null_mut(), 0) };
+        let mut out = vec![0u64; n as usize];
+        if n > 0 {
+            unsafe { ffi::swb_trees_felled(self.raw, out.as_mut_ptr(), n) };
+        }
+        out.into_iter().filter_map(tree_of).collect()
+    }
+
     fn body(&self, body: Body) -> Option<*mut ffi::SwBody> {
         self.bodies.get(body.0 as usize).copied().filter(|b| !b.is_null())
     }
@@ -703,10 +779,6 @@ impl World {
     }
 
     fn keep(&mut self, raw: *mut ffi::SwBody) -> Body {
-        if let Some(place) = self.unused.pop() {
-            self.bodies[place as usize] = raw;
-            return Body(place);
-        }
         self.bodies.push(raw);
         Body(self.bodies.len() as u32 - 1)
     }
@@ -888,15 +960,6 @@ impl World {
         attached
     }
 
-    /// Takes a body out that no constraint is on and that nobody else holds:
-    /// its handle goes to a body made later.
-    pub fn remove_only(&mut self, body: Body) {
-        let Some(raw) = self.body(body) else { return };
-        unsafe { ffi::swb_body_free(self.raw, raw) };
-        self.bodies[body.0 as usize] = std::ptr::null_mut();
-        self.unused.push(body.0);
-    }
-
     pub fn contains(&self, body: Body) -> bool {
         self.body(body).is_some()
     }
@@ -1023,6 +1086,16 @@ impl World {
         let mut out = [0.0; 6];
         let skip = if skip == 0 { i32::MIN } else { skip };
         (unsafe { ffi::swb_body_aabb(raw, skip, out.as_mut_ptr()) } != 0).then(|| ([out[0], out[1], out[2]], [out[3], out[4], out[5]]))
+    }
+
+    /// The box about the box of a body's shape, turned with it: never
+    /// smaller than [`World::aabb`], and had at once for any compound.
+    pub fn wide_aabb(&self, body: Body) -> Option<([f64; 3], [f64; 3])> {
+        let raw = self.body(body)?;
+        let mut out = [0.0; 6];
+        // SAFETY: room for the six numbers.
+        unsafe { ffi::swb_body_wide_aabb(raw, out.as_mut_ptr()) };
+        Some(([out[0], out[1], out[2]], [out[3], out[4], out[5]]))
     }
 
     pub fn child(&self, body: Body, index: usize) -> Option<Child> {

@@ -39,6 +39,7 @@ pub const CLASS_ROPE_HOOK: u32 = 48;
 pub mod subtypes {
     /// `rope_hook` (Rope Anchor): "Detach Rope" lets its rope go.
     pub const ANCHOR: u32 = 0;
+    pub const HOSE: u32 = 1;
     pub const WINCH: u32 = 3;
     pub const PULLEY: u32 = 5;
     pub const NET: u32 = 7;

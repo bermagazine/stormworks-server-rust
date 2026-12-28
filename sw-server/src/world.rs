@@ -103,6 +103,8 @@ pub struct World {
     tile_vehicles: HashMap<(i32, i32), Vec<StaticVehicle>>,
     /// See [`World::researched`].
     researched: Vec<String>,
+    /// See [`World::forest_fires`].
+    forest_fires: Vec<sw_core::forest::ForestFire>,
 }
 
 /// The vehicles and objects of the recorded world.
@@ -295,6 +297,7 @@ impl World {
             objects: Vec::new(),
             tile_vehicles: HashMap::default(),
             researched: Vec::new(),
+            forest_fires: Vec::new(),
         })
     }
 
@@ -336,6 +339,7 @@ impl World {
             objects,
             tile_vehicles,
             researched: Vec::new(),
+            forest_fires: Vec::new(),
         }
     }
 
@@ -1117,6 +1121,16 @@ impl World {
 
     pub(crate) fn set_researched(&mut self, names: Vec<String>) {
         self.researched = names;
+    }
+
+    /// The forest fires the addons knew of when the world was saved, for
+    /// `Sessions::make_forest`.
+    pub(crate) fn forest_fires(&self) -> &[sw_core::forest::ForestFire] {
+        &self.forest_fires
+    }
+
+    pub(crate) fn set_forest_fires(&mut self, fires: Vec<sw_core::forest::ForestFire>) {
+        self.forest_fires = fires;
     }
 
     /// A technology done (event 122) and components unlocked, by their

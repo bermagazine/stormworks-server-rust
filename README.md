@@ -51,6 +51,8 @@ builds.
 - **Damage:** a damaged part works as a damaged one: hinges go loose, doors open,
   sensors and lamps flicker, engines and batteries catch fire, an overspeeding jet
   blows up. `vehicle_damage` in the config turns it on.
+- **Firefighting:** extinguishers, hoses, nozzles and water cannons put fires out;
+  forests burn, rain slows the fire down and water stops it.
 - **World:** the map is made from the `seed` as the original makes it, with the
   arid and space DLC lands; terrain and collisions from the game's data, waves,
   weather, wind, time of day, tornadoes, buying islands. Trees stop vehicles and
@@ -173,8 +175,7 @@ ships and towing are the weakest for now.
   fuel trade are done by the game's own addons. All the functions they call are
   there, but the vehicles, people and objects of their locations are not placed
   on the map yet.
-- **Extinguishing and some disasters.** Extinguishers and hoses do not put fires
-  out. There are no forest fires, and a volcano's eruption does no harm.
+- **Volcanoes.** An eruption does no harm.
 - **Some parts.** Sonar works partially. Speakers and microphones make no sound;
   the pump jack and Lua blocks of mods are missing.
 

@@ -314,8 +314,9 @@ pub enum Event {
     /// burns, with its flags.
     UpdateTree { kind: u32, cell: [i32; 2], tree: u32, value: u32, flags: u16 },
     /// 173, `sync_tree_velocity` (v1.15.33 `sub_1401A8760`): how fast a
-    /// fallen tree goes, the answer to request 104.
-    SyncTreeVelocity { number: u32, velocity: [f32; 3] },
+    /// fallen tree turns, the answer to request 104. The name is the
+    /// original's; what it carries is the angular velocity.
+    SyncTreeVelocity { number: u32, spin: [f32; 3] },
     /// 110, `spawn_rogue_wave`.
     SpawnRogueWave(RogueWave),
     /// 122, `set_unlocked_research`. Only the empty form was recorded.
@@ -766,9 +767,9 @@ impl Event {
                 w.u32(*value);
                 w.u16(*flags);
             }
-            Event::SyncTreeVelocity { number, velocity } => {
+            Event::SyncTreeVelocity { number, spin } => {
                 w.u32(*number);
-                velocity.iter().for_each(|v| w.f32(*v));
+                spin.iter().for_each(|v| w.f32(*v));
             }
             Event::CreateConnection { vehicle_a, voxel_a, vehicle_b, voxel_b } => {
                 w.u32(*vehicle_a);
@@ -1138,7 +1139,7 @@ impl Event {
                 value: r.u32().unwrap_or(0),
                 flags: r.u16().unwrap_or(0),
             },
-            173 => Event::SyncTreeVelocity { number: r.u32().unwrap_or(0), velocity: std::array::from_fn(|_| r.f32().unwrap_or(0.0)) },
+            173 => Event::SyncTreeVelocity { number: r.u32().unwrap_or(0), spin: std::array::from_fn(|_| r.f32().unwrap_or(0.0)) },
             186 => Event::DestroyRope {
                 ends: std::array::from_fn(|_| Corner::read(r).unwrap_or_default()),
                 destroy: r.bool().unwrap_or(false),
@@ -1426,7 +1427,7 @@ mod tests {
         check(134, &hex("fdffffff02000000040000008700000003000000"), Event::UpdateTransponderLocator { voxel: [-3, 2, 4], vehicle_id: 135, body_id: 3 });
         check(37, &hex("0200"), Event::TransponderLocatorPulse { peer_id: 2 });
         check(63, &hex("00000000daffffff0400000007000000020000000000"), Event::UpdateTree { kind: 0, cell: [-38, 4], tree: 7, value: 2, flags: 0 });
-        check(173, &hex("020000000000803f00000000000000bf"), Event::SyncTreeVelocity { number: 2, velocity: [1.0, 0.0, -0.5] });
+        check(173, &hex("020000000000803f00000000000000bf"), Event::SyncTreeVelocity { number: 2, spin: [1.0, 0.0, -0.5] });
         // A vehicle nothing has happened to, as recorded: one run of 446
         // unchanged bytes. First in answer to get_vehicle_state, later as
         // the periodic update.

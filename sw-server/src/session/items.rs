@@ -101,6 +101,11 @@ fn u32_at(body: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Whether objects of a type are flares.
+pub(super) fn is_flare(kind: u32) -> bool {
+    [FLARE, FLARE_LAUNCHED, FLARE_LAUNCHED_SMOKE].contains(&kind)
+}
+
 impl Sessions {
     /// An object made by a request: told to every peer, kept.
     pub(super) fn add_loose(&mut self, object: Object) {

@@ -11,10 +11,6 @@ pub(super) enum Side {}
 /// No compound is ever made ahead without Bullet.
 pub(crate) enum Made {}
 
-/// Nor a tree's body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TreeBody {}
-
 /// Nor a mesh.
 #[derive(Debug)]
 pub(crate) enum MeshMade {}
@@ -60,6 +56,16 @@ impl Space {
     pub(super) fn bullet_rod(&mut self, op: super::rods::RodOp) {}
     pub(super) fn bullet_character(&mut self, op: super::characters::CharacterOp) {}
     pub(super) fn bullet_movable(&mut self, op: super::movables::MovableOp) {}
+    pub(super) fn bullet_trees(&mut self, op: super::trees::TreeOp) {}
+    pub(super) fn bullet_trees_felled(&self) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+    pub(super) fn bullet_tree_bodies(&self) -> usize {
+        0
+    }
+    pub(super) fn bullet_wide_bounds(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
     pub(super) fn bullet_body_state(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {
         None
     }
@@ -137,17 +143,6 @@ impl Space {
     }
     pub(super) fn bullet_hard_contacts(&self) -> Vec<super::HardContact> {
         Vec::new()
-    }
-    pub fn add_tree(&mut self, foot: [f64; 3], height: f32, lean: [f64; 4], number: u32) -> Option<TreeBody> {
-        None
-    }
-    pub fn add_fallen_tree(&mut self, foot: [f64; 3], height: f32, lean: [f64; 4]) -> Option<TreeBody> {
-        None
-    }
-    pub fn push_tree(&mut self, tree: TreeBody, force: [f64; 3]) {}
-    pub fn remove_tree(&mut self, tree: TreeBody) {}
-    pub fn tree_motion(&self, tree: TreeBody) -> Option<([f64; 3], [f64; 3])> {
-        None
     }
     pub fn bullet_spent(&self) -> Option<std::time::Duration> {
         None

@@ -17,6 +17,7 @@
 #include "BulletCollision/CollisionDispatch/btGhostObject.h"
 #include "BulletCollision/NarrowPhaseCollision/btRaycastCallback.h"
 #include "LinearMath/btQuickprof.h"
+#include "trees.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -211,6 +212,7 @@ public:
     SwWorld* owner;
     SwDynamicsWorld(btDispatcher* d, btBroadphaseInterface* b, btConstraintSolver* s, btCollisionConfiguration* c)
         : btDiscreteDynamicsWorld(d, b, s, c), owner(0) {}
+    const btAlignedObjectArray<btRigidBody*>& moving() const { return m_nonStaticRigidBodies; }
 
 protected:
     virtual void predictUnconstraintMotion(btScalar timeStep);
@@ -252,6 +254,10 @@ struct SwWorld {
     // For prints: every contact's impulses on each object over the last
     // step's sub-steps, and their moment about the world's origin.
     std::vector<SwSum> sums;
+    // The standing trees (trees.h), and what else may touch them: the
+    // ghosts of wheels and characters.
+    SwTrees* trees;
+    std::vector<btCollisionObject*> ghosts;
 };
 
 namespace rope {
@@ -694,6 +700,33 @@ const double HARD_IMPULSE = 500.0;
 // How far along the normal the point is moved into each side
 // (sub_1404F7A90, 0.05).
 const double INTO = 0.05;
+// The impulse of one point that fells a tree (v1.15.33 sub_14054B7E0).
+const double FELLING = 10000.0;
+
+// A tree of the pair hit hard enough falls (v1.15.33 sub_14054B7E0): the
+// manifold is emptied and loses its two bodies, so that it neither holds nor
+// harms anything for the rest of the step (Bullet's islands pass over it);
+// those of the other's further shapes stay. The tree's own body goes before
+// the next step (SwTrees::remove).
+bool fells(SwWorld* w, btDispatcher* d, btPersistentManifold* m) {
+    const uint64_t u0 = (uint64_t)(uintptr_t)m->getBody0()->getUserPointer();
+    const uint64_t u1 = (uint64_t)(uintptr_t)m->getBody1()->getUserPointer();
+    if (!sw_is_tree(u0) && !sw_is_tree(u1)) return false;
+    for (int k = 0; k < m->getNumContacts(); k++) {
+        if (!(m->getContactPoint(k).getAppliedImpulse() > FELLING)) continue;
+        const uint64_t tree = sw_is_tree(u0) ? u0 : u1;
+        bool known = false;
+        for (size_t i = 0; i < w->trees->felled.size(); i++) known = known || w->trees->felled[i] == tree;
+        if (!known) w->trees->felled.push_back(tree);
+        d->clearManifold(m);
+        m->setBodies(0, 0);
+        return true;
+    }
+    return false;
+}
+
+// What fells left behind.
+bool nobody(const btPersistentManifold* m) { return !m->getBody0() || !m->getBody1(); }
 
 double inverse_mass(const btCollisionObject* o) {
     const btRigidBody* b = btRigidBody::upcast(o);
@@ -809,7 +842,7 @@ void substep_trace(btDynamicsWorld* world) {
     btDispatcher* d = world->getDispatcher();
     for (int i = 0; i < d->getNumManifolds(); i++) {
         const btPersistentManifold* m = d->getManifoldByIndexInternal(i);
-        if (!m->getBody0()->hasContactResponse() || !m->getBody1()->hasContactResponse()) continue;
+        if (nobody(m) || !m->getBody0()->hasContactResponse() || !m->getBody1()->hasContactResponse()) continue;
         for (int k = 0; k < m->getNumContacts(); k++) {
             const btManifoldPoint& p = m->getContactPoint(k);
             const btVector3 a = p.getPositionWorldOnA(), nn = p.m_normalWorldOnB, la = p.m_localPointA;
@@ -829,7 +862,7 @@ void hard_contacts(btDynamicsWorld* world, btScalar) {
         btDispatcher* d = world->getDispatcher();
         for (int i = 0; i < d->getNumManifolds(); i++) {
             const btPersistentManifold* m = d->getManifoldByIndexInternal(i);
-            if (!m->getBody0()->hasContactResponse() || !m->getBody1()->hasContactResponse()) continue;
+            if (nobody(m) || !m->getBody0()->hasContactResponse() || !m->getBody1()->hasContactResponse()) continue;
             const uint64_t u0 = (uint64_t)(uintptr_t)m->getBody0()->getUserPointer();
             const uint64_t u1 = (uint64_t)(uintptr_t)m->getBody1()->getUserPointer();
             for (int k = 0; k < m->getNumContacts(); k++) {
@@ -843,7 +876,8 @@ void hard_contacts(btDynamicsWorld* world, btScalar) {
     const size_t start = w->hard.size();
     btDispatcher* d = world->getDispatcher();
     for (int i = 0; i < d->getNumManifolds(); i++) {
-        const btPersistentManifold* m = d->getManifoldByIndexInternal(i);
+        btPersistentManifold* m = d->getManifoldByIndexInternal(i);
+        if (nobody(m) || fells(w, d, m)) continue;
         const btCollisionObject* o0 = m->getBody0();
         const btCollisionObject* o1 = m->getBody1();
         const uint64_t u0 = (uint64_t)(uintptr_t)o0->getUserPointer();
@@ -1011,6 +1045,7 @@ SwWorld* swb_world_new(int rate) {
     w->solver = new btSequentialImpulseConstraintSolver();
     w->world = new SwDynamicsWorld(w->dispatcher, w->broadphase, w->solver, w->configuration);
     w->world->owner = w;
+    w->trees = new SwTrees(w->world);
     w->world->setGravity(btVector3(0, -10, 0));
     w->world->setForceUpdateAllAabbs(false);
     btContactSolverInfo& s = w->world->getSolverInfo();
@@ -1045,6 +1080,7 @@ SwWorld* swb_world_new(int rate) {
 
 void swb_world_free(SwWorld* w) {
     if (!w) return;
+    delete w->trees;
     for (size_t i = 0; i < w->ropes.size(); i++) delete w->ropes[i];
     w->ropes.clear();
     btDiscreteDynamicsWorld* world = w->world;
@@ -1105,7 +1141,24 @@ int swb_world_step(SwWorld* w) {
     w->hard.clear();
     w->sums.clear();
     w->substeps = 0;
+    w->trees->prepare(w->world->moving(), w->ghosts);
     return w->world->stepSimulation((double)dt, 1000, (double)fixed);
+}
+
+// The standing trees (trees.h).
+void swb_trees_leans(SwWorld* w, const double* rows) { w->trees->set_leans(rows); }
+void swb_trees_add(SwWorld* w, uint32_t cell, int x, int z, const double* trees, int count) { w->trees->add_cell(cell, x, z, trees, count); }
+void swb_trees_free(SwWorld* w, uint32_t cell) { w->trees->remove_cell(cell); }
+void swb_tree_remove(SwWorld* w, uint64_t tree) { w->trees->remove(tree); }
+int swb_tree_place(const SwWorld* w, uint64_t tree, double* centre) { return w->trees->place(tree, centre) ? 1 : 0; }
+int swb_trees_bodies(const SwWorld* w) { return w->trees->bodies(); }
+
+// The trees the last step felled, written up to `capacity`, the count
+// returned.
+int swb_trees_felled(const SwWorld* w, uint64_t* out, int capacity) {
+    const int n = (int)w->trees->felled.size();
+    for (int i = 0; i < n && i < capacity; i++) out[i] = w->trees->felled[i];
+    return n;
 }
 
 // The hard contacts of the last step, in the order its sub-steps found
@@ -1519,6 +1572,14 @@ int swb_body_aabb(const SwBody* b, int skip, double* out) {
     return found;
 }
 
+// The box about the box of a body's shape, turned with it (six numbers).
+void swb_body_wide_aabb(const SwBody* b, double* out) {
+    btVector3 lo, hi;
+    b->shape->getAabb(b->body->getWorldTransform(), lo, hi);
+    out[0] = lo.x(); out[1] = lo.y(); out[2] = lo.z();
+    out[3] = hi.x(); out[4] = hi.y(); out[5] = hi.z();
+}
+
 // A compound child: its pose in the body (7), its kind (0 box, 1 convex
 // hull, 2 sphere, 3 cylinder, 4 other) and tag. 0 when there is none.
 int swb_body_child(const SwBody* b, int index, double* pose, int* kind, int* tag) {
@@ -1760,13 +1821,15 @@ int swb_ray(SwWorld* w, const double* from, const double* to, const SwBody* cons
     const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
     Ray ray(a, b, skip, count, tag);
     sw_ray_test(w->world, w->broadphase, a, b, ray);
+    uint64_t tree = 0;
+    w->trees->ray(a, b, ray, tree);
     if (!ray.hasHit()) return 0;
     out[0] = ray.m_closestHitFraction;
     btVector3 n = ray.m_hitNormalWorld;
     if (n.length2() > 0) n.normalize();
     out[1] = n.x(); out[2] = n.y(); out[3] = n.z();
     out[4] = ray.m_hitPointWorld.x(); out[5] = ray.m_hitPointWorld.y(); out[6] = ray.m_hitPointWorld.z();
-    *user = (uint64_t)(uintptr_t)ray.m_collisionObject->getUserPointer();
+    *user = ray.m_collisionObject == w->trees->stand_in() ? tree : (uint64_t)(uintptr_t)ray.m_collisionObject->getUserPointer();
     return 1;
 }
 
@@ -1794,7 +1857,7 @@ int swb_contacts(const SwWorld* w, SwContact* out, int capacity) {
     for (int i = 0; i < d->getNumManifolds(); i++) {
         const btPersistentManifold* m = d->getManifoldByIndexInternal(i);
         // What a ghost overlaps is no contact (swb_ghost_contacts has it).
-        if (!m->getBody0()->hasContactResponse() || !m->getBody1()->hasContactResponse()) continue;
+        if (nobody(m) || !m->getBody0()->hasContactResponse() || !m->getBody1()->hasContactResponse()) continue;
         const uint64_t u0 = (uint64_t)(uintptr_t)m->getBody0()->getUserPointer();
         const uint64_t u1 = (uint64_t)(uintptr_t)m->getBody1()->getUserPointer();
         for (int k = 0; k < m->getNumContacts(); k++) {
@@ -1875,13 +1938,15 @@ int swb_wheel_ray(SwWorld* w, const double* from, const double* to, int ball, co
     const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
     WheelRay ray(a, b, ball, own ? own->body : 0);
     sw_ray_test(w->world, w->broadphase, a, b, ray);
+    uint64_t tree = 0;
+    w->trees->ray(a, b, ray, tree);
     if (!ray.hasHit()) return 0;
     out[0] = ray.m_closestHitFraction;
     btVector3 n = ray.m_hitNormalWorld;
     if (n.length2() > 0) n.normalize();
     out[1] = n.x(); out[2] = n.y(); out[3] = n.z();
     out[4] = ray.m_hitPointWorld.x(); out[5] = ray.m_hitPointWorld.y(); out[6] = ray.m_hitPointWorld.z();
-    *user = (uint64_t)(uintptr_t)ray.m_collisionObject->getUserPointer();
+    *user = ray.m_collisionObject == w->trees->stand_in() ? tree : (uint64_t)(uintptr_t)ray.m_collisionObject->getUserPointer();
     return 1;
 }
 
@@ -1916,6 +1981,7 @@ SwGhost* swb_ghost_sphere(SwWorld* w, double radius, const double* pose, int gro
     w->world->addCollisionObject(g->ghost, group, mask);
     w->world->getBroadphase()->getOverlappingPairCache()->setInternalGhostPairCallback(&callback);
     g->ghost->setCollisionFlags(g->ghost->getCollisionFlags() | btCollisionObject::CF_NO_CONTACT_RESPONSE);
+    w->ghosts.push_back(g->ghost);
     return g;
 }
 
@@ -1935,12 +2001,20 @@ SwGhost* swb_ghost_capsule(SwWorld* w, double radius, double height, const doubl
     w->world->addCollisionObject(g->ghost, group, mask);
     w->world->getBroadphase()->getOverlappingPairCache()->setInternalGhostPairCallback(&callback);
     g->ghost->setCollisionFlags(g->ghost->getCollisionFlags() | btCollisionObject::CF_NO_CONTACT_RESPONSE);
+    w->ghosts.push_back(g->ghost);
     return g;
 }
 
 void swb_ghost_free(SwWorld* w, SwGhost* g) {
     if (!g) return;
     w->world->removeCollisionObject(g->ghost);
+    for (size_t i = 0; i < w->ghosts.size(); i++) {
+        if (w->ghosts[i] == g->ghost) {
+            w->ghosts[i] = w->ghosts.back();
+            w->ghosts.pop_back();
+            break;
+        }
+    }
     delete g->ghost;
     delete g->shape;
     delete g;
@@ -2026,8 +2100,10 @@ namespace {
 struct AllRay : public btCollisionWorld::RayResultCallback {
     btVector3 from, to;
     std::vector<SwRayHit> hits;
+    // The tree asked about, while it is one without a body.
+    uint64_t tree;
 
-    AllRay(const btVector3& a, const btVector3& b, int group, int mask) : from(a), to(b) {
+    AllRay(const btVector3& a, const btVector3& b, int group, int mask) : from(a), to(b), tree(0) {
         m_collisionFilterGroup = group;
         m_collisionFilterMask = mask;
         m_flags = btTriangleRaycastCallback::kF_FilterBackfaces;
@@ -2036,7 +2112,7 @@ struct AllRay : public btCollisionWorld::RayResultCallback {
     virtual btScalar addSingleResult(btCollisionWorld::LocalRayResult& r, bool normalInWorldSpace) {
         m_collisionObject = r.m_collisionObject;
         SwRayHit h;
-        h.user = (uint64_t)(uintptr_t)r.m_collisionObject->getUserPointer();
+        h.user = tree ? tree : (uint64_t)(uintptr_t)r.m_collisionObject->getUserPointer();
         h.child = r.m_localShapeInfo ? r.m_localShapeInfo->m_triangleIndex : -1;
         h.ghost = r.m_collisionObject->getUserIndex();
         h.fraction = r.m_hitFraction;
@@ -2092,6 +2168,7 @@ int swb_ray_all(SwWorld* w, const double* from, const double* to, int group, int
     if ((b - a).length2() <= 0) return 0;
     AllRay ray(a, b, group, mask);
     sw_ray_test(w->world, w->broadphase, a, b, ray);
+    w->trees->ray(a, b, ray, ray.tree);
     const int n = (int)ray.hits.size();
     for (int i = 0; i < n && i < capacity; i++) out[i] = ray.hits[i];
     return n;

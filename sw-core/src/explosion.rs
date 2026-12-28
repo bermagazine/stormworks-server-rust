@@ -33,9 +33,8 @@
 //!   500000, mass * 30000)` for one step (`sub_14049E9D0`,
 //!   `event_set_impulse`, roused); vehicles are not among them;
 //! * while the radius is below `20 magnitude`: the forest's trees within
-//!   it (`sub_140469530`) and the world fires within it (`X+761416`: lit,
-//!   `+0 += 0.4 + 0.2 rand01`, `+8 = 1`) - neither exists in the rewrite
-//!   (see [`Blasts::step`]);
+//!   it (`sub_140469530`, [`crate::forest`]) and the world fires within it
+//!   (`X+761416`: lit, `+0 += 0.4 + 0.2 rand01`, `+8 = 1`);
 //! * the record goes after the tick its count reached 0 (271 ticks).
 
 use crate::projectile::{kind, Projectiles};
@@ -111,11 +110,8 @@ impl Blasts {
 
     /// One tick of every record (`sub_14049E060`), in the list's order:
     /// the impact of a new one onto `projectiles`, then the shell's pushes
-    /// on `bodies` into `pushes`. The forest (`sub_140469530`) and the
-    /// world fires the original reaches while the radius is below `20
-    /// magnitude` are not in the rewrite, so neither is touched and the
-    /// `rand()` they draw (per tree and per fire within the radius) is not
-    /// drawn.
+    /// on `bodies` into `pushes`. What it lights is the caller's
+    /// ([`Blasts::shells`]).
     pub fn step<K: Copy>(&mut self, bodies: &[Body<K>], projectiles: &mut Projectiles, pushes: &mut Vec<Push<K>>) {
         let mut i = 0;
         while i < self.list.len() {
@@ -143,6 +139,13 @@ impl Blasts {
                 self.list.remove(i);
             }
         }
+    }
+
+    /// Where the shells are that light what they reach: the place, radius
+    /// and magnitude of each while it is below `20 magnitude`. For after
+    /// [`Blasts::step`].
+    pub fn shells(&self) -> impl Iterator<Item = ([f64; 3], f32, f32)> + '_ {
+        self.list.iter().filter(|b| b.magnitude * 20.0 > b.radius).map(|b| (b.position, b.radius, b.magnitude))
     }
 }
 

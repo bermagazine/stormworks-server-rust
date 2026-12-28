@@ -413,6 +413,13 @@ pub(crate) mod tests {
         assert_eq!(items, [("jet_engine", false), ("seat", true)]);
         let Event::LoadTreeStates { data } = decoded(&world, 62) else { panic!() };
         assert_eq!(data, [&1u32.to_le_bytes()[..], &[0; 8], &1u32.to_le_bytes(), &[0; 2]].concat());
+        // The trees the fires go by are those.
+        let mut forest = sw_core::forest::Forest::default();
+        for (x, y, name) in world.tiles() {
+            let trees = std::fs::read_to_string(rom.join(name.replace(".xml", "_instances.xml"))).unwrap_or_default();
+            forest.plant((x, y), &sw_core::forest::read(&trees));
+        }
+        assert_eq!((forest.load(&data), forest.save()), (0, data));
         let Event::LoadEnvState { blobs } = decoded(&world, 65) else { panic!() };
         assert_eq!(Minerals::read_blob(&blobs[4]).unwrap().iter().map(|d| (d.kind, d.count, d.matrix[12])).collect::<Vec<_>>(), [(2, 100, 9.0)]);
 

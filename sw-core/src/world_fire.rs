@@ -37,6 +37,12 @@
 //!   explosion magnitude on the scene's list (`sub_14021B4A0`, size 1, one
 //!   tick: events 116 and 117 as `server.spawnExplosion`'s).
 //!
+//! Later in the world step (v1.15.33 `sub_140547AD0`, the host only) the
+//! drops of what sprays ([`crate::spray`]) take from every lit fire; one
+//! without magnitude is out, whether they did it or it died down, and a
+//! fire that went out or lost more than 0.01 to them is told to everybody
+//! (event 84 `sync_fire_magnitude`).
+//!
 //! Then the chaff clouds (`+248`, 32 bytes: a place and a strength `+24`):
 //! three `rand()` each a tick for a point within 5 m of it, at which a
 //! spark is emitted (`sub_140217DC0`), and the strength goes down by 1; at
@@ -195,6 +201,14 @@ pub struct Chaff {
 /// `+40`, 0x43B40000 in `sub_1404483E0`).
 pub const CHAFF_STRENGTH: f32 = 360.0;
 
+/// A fire everybody is told of (event 84 `sync_fire_magnitude`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Told {
+    pub object: i32,
+    pub magnitude: f32,
+    pub lit: bool,
+}
+
 /// An explosive fire that went off: an explosion for the scene's list.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Detonation {
@@ -306,6 +320,30 @@ impl WorldFires {
             }
         }
         out
+    }
+}
+
+impl WorldFires {
+    /// The drops against the lit fires (v1.15.33 `sub_140547AD0` after the
+    /// manager's tick; the host only). `spray` lets every system of drops
+    /// take from a fire ([`crate::spray::Sprays::douse`]). Which fires
+    /// everybody is told of: those now without magnitude, which are out,
+    /// and those that lost more than 0.01.
+    pub fn douse(&mut self, spray: &mut dyn FnMut(&mut Fire)) -> Vec<Told> {
+        let mut told = Vec::new();
+        for fire in self.fires.iter_mut().filter(|f| f.lit) {
+            let before = fire.magnitude;
+            spray(fire);
+            if fire.magnitude > 0.0 {
+                if f64::from(fire.magnitude - before).abs() <= 0.009_999_999_8 {
+                    continue;
+                }
+            } else {
+                fire.lit = false;
+            }
+            told.push(Told { object: fire.object, magnitude: fire.magnitude, lit: fire.lit });
+        }
+        told
     }
 }
 

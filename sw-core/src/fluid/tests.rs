@@ -661,6 +661,89 @@ fn a_damaged_valve_goes_by_its_activate_byte_and_an_unstated_filter_passes_nothi
     assert_eq!(through_valve(10, false, 1 << DIESEL, false), 0.0);
 }
 
+/// A nozzle on a body: a full island is let out into the open air and
+/// thrown out of the mouth, up its own axis (v1.15.33 `sub_1403561D0`);
+/// an empty one throws nothing, and what is not taken does not pile up. A
+/// hose lets its island out in the same way.
+#[test]
+fn what_leaves_a_nozzle_is_sprayed() {
+    use crate::drive::power::Grid;
+    use crate::drive::{BodyFrame, Mount, Nowhere};
+    use net::{Fluids, Kind, Part};
+    let mut f = Fluids::default();
+    f.islands = vec![Volume::empty(ISLAND_CAPACITY)];
+    f.slots = vec![Slot { island: 0, ..Slot::default() }];
+    let mount = Mount::new([0; 3], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3]);
+    f.parts.push(Part {
+        torque_slot: NONE,
+        body: 0,
+        component: 4,
+        fluid_slots: [0, NONE, NONE, NONE],
+        kind: Kind::Nozzle {
+            slot: 0,
+            rotation: [0.0; 2],
+            has_pitch: false,
+            pivot_negative: false,
+            pitch_positive: false,
+            mouth: Some([0.0; 3]),
+            barrel: Some(crate::spray::Barrel { mount, pivot: [0.0; 3] }),
+        },
+        at: [0.0; 3],
+        compartment: NONE,
+        inputs: [NONE; 2],
+        outputs: [NONE; 2],
+        state_slots: [NONE; 8],
+        electric: NONE,
+        state: usize::MAX,
+        secondary_state: usize::MAX,
+        tertiary_state: usize::MAX,
+        slot_state: [usize::MAX; 2],
+        interactive: usize::MAX,
+        activate: usize::MAX,
+        rotation: usize::MAX,
+        composite: NONE,
+        voxels: 1.0,
+        facing: [1.0, 0.0, 0.0],
+        damaged: false,
+    });
+    let frame = BodyFrame::new([100.0, 10.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 1000.0);
+    let mut power = Grid::default();
+    let mut tick = |f: &mut Fluids| {
+        f.begin();
+        f.tick(0, &[], &mut [], &mut [], &mut power, &mut crate::drive::torque::Net::default(), Some((&frame, &Nowhere)));
+    };
+    tick(&mut f);
+    assert!(f.take_sprayed().is_empty(), "nothing in it");
+    let fill = |f: &mut Fluids| {
+        f.islands[0] = Volume::empty(ISLAND_CAPACITY);
+        f.islands[0].vol[WATER] = ISLAND_CAPACITY * 2.0;
+        f.islands[0].recount();
+    };
+    for _ in 0..5 {
+        fill(&mut f);
+        tick(&mut f);
+    }
+    assert!(f.islands[0].total < ISLAND_CAPACITY * 2.0);
+    let sprayed = f.take_sprayed();
+    assert_eq!(sprayed.len(), 1);
+    assert_eq!((sprayed[0].body, sprayed[0].component, sprayed[0].at), (0, 4, [100.0, 10.0, 0.0]));
+    let v = sprayed[0].velocity(&mut || panic!("a closed nozzle draws nothing"));
+    assert!(v[0] == 0.0 && v[1] > 0.0 && v[2] == 0.0, "{v:?}");
+    assert!(f.take_sprayed().is_empty());
+
+    f.parts.clear();
+    let mut around = outside(1.0, -100.0, 20.0, 10.0);
+    let mut out = 0.0;
+    for _ in 0..5 {
+        fill(&mut f);
+        f.begin();
+        out = f.let_out(0, &mut around).unwrap().liquid();
+    }
+    assert!(out > 0.0 && f.pressure(0) > 1.0);
+    assert!(f.let_out(1, &mut around).is_none());
+    assert_eq!(f.pressure(1), 0.0);
+}
+
 /// A measure in a compartment fills the channels of its composite with
 /// what the compartment holds (0x140303798..0x1403038B8): a liquid one the
 /// liquids, ten a unit; a gas one the gases, six hundred a unit, channel 3

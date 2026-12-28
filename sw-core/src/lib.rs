@@ -63,6 +63,7 @@ pub mod shape;
 pub mod skeleton;
 pub mod skin;
 pub mod space;
+pub mod spray;
 pub mod state;
 pub mod tile_scene;
 pub mod tornado;

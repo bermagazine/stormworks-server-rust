@@ -49,21 +49,27 @@ impl Sessions {
                 }
                 false
             }
-            // on_use_inventory_equipment: event 40 for the others, whose
-            // apply puts the item as its user has it now, switched on or
-            // off, into the slot (`sub_14063BB90` -> `sub_14049CF90`).
-            81 => {
-                if let (Some(slot), Some(item)) = (word(body, 0), body.get(4..).and_then(ch::read_item)) {
-                    if let Some(character) = self.own_character(index) {
-                        ch::set_slot(character, slot, item);
-                    }
-                }
-                false
-            }
             // set_active_inventory_slot: event 39 for the others.
             80 => {
                 if let (Some(slot), Some(character)) = (word(body, 0), self.own_character(index)) {
                     ch::set_active(character, slot);
+                }
+                false
+            }
+            // on_use_inventory_equipment: event 40 for the others, whose
+            // apply puts the item as its user has it now, switched on or
+            // off, into the slot; a rope, hose or cable switched off lets
+            // go of the rope in the hand (v1.15.33 `sub_14063BB90` ->
+            // `sub_14049CF90`).
+            81 => {
+                if let (Some(slot), Some(item), Some(character)) = (word(body, 0), body.get(4..).and_then(ch::read_item), self.own_character(index)) {
+                    let id = character.id as u32;
+                    ch::use_equipment(character, slot, item);
+                    if matches!(item.item, 7 | 16 | 22) && !item.is_active {
+                        if let Some(physics) = self.physics.as_mut() {
+                            physics.character_lets_go_of_ropes(id);
+                        }
+                    }
                 }
                 false
             }

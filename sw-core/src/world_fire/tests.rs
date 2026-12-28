@@ -157,3 +157,37 @@ fn a_cloud_of_chaff_lasts_six_seconds() {
     run(&mut fires, &dry, 1);
     assert!(fires.chaff.is_empty());
 }
+
+/// The world step after the tick (`sub_140547AD0`): a lit fire that lost
+/// more than 0.01 to the drops is told, one without magnitude is out,
+/// also when it only died down; an unlit one is not looked at.
+#[test]
+fn what_the_drops_do_to_a_fire_is_told() {
+    let mut fires = WorldFires::default();
+    for (id, lit, magnitude) in [(1, true, 0.5), (2, true, 0.5), (3, true, 0.0), (4, false, 0.0), (5, true, 0.3)] {
+        let mut f = Fire::of_object(&object(id, lit, magnitude));
+        f.magnitude = magnitude;
+        fires.fires.push(f);
+    }
+    let mut seen = Vec::new();
+    let told = fires.douse(&mut |f| {
+        seen.push(f.object);
+        f.magnitude -= match f.object {
+            1 => 0.25,
+            2 => 0.005,
+            5 => 0.3,
+            _ => 0.0,
+        };
+    });
+    assert_eq!(seen, [1, 2, 3, 5]);
+    assert_eq!(
+        told,
+        [
+            Told { object: 1, magnitude: 0.25, lit: true },
+            Told { object: 3, magnitude: 0.0, lit: false },
+            Told { object: 5, magnitude: 0.0, lit: false },
+        ]
+    );
+    assert!(fires.of_object(1).unwrap().lit && !fires.of_object(3).unwrap().lit);
+    assert!(fires.douse(&mut |_| {}).is_empty());
+}

@@ -1105,6 +1105,11 @@ impl Physics {
         )
     }
 
+    /// [`extinguisher`] of a character that is in the world.
+    pub(crate) fn extinguisher(&self, id: u32) -> Option<([f64; 3], [f32; 3])> {
+        self.characters.list.iter().find(|e| e.id == id).map(|e| extinguisher(e.look, e.velocity_before, e.position))
+    }
+
     /// Where a character's entity is (`+104`).
     pub(crate) fn character_position(&self, id: u32) -> Option<[f64; 3]> {
         self.characters.list.iter().find(|e| e.id == id).map(|e| e.position)
@@ -1117,6 +1122,24 @@ impl Physics {
         let Some(e) = self.characters.list.iter().find(|e| e.id == id) else { return };
         self.space.push(e.bodies.standing, force.map(f64::from), at, sw_core::space::Wake::Never);
     }
+}
+
+/// Where a character's fire extinguisher throws from and how fast, metres
+/// a tick (v1.15.33 `sub_14063F630`, item 10): its look tilted up by half a
+/// radian, half a metre before the entity and a little up and to the side;
+/// the character's own speed (`+1600`) is added to half a metre a tick, and
+/// moves the mouth by its share along the throw (the original multiplies by
+/// the dot of the two directions).
+pub(crate) fn extinguisher(look: [f32; 2], v: [f32; 3], position: [f64; 3]) -> ([f64; 3], [f32; 3]) {
+    let (s, c) = (-0.5f32).sin_cos();
+    let m = mul3(&look_matrix(look), &[1.0, 0.0, 0.0, 0.0, c, s, 0.0, -s, c]);
+    let along = sw_core::projectile::normalized([m[6], m[7], m[8]]);
+    let way = sw_core::projectile::normalized(v);
+    let share = way[1] * along[1] + way[0] * along[0] + way[2] * along[2];
+    let at = [0, 1, 2].map(|k| {
+        f64::from(v[k] / 60.0) * f64::from(share) + f64::from(m[3 + k]) * 0.2 - f64::from(m[k]) * 0.15 + f64::from(m[6 + k]) * 0.5 + position[k]
+    });
+    (at, [0, 1, 2].map(|k| v[k] / 30.0 + along[k] * 0.5))
 }
 
 /// The game's clamp to 0..1 as the water block writes it: what is not

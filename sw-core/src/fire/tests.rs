@@ -282,6 +282,36 @@ fn cells_under_the_sea_go_out_and_their_neighbours_spread_again() {
     assert_eq!(fire.fire_mut(fire.live[0]).unwrap().age, 0);
 }
 
+/// `sub_1403F85A0`: a drop puts out what burns within 8 cells along each
+/// axis, in every record; a cell at 9 spreads again, by its first fire
+/// only; one farther is left alone.
+#[test]
+fn a_drop_puts_out_what_burns_within_eight_cells() {
+    let grid = [([0, 0, 0], 0), ([8, -8, 8], 0), ([9, 0, 0], 0), ([9, 0, 0], 3), ([10, 0, 0], 0), ([0, 2, 0], 1)];
+    let g = Geometry::new(faces(&grid), Vec::new(), Vec::new(), vec![faces(&[([0, 2, 0], 1)])], Vec::new());
+    let mut fire = BodyFire::new(1);
+    for (c, t) in grid {
+        fire.add(&g, c, t);
+    }
+    let mut air = Volume::empty(100.0);
+    air.add(crate::fluid::AIR, 100.0);
+    for _ in 0..301 {
+        fire.tick(&g, &still(), &mut [&mut air]);
+    }
+    assert_eq!(fire.count(), 5);
+    fire.live.clear();
+    fire.put_out_near([0, 0, 0]);
+    assert_eq!(burning(&fire), BTreeSet::from([(-1, [9, 0, 0], 0), (-1, [9, 0, 0], 3), (-1, [10, 0, 0], 0)]));
+    assert_eq!(fire.live, [Live { record: -1, key: morton([9, 0, 0]), kind: 0 }]);
+    // What is left goes out with the next, and the tick after asks for
+    // event 152.
+    fire.put_out_near([10, 5, 0]);
+    assert_eq!(fire.count(), 0);
+    assert!(fire.live.is_empty() && !fire.is_quiet());
+    assert!(fire.tick(&g, &still(), &mut [&mut air]).out);
+    assert!(fire.is_quiet());
+}
+
 #[test]
 fn cells_under_the_water_of_their_compartment_go_out() {
     let grid = [([0, 0, 0], 0), ([0, 3, 0], 0)];

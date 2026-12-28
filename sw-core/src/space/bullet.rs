@@ -32,9 +32,6 @@
 //! * a rope ([`super::Space::add_soft_rope`]): the soft body of the
 //!   original (`sw_bullet::World::add_rope`), anchored to its two bodies.
 
-mod trees;
-pub use trees::TreeBody;
-
 use crate::hash::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -102,9 +99,11 @@ pub(super) fn compound(children: &[(Pose, SharedShape)], cores: &[([f64; 3], f64
 /// number).
 const GROUND: u64 = 0;
 const GROUND_OBJECT: u64 = 1 << 62;
+/// From here on [`super::GroundObject::id`] is that of a standing tree.
+const GROUND_TREE: u32 = 0x4000_0000;
 
 fn is_ground(user: u64) -> bool {
-    user == GROUND || (user & GROUND_OBJECT != 0 && user != u64::MAX)
+    user == GROUND || (user & GROUND_OBJECT != 0 && user != u64::MAX) || sw_bullet::tree_of(user).is_some()
 }
 
 /// The Bullet side of a space.
@@ -237,12 +236,17 @@ impl Side {
 impl Side {
     /// The object of the ground a Bullet user value is, if it is one.
     fn ground_object(&self, user: u64) -> Option<super::GroundObject> {
-        // A tree stands still, at its own place in the world.
-        if user == GROUND || trees::is_tree(user) {
+        if user == GROUND {
             return Some(super::GroundObject::PLAIN);
         }
         if !is_ground(user) {
             return None;
+        }
+        // A standing tree is an object of its own; what is held on to on
+        // it stays where it is, whichever way its axes point.
+        if let Some((cell, tree)) = sw_bullet::tree_of(user) {
+            let origin = self.world.tree_place(cell, tree)?;
+            return Some(super::GroundObject { id: GROUND_TREE | (cell << 16 | tree) & (GROUND_TREE - 1), origin, axes: super::GroundObject::PLAIN.axes });
         }
         let id = (user & !GROUND_OBJECT) as u32;
         self.grounds.get(id.checked_sub(1)? as usize).copied()
@@ -864,6 +868,38 @@ impl Space {
         }
     }
 
+    /// The trees' bodies ([`super::trees`]).
+    pub(super) fn bullet_trees(&mut self, op: super::trees::TreeOp) {
+        use super::trees::TreeOp;
+        if let TreeOp::Trunk { handle, half, up, mass } = op {
+            let mut shape = Compound::new();
+            shape.add_box(sw_bullet::Pose::at([0.0, up, 0.0]), half, 0);
+            self.bullet_body(handle, shape, mass, None, None, 0.5);
+            return;
+        }
+        let Some(side) = self.side() else { return };
+        match op {
+            TreeOp::Leans(leans) => side.world.set_tree_leans(leans),
+            TreeOp::Add { cell, at, trees } => side.world.add_trees(cell, at, trees),
+            TreeOp::Remove { cell } => side.world.remove_trees(cell),
+            TreeOp::Fell { cell, tree } => side.world.remove_tree(cell, tree),
+            TreeOp::Trunk { .. } => {}
+        }
+    }
+
+    pub(super) fn bullet_trees_felled(&self) -> Vec<(u32, u32)> {
+        self.bullet.as_deref().map_or_else(Vec::new, |side| side.world.trees_felled())
+    }
+
+    pub(super) fn bullet_tree_bodies(&self) -> usize {
+        self.bullet.as_deref().map_or(0, |side| side.world.tree_bodies())
+    }
+
+    pub(super) fn bullet_wide_bounds(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {
+        let side = self.bullet.as_deref()?;
+        side.world.wide_aabb(*side.bodies.get(&body.0)?)
+    }
+
     /// A body's place and velocity as Bullet holds them.
     pub(super) fn bullet_body_state(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {
         let side = self.bullet.as_deref()?;
@@ -1086,7 +1122,6 @@ impl Space {
                 impulse: h.impulse,
                 local: h.local,
                 inverse_mass: h.inverse_mass,
-                trees: h.users.map(trees::number),
             })
             .collect()
     }

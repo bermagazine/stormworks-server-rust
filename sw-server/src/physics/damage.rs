@@ -260,9 +260,6 @@ impl Physics {
         let mut guard = STUCK.lock().unwrap_or_else(|e| e.into_inner());
         let stuck = guard.get_or_insert_with(Default::default);
         for (pair, c) in self.space.hard_contacts().into_iter().enumerate() {
-            if self.felled_a_tree(pair) {
-                continue;
-            }
             let pieces = c.bodies.map(|id| id.and_then(|id| self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)));
             if let [Some((a, pa)), Some((b, pb))] = pieces {
                 if a == b && self.bodies[a].links.iter().any(|l| *l == [pa, pb] || *l == [pb, pa]) {
@@ -354,10 +351,7 @@ impl Physics {
         }
         let contacts = self.space.hard_contacts();
         let mut out = Vec::new();
-        for (pair, contact) in contacts.into_iter().enumerate() {
-            if self.felled_a_tree(pair) {
-                continue;
-            }
+        for contact in contacts {
             // A pair with a blade is kept by its impulse alone, above 500
             // N s (`sub_14054B7E0` of v1.15.33: the test of the change of
             // speed is the other branch's, and 6 m/s are written into its
@@ -441,12 +435,34 @@ impl Physics {
             return None;
         }
         let hit = self.space.cast_ray(from, along, length, None)?;
-        let id = hit.body?;
+        let point = [0, 1, 2].map(|i| from[i] + along[i] / length * hit.distance);
+        self.vehicle_hit(hit.body?, point)
+    }
+
+    /// The first thing a drop of a spray meets on its way (v1.15.33
+    /// `sub_1401053D0`, group 127, mask 255), and the vehicle's body where
+    /// that is one.
+    pub(crate) fn spray_ray(&self, from: [f64; 3], to: [f64; 3]) -> Option<sw_core::spray::Met<VehicleHit>> {
+        let (at, body) = if self.space.is_bullet() {
+            let hits = self.space.ray_all(from, to, 127, 255);
+            let first = hits.into_iter().min_by(|a, b| a.fraction.total_cmp(&b.fraction))?;
+            (first.point, first.body)
+        } else {
+            let along = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            let length = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
+            let hit = self.space.cast_ray(from, along, length, None)?;
+            ([0, 1, 2].map(|i| from[i] + along[i] / length * hit.distance), hit.body)
+        };
+        Some(sw_core::spray::Met { at, on: body.and_then(|id| self.vehicle_hit(id, at)) })
+    }
+
+    /// The vehicle a body of the world is a piece of, and where a point of
+    /// it is in the vehicle's grid.
+    fn vehicle_hit(&self, id: sw_core::space::BodyId, point: [f64; 3]) -> Option<VehicleHit> {
         let (at, piece) = self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)?;
         let body = &self.bodies[at];
         let p = &body.pieces[piece];
         let f = self.space.frame(p.id)?;
-        let point = [0, 1, 2].map(|i| from[i] + along[i] / length * hit.distance);
         let local = unturn(f.rotation, [0, 1, 2].map(|i| point[i] - f.centre[i]));
         let grid = [0, 1, 2].map(|i| local[i] + p.centre[i]);
         let bodies = body.piece_of.iter().enumerate().filter(|&(_, &k)| k == piece).map(|(b, _)| b as u32).collect();

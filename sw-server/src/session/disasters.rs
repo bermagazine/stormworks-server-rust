@@ -30,13 +30,11 @@
 //!   event 116, on a vehicle above 120 m); request 67 `strike_lightning`
 //!   zeroes its countdown.
 //!
-//! Not ported (UNVERIFIED in their effect here, see the note): what the
-//! explosion's shell does to the forest and the world fires (neither is
-//! in the rewrite), the tornado's debris
-//! (only seen; their draws of `rand()` are made), what an eruption does (`session::nature`),
-//! what a lightning strike does on a peer besides its flash (the call
-//! `game+2136` vt+296 in `sub_1405FAE70`, not read), the scale map of the
-//! waves (taken as 1).
+//! Not ported (UNVERIFIED in their effect here, see the note): the
+//! tornado's debris (only seen; their draws of `rand()` are made), what an
+//! eruption does (`session::nature`), what a lightning strike does on a
+//! peer besides its flash (the call `game+2136` vt+296 in
+//! `sub_1405FAE70`, not read), the scale map of the waves (taken as 1).
 
 use super::*;
 use sw_core::tornado::{Tornado, Under};
