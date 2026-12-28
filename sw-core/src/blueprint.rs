@@ -410,6 +410,8 @@ pub struct SignalSettings {
     pub sweep_limit: Option<f32>,
     pub sweep_speed: Option<f32>,
     pub ir_laser: bool,
+    /// A laser seeker's (class 56).
+    pub is_infrared: bool,
     pub is_launched: bool,
     /// A flare launcher's (class 49, `sub_140350F60`): `flare_type`
     /// (`+416`), `flare_color` (`+420`), `muzzle_velocity` (`+428`).
@@ -728,8 +730,8 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                     destroy_vehicles: tag.get("destroy_vehicles") != Some("false"),
                 });
             }
-            const SIGNALS: [&str; 9] =
-                ["m_fov_x", "m_fov_y", "m_pitch_angle", "m_sweep_mode", "ir_laser", "is_launched", "flare_type", "flare_color", "muzzle_velocity"];
+            const SIGNALS: [&str; 10] =
+                ["m_fov_x", "m_fov_y", "m_pitch_angle", "m_sweep_mode", "ir_laser", "is_infrared", "is_launched", "flare_type", "flare_color", "muzzle_velocity"];
             if tag.attributes.iter().any(|(name, _)| SIGNALS.contains(name)) {
                 let s = signal(&mut s.signals, here(s.first, &s.bodies));
                 let finite = |name: &str| stated::<f32>(tag, name).filter(|v| v.is_finite());
@@ -738,6 +740,7 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                 s.pitch = finite("m_pitch_angle");
                 s.sweep_mode = stated(tag, "m_sweep_mode");
                 s.ir_laser = tag.get("ir_laser") == Some("true");
+                s.is_infrared = tag.get("is_infrared") == Some("true");
                 s.is_launched = tag.get("is_launched") == Some("true");
                 s.flare_type = stated(tag, "flare_type");
                 s.flare_color = stated(tag, "flare_color");

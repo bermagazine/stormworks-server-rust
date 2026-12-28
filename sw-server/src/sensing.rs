@@ -153,6 +153,12 @@ impl Board {
         &self.transponders
     }
 
+    /// The laser spots of this tick, once every vehicle ticked: what the
+    /// laser seekers see (`sw_core::logic::seeker`).
+    pub fn spots_left(&self) -> std::cell::Ref<'_, Vec<LaserSpot>> {
+        self.next_spots.borrow()
+    }
+
     /// The reports of vehicles by radars this tick, taken off the board:
     /// what the session tells every peer as event 148
     /// (`activate_radar_detector`).

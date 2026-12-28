@@ -485,6 +485,11 @@ impl Moving {
         true
     }
 
+    /// The door with a cell of a body, among [`Moving::doors`].
+    pub fn door_at(&self, body: u32, voxel: [i32; 3]) -> Option<usize> {
+        self.door_cells.get(&(body, voxel)).map(|&d| d as usize)
+    }
+
     /// A door moved by hand at a cell of a body (classes 50, 51: vt+384,
     /// vt+392): whether it is open (`+800`), locked (its "Lock" input as
     /// its last tick read it, `+488`) and sliding (class 51).

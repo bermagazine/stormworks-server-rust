@@ -40,6 +40,7 @@ use sw_proto::Event;
 
 use crate::sensing::{Board, Looking};
 
+pub(crate) mod bombs;
 mod carrying;
 mod characters;
 mod movables;
@@ -55,6 +56,7 @@ mod crossing;
 mod damage;
 mod docks;
 mod magall;
+mod pads;
 mod parts;
 mod welds;
 mod rails;
@@ -62,12 +64,15 @@ mod ropes;
 pub(crate) use ropes::UseHook;
 pub use rails::state_events as rail_state_events;
 mod tools;
+mod seekers;
 mod trees;
 mod vacuum;
 pub mod oil_rig;
 pub(crate) use damage::{pair_contacts, Met, VehicleHit};
 pub use vacuum::LoosePiece;
 mod weapons;
+#[cfg(test)]
+mod weapons_truth;
 pub(crate) use weapons::{Field, Range};
 use crate::vehicle::{Vehicle, MOTION_PERIOD_TICKS};
 
@@ -124,6 +129,8 @@ struct Body {
     welds: Vec<Option<JointId>>,
     /// Its Mag-Alls' ghosts and sockets (`magall`).
     magalls: Vec<magall::Held>,
+    /// What its friction pads hold on to (`pads`), in the logic's order.
+    pads: Vec<sw_core::drive::pad::State>,
     /// Its train bogies' boxes and their sliders to the rails (`rails`).
     bogies: rails::Bogies,
 
@@ -885,7 +892,7 @@ impl Physics {
                     joints[pair] = Some(id);
                 }
                 let links = assembly.links.iter().map(|l| l.pieces).collect();
-                Body { vehicle: vehicle.id, pieces, ids: placed.pieces.clone(), piece_of, joints, links, parts: parts::Placed::default(), told_wheels: Vec::new(), welds: Vec::new(), magalls: Vec::new(), bogies: rails::Bogies::default(), held: false, moving: true, looked: false }
+                Body { vehicle: vehicle.id, pieces, ids: placed.pieces.clone(), piece_of, joints, links, parts: parts::Placed::default(), told_wheels: Vec::new(), welds: Vec::new(), magalls: Vec::new(), pads: Vec::new(), bogies: rails::Bogies::default(), held: false, moving: true, looked: false }
             }
             None => {
                 let world = wheels[0].wheels();
@@ -909,6 +916,7 @@ impl Physics {
                     told_wheels: Vec::new(),
                     welds: Vec::new(),
                     magalls: Vec::new(),
+                    pads: Vec::new(),
                     bogies: rails::Bogies::default(),
                     held: false,
                     moving: true,
@@ -1199,6 +1207,8 @@ impl Physics {
             self.connections.after_tick(vehicle);
             self.after_logic(vehicle, plan);
         }
+        self.seekers_tick(vehicles);
+        self.pads_tick(vehicles);
         // The custom doors' panels: shut or apart, welded or not
         // (`welds`).
         let _after = sw_core::prof::zone(sw_core::prof::Zone::LogicAfter);

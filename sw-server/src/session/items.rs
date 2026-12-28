@@ -9,10 +9,13 @@
 //! launcher's chaff (object 68) flies half a second and becomes a cloud
 //! the radars see (event 118, [`Sessions::chaff_step`]).
 //!
-//! Not here: the flares' and glowsticks' physics bodies
-//! (`sub_140442130`), and a bomb's hold on the vehicle or object it is put
-//! on (`sub_140451320`, `sub_140451750`) (TODO 17); grenades and chaff
-//! have theirs (`physics::movables`).
+//! All of them are to be discarded (`obj+5`, `sub_14049CF80` in each case
+//! of v1.15.33 `sub_1406EF370`): out of every player's reach they go for
+//! good instead of waiting to be loaded again.
+//!
+//! Their bodies in the world are `physics::movables`, a bomb's hold on what
+//! it is put on `physics::bombs`; a flare burns there and goes when it is
+//! over ([`Sessions::flares_step`]).
 
 use sw_core::projectile;
 use sw_proto::object::{Body as ObjectBody, Bomb, Item};
@@ -82,14 +85,16 @@ pub(super) fn facing(at: [f64; 3], along: [f32; 3]) -> [f64; 16] {
     m
 }
 
+/// A place of a request; one that is no number is refused, as in the
+/// requests to drop an item (the objects made here get bodies).
 fn vec3d(body: &[u8], at: usize) -> Option<[f64; 3]> {
     let b = body.get(at..at + 24)?;
-    Some(std::array::from_fn(|i| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes"))))
+    Some(std::array::from_fn(|i| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes")))).filter(|v: &[f64; 3]| v.iter().all(|v| v.is_finite()))
 }
 
 fn vec3f(body: &[u8], at: usize) -> Option<[f32; 3]> {
     let b = body.get(at..at + 12)?;
-    Some(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("4 bytes"))))
+    Some(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("4 bytes")))).filter(|v: &[f32; 3]| v.iter().all(|v| v.is_finite()))
 }
 
 fn u32_at(body: &[u8], at: usize) -> Option<u32> {
@@ -136,6 +141,7 @@ impl Sessions {
             flare_parachute: flags[3] != 0,
             flare_infrared: flags[4] != 0,
             flare_state: 2,
+            is_discard: true,
             movable_velocity: velocity,
             ..Object::new(world.new_object_id(), ObjectBody::Other(kind), facing(at, velocity))
         };
@@ -153,6 +159,7 @@ impl Sessions {
         let Some(world) = self.world.as_mut() else { return };
         let object = Object {
             flare_color: colour.to_le_bytes(),
+            is_discard: true,
             lifespan: GLOWSTICK_LIFE,
             movable_velocity: velocity,
             ..Object::new(world.new_object_id(), ObjectBody::Other(GLOWSTICK), facing(at, velocity))
@@ -164,7 +171,7 @@ impl Sessions {
     pub(super) fn spawn_grenade(&mut self, body: &[u8]) {
         let (Some(at), Some(velocity)) = (vec3d(body, 0), vec3f(body, 24)) else { return };
         let Some(world) = self.world.as_mut() else { return };
-        let object = Object { movable_velocity: velocity, ..Object::new(world.new_object_id(), ObjectBody::Other(GRENADE), facing(at, velocity)) };
+        let object = Object { is_discard: true, movable_velocity: velocity, ..Object::new(world.new_object_id(), ObjectBody::Other(GRENADE), facing(at, velocity)) };
         self.add_loose(object);
     }
 
@@ -178,14 +185,23 @@ impl Sessions {
         let (Some(vehicle_id), Some(body_id), Some(voxel), Some(&component), Some(target)) = (u32_at(body, 0), u32_at(body, 4), body.get(8..20), body.get(20), u32_at(body, 21)) else { return };
         let Some(m) = body.get(25..153) else { return };
         let local: [f64; 16] = std::array::from_fn(|i| f64::from_le_bytes(m[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
+        if !local.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let voxel: [i32; 3] = std::array::from_fn(|i| i32::from_le_bytes(voxel[i * 4..i * 4 + 4].try_into().expect("4 bytes")));
         let transform = if vehicle_id != u32::MAX && body_id != u32::MAX {
-            // The body's rigid; the component's own when it is put on one
-            // (taken as the body's here [I]).
-            let Some(frame) = self.body_transform(vehicle_id, body_id) else { return };
+            // The body's rigid; the door's leaf when it is put on one.
+            let Some(at) = self.world.as_ref().and_then(|w| crate::physics::bombs::body_index(w.spawned(), vehicle_id, body_id)) else { return };
+            let frame = if component == 0 {
+                self.body_transform(vehicle_id, at)
+            } else {
+                self.physics.as_ref().zip(self.world.as_ref()).and_then(|(p, w)| p.door_leaf_frame(w.spawned(), vehicle_id, at, voxel))
+            };
+            let Some(frame) = frame else { return };
             multiply(&frame, &local)
         } else if target != u32::MAX {
-            let Some(parent) = self.loose.iter().find(|o| o.id as u32 == target).map(|o| o.transform) else { return };
+            // The object's rigid body, a character's standing capsule.
+            let Some(parent) = self.physics.as_ref().and_then(|p| p.object_frame(target)) else { return };
             multiply(&parent, &local)
         } else {
             local
@@ -201,7 +217,7 @@ impl Sessions {
             component: component != 0,
             component_voxel: voxel,
         };
-        let object = Object { char_network_peer_id: peer, ..Object::new(world.new_object_id(), ObjectBody::Bomb { item, bomb }, transform) };
+        let object = Object { is_discard: true, char_network_peer_id: peer, ..Object::new(world.new_object_id(), ObjectBody::Bomb { item, bomb }, transform) };
         self.add_loose(object);
     }
 
@@ -254,8 +270,26 @@ impl Sessions {
         }
     }
 
-    /// Where a body of a vehicle is: its transform from its grid to the
-    /// world, columns then place.
+    /// The burning of the flares before the step (`physics::movables`,
+    /// `sub_1402732A0`); one that is over goes, which every peer is told
+    /// (event 79).
+    pub(super) fn flares_step(&mut self) {
+        let Some(physics) = &mut self.physics else { return };
+        let mut seed = self.host_seed;
+        let mut rand = || {
+            seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+            (seed >> 16) & 0x7FFF
+        };
+        let over = physics.flares_tick(&mut self.loose, &mut rand);
+        self.host_seed = seed;
+        for object_id in over {
+            self.loose.retain(|o| o.id as u32 != object_id);
+            self.tell_everyone(&Event::RemoveObject { object_id });
+        }
+    }
+
+    /// Where a body of a vehicle is: the transform of its rigid body
+    /// (`body+1728`), columns then its centre of mass.
     fn body_transform(&self, vehicle_id: u32, body: u32) -> Option<[f64; 16]> {
         let vehicle = self.world.as_ref()?.spawned().iter().find(|v| v.id == vehicle_id)?;
         let centre = *vehicle.definition.centres.get(body as usize)?;
@@ -347,6 +381,7 @@ mod tests {
         }).collect();
         let [f] = &added[..] else { panic!("{got:?}") };
         assert_eq!((f.kind(), f.flare_color, f.flare_smoke, f.flare_parachute, f.flare_infrared, f.flare_state), (63, [0x44, 0x33, 0x22, 0x11], true, false, true, 2));
+        assert!(f.is_discard);
         assert_eq!(f.position(), [1.0, 30.0, 2.0]);
         assert_eq!(got.iter().filter(|i| i.type_id == 146).map(|i| i.body.clone()).collect::<Vec<_>>(), [flare[..40].to_vec()]);
 
@@ -357,6 +392,161 @@ mod tests {
         }
         assert_eq!(told.iter().filter(|i| i.type_id == 155).count(), 1);
         assert!(!s.loose.iter().any(|o| o.kind() == GRENADE));
+    }
+
+    /// In the world, with bodies for what is thrown.
+    fn with_bodies() -> (Sessions, ServerConfig) {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        tick(&mut s, &cfg, &[Message::Handshake(good_handshake())]);
+        tick(&mut s, &cfg, &[Message::SetLoaded]);
+        s.set_physics(None);
+        (s, cfg)
+    }
+
+    /// What has a body stays where an addon (`setObjectPos`) or the
+    /// streamer's batch puts it, falling on as it did, and its object has
+    /// its body's speed (`sub_14049BFF0`, v1.15.33).
+    #[test]
+    fn a_falling_object_is_put_elsewhere_and_falls_on() {
+        use sw_script::addon::Host;
+        let (mut s, cfg) = with_bodies();
+        let mut stick = throw([1.0, 500.0, 2.0], [0.0, 1.0, 0.0]);
+        stick.extend(0x11223344u32.to_le_bytes());
+        tick(&mut s, &cfg, &[ask(88, stick)]);
+        let id = s.loose.last().unwrap().id as u32;
+        for _ in 0..60 {
+            tick(&mut s, &cfg, &[]);
+        }
+        let now = |s: &Sessions| s.loose.iter().find(|o| o.id as u32 == id).map(|o| (o.position(), o.movable_velocity)).unwrap();
+        let (at, velocity) = now(&s);
+        assert!(at[1] < 499.0 && velocity[1] < -7.0, "{at:?} {velocity:?}");
+        s.begin_tick((s.network_tick() as u64 + 1) * 16, 16);
+        assert!(crate::session::addon::Game { s: &mut s }.set_object_pos(id, [50.0, 400.0, 60.0]));
+        s.end_tick();
+        tick(&mut s, &cfg, &[]);
+        let (at, faster) = now(&s);
+        assert!((at[0] - 50.0).abs() < 0.1 && (at[1] - 400.0).abs() < 0.6 && (at[2] - 60.0).abs() < 0.1, "{at:?}");
+        assert!(faster[1] < velocity[1], "{faster:?}");
+        s.move_batch(&crate::streamer::Move { offset: [1000.0, 0.0, 0.0], objects: vec![id], vehicles: Vec::new() });
+        tick(&mut s, &cfg, &[]);
+        assert!((now(&s).0[0] - 1050.0).abs() < 0.1, "{:?}", now(&s));
+    }
+
+    /// Request 92's body for a bomb on an object, or on nothing.
+    fn bomb(on: u32, m: [f64; 16]) -> Vec<u8> {
+        let mut b: Vec<u8> = [u32::MAX, u32::MAX, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        b.push(0);
+        b.extend(on.to_le_bytes());
+        b.extend(m.iter().flat_map(|v| v.to_le_bytes()));
+        b
+    }
+
+    /// A bomb the streamer lets go of is gone for good (`obj+5`), and what
+    /// it hung on goes on. One whose object goes in the very tick it is put
+    /// on it falls.
+    #[test]
+    fn an_unloaded_bomb_is_gone_and_one_on_nothing_left_falls() {
+        let (mut s, cfg) = with_bodies();
+        let at = facing([0.5, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let mut stick = throw([1.0, 900.0, 2.0], [0.0; 3]);
+        stick.extend(0u32.to_le_bytes());
+        tick(&mut s, &cfg, &[ask(88, stick)]);
+        let glow = s.loose.last().unwrap().id as u32;
+        tick(&mut s, &cfg, &[ask(92, bomb(glow, at))]);
+        let id = s.loose.last().unwrap().id as u32;
+        for _ in 0..5 {
+            tick(&mut s, &cfg, &[]);
+        }
+        let ids = |o: &Object| match &o.body {
+            ObjectBody::Bomb { bomb, .. } => (bomb.vehicle_id, bomb.body_id, bomb.unique_id),
+            _ => unreachable!(),
+        };
+        let place = |s: &Sessions, id: u32| s.loose.iter().find(|o| o.id as u32 == id).unwrap().position();
+        assert_eq!(ids(s.loose.last().unwrap()), (-1, -1, glow as i32));
+        s.let_object_go(id);
+        assert!(s.streamer.away.iter().all(|o| o.id as u32 != id));
+        let from = place(&s, glow);
+        for _ in 0..60 {
+            tick(&mut s, &cfg, &[]);
+        }
+        assert!(place(&s, glow)[1] < from[1] - 3.0);
+        // The object goes in the tick of the request.
+        tick(&mut s, &cfg, &[ask(92, bomb(glow, at))]);
+        let id = s.loose.last().unwrap().id as u32;
+        s.loose.retain(|o| o.id as u32 != glow);
+        let from = place(&s, id);
+        for _ in 0..60 {
+            tick(&mut s, &cfg, &[]);
+        }
+        assert_eq!(ids(s.loose.last().unwrap()), (-1, -1, -1));
+        assert!(place(&s, id)[1] < from[1] - 3.0, "it falls");
+    }
+
+    /// Numbers that are none in the requests that make bodies: refused, and
+    /// the world goes on. A matrix that turns nothing makes a bomb all the
+    /// same.
+    #[test]
+    fn requests_with_no_numbers_make_nothing() {
+        let (mut s, cfg) = with_bodies();
+        let there = s.loose.len();
+        let tail = |mut b: Vec<u8>, more: usize| {
+            b.extend(vec![0; more]);
+            b
+        };
+        for bad in [f64::NAN, f64::INFINITY] {
+            for (at, velocity) in [([0.0, bad, 0.0], [0.0; 3]), ([0.0, 90.0, 0.0], [0.0, bad as f32, 0.0])] {
+                let asks = [ask(87, tail(throw(at, velocity), 14)), ask(88, tail(throw(at, velocity), 4)), ask(95, throw(at, velocity))];
+                for a in asks {
+                    tick(&mut s, &cfg, &[a]);
+                }
+            }
+            let mut m = facing([0.0, 90.0, 0.0], [0.0, 0.0, 1.0]);
+            m[5] = bad;
+            tick(&mut s, &cfg, &[ask(92, bomb(u32::MAX, m))]);
+        }
+        assert_eq!(s.loose.len(), there);
+        tick(&mut s, &cfg, &[ask(92, bomb(u32::MAX, [0.0; 16]))]);
+        for far in [1e30, f64::MAX] {
+            tick(&mut s, &cfg, &[ask(92, bomb(u32::MAX, [far; 16])), ask(95, throw([far, 0.0, -far], [f32::MAX; 3]))]);
+        }
+        let mut stick = throw([1.0, 500.0, 2.0], [0.0; 3]);
+        stick.extend(0u32.to_le_bytes());
+        tick(&mut s, &cfg, &[ask(88, stick)]);
+        for _ in 0..60 {
+            tick(&mut s, &cfg, &[]);
+        }
+        let stick = s.loose.iter().find(|o| o.kind() == GLOWSTICK).unwrap().position();
+        assert!(stick[1] < 496.0 && stick[1] > 490.0, "{stick:?}");
+    }
+
+    /// An object with a lifespan goes once it is older than it, not when it
+    /// is as old (`sub_14049BFF0`, v1.15.33), and everybody is told.
+    #[test]
+    fn an_object_goes_when_it_is_older_than_its_lifespan() {
+        let cfg = ServerConfig::default();
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        tick(&mut s, &cfg, &[Message::Handshake(good_handshake())]);
+        tick(&mut s, &cfg, &[Message::SetLoaded]);
+        let mut stick = throw([1.0, 30.0, 2.0], [0.0, 1.0, 0.0]);
+        stick.extend(0x11223344u32.to_le_bytes());
+        tick(&mut s, &cfg, &[ask(88, stick)]);
+        let o = s.loose.iter_mut().find(|o| o.kind() == GLOWSTICK).expect("a glowstick");
+        o.lifespan = o.time_alive + 3;
+        let id = o.id as u32;
+        let mut ticks = 0;
+        let told = loop {
+            ticks += 1;
+            assert!(ticks < 10);
+            let out = tick(&mut s, &cfg, &[]);
+            if !s.loose.iter().any(|o| o.id as u32 == id) {
+                break items(&out);
+            }
+        };
+        assert_eq!(ticks, 4);
+        assert!(told.iter().any(|i| i.type_id == 79 && i.body[..4] == id.to_le_bytes()), "{told:?}");
     }
 
     #[test]

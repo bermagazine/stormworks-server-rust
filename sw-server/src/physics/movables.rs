@@ -1,7 +1,8 @@
 //! The loose objects the host keeps as physics bodies
 //! (`sw_core::movable`, `space::movables`): its own casings (object 64),
-//! dropped items (65), grenades (67), a flare launcher's chaff (68),
-//! glowsticks (71), pieces of coal and ore, loot crates and the props
+//! dropped items (65), bombs (66, `bombs`), grenades (67), hand flares (57),
+//! a flare launcher's flares (62, 63) and chaff (68), glowsticks (71),
+//! pieces of coal and ore, loot crates and the props
 //! (v1.15.33 `sub_14049A440`). Each tick before the
 //! step the water acts on them (`sub_140405430`); after it the objects are
 //! where their bodies are, which is what joiners are sent (`add_object`)
@@ -11,40 +12,44 @@
 //! A body needs the ground under it: an object on a tile whose ground is
 //! not in the space yet asks for it (`physics::ground_ahead`) and gets its
 //! body when it is made, staying where it is until then. The original's
-//! tiles are all there before its objects are loaded.
+//! tiles are all there before its objects are loaded. A bomb needs what it
+//! hangs on instead ([`Physics::can_hang`]).
 //!
-//! Not given bodies here: bombs (66: the host makes their movable with
-//! collision flags 5 or 4 and holds them to what they hang on,
-//! `sub_140451320`), flares (`sub_140495CB0`: their parachutes are not
-//! ported), and the objects of a recorded world until one is picked up
-//! (`session::carrying`).
+//! Not given bodies here: the objects of a recorded world until one is
+//! picked up (`session::carrying`).
 
 use std::collections::HashMap;
 
+use sw_core::flare::{self, Burn};
 use sw_core::movable::{self, Shape, Wet};
 use sw_core::space::BodyId;
 use sw_proto::object::{Body as ObjectBody, Object};
 
-use super::Physics;
+use super::{bombs, Physics};
 
 /// A loose object's movable.
 #[derive(Debug, Clone)]
-struct Loose {
+pub(super) struct Loose {
     /// The object's id and type.
     id: u32,
     object_type: u32,
     /// The movable type.
     kind: u32,
-    body: BodyId,
+    pub(super) body: BodyId,
     shape: Shape,
     wet: Wet,
+    /// What a bomb hangs on.
+    pub(super) held: Option<bombs::Held>,
+    /// A flare's burning; `None` for what is none, and before its first
+    /// tick.
+    burn: Option<Burn>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Movables {
-    list: Vec<Loose>,
+    pub(super) list: Vec<Loose>,
     /// Where each object is in `list`.
-    places: HashMap<u32, usize>,
+    pub(super) places: HashMap<u32, usize>,
 }
 
 impl Movables {
@@ -70,12 +75,17 @@ pub(crate) fn movable_of(object: &Object) -> Option<u32> {
         // The chaff: a movable of type 53 at scale 1 with the object's
         // velocity (`sub_140446830` case 68 -> `sub_140441C80`).
         ObjectBody::Other(68) => Some(movable::CHAFF),
+        // The flares, and the glowstick (cases 57, 62, 63 and 71).
+        ObjectBody::Other(57) => Some(movable::FLARE),
+        ObjectBody::Other(62) => Some(movable::FLARE_CARTRIDGE),
+        ObjectBody::Other(63) => Some(movable::CHAFF),
         ObjectBody::Other(71) => Some(movable::GLOWSTICK),
+        ObjectBody::Bomb { .. } => Some(movable::BOMB),
         // Ore (69): its item's `uses` say of what, and this block of the
         // object is not written for its type.
         ObjectBody::Other(69) => Some(movable::of_piece(0)),
-        // Flares, fires: see above.
-        ObjectBody::Other(57 | 58 | 62 | 63) => None,
+        // A fire has none.
+        ObjectBody::Other(58) => None,
         ObjectBody::Other(kind) => Some(movable::of_prop(*kind)),
         _ => None,
     }
@@ -114,11 +124,12 @@ fn placeable(at: [f64; 3]) -> bool {
 }
 
 /// The scale an object's movable is made at: 1 for a dropped item, the
-/// chaff and a glowstick, the object's `movable_scale` for the others.
+/// flares, the chaff and the glowstick, the object's `movable_scale` for
+/// the others.
 fn scale_of(object: &Object) -> f32 {
     match &object.body {
         ObjectBody::Item(item) if item.item != PIECE => 1.0,
-        ObjectBody::Other(68 | 71) => 1.0,
+        ObjectBody::Other(57 | 62 | 63 | 68 | 71) => 1.0,
         _ => object.movable_scale,
     }
 }
@@ -160,12 +171,23 @@ impl Physics {
                 continue;
             }
             let (at, turn) = pose_of(&object.transform);
-            if !self.ground_ready(at) {
+            // A turn that is no number would spoil the world.
+            if !turn.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let ready = match &object.body {
+                ObjectBody::Bomb { bomb, .. } => self.can_hang(bomb, objects),
+                _ => self.ground_ready(at),
+            };
+            if !ready {
                 continue;
             }
             let (body, shape) = self.space.add_movable(kind, scale_of(object), at, turn, object.movable_velocity);
             self.movables.places.insert(id, self.movables.list.len());
-            self.movables.list.push(Loose { id, object_type: object.kind(), kind, body, shape, wet: Wet::default() });
+            self.movables.list.push(Loose { id, object_type: object.kind(), kind, body, shape, wet: Wet::default(), held: None, burn: None });
+            if let ObjectBody::Bomb { bomb, .. } = &object.body {
+                self.space.set_movable_flags(body, bombs::flags_of(bomb));
+            }
             there += 1;
         }
         if there == self.movables.list.len() {
@@ -214,6 +236,40 @@ impl Physics {
         for l in &mut self.movables.list {
             self.space.movable_tick(l.body, l.kind, l.shape, 0.0, &mut l.wet);
         }
+    }
+
+    /// The flares' tick (`sub_1402732A0`, after the water's): the wind and
+    /// the air on each, and how it burns, which its object is told
+    /// (`flare_state`). Returns the flares that are over: their objects go
+    /// (the end of `sub_14049BFF0`). `rand` is the server's `rand()`, taken
+    /// when a flare's record is made.
+    pub(crate) fn flares_tick(&mut self, objects: &mut [Object], rand: &mut dyn FnMut() -> u32) -> Vec<u32> {
+        let mut over = Vec::new();
+        for object in objects.iter_mut().filter(|o| matches!(o.kind(), 57 | 62 | 63)) {
+            let Movables { list, places } = &mut self.movables;
+            let Some(l) = places.get(&(object.id as u32)).and_then(|&at| list.get_mut(at)) else { continue };
+            let burn = l.burn.get_or_insert_with(|| {
+                // A hand flare's are constants whatever its object says
+                // (v1.15.33 `sub_14049A440` case 57): smoke, no parachute.
+                let (smoke, parachute) = if l.object_type == 57 { (true, false) } else { (object.flare_smoke, object.flare_parachute) };
+                Burn::new(object.flare_state, smoke, parachute, l.object_type == 62, &mut *rand)
+            });
+            let Some(at) = self.space.mass_centre(l.body) else { continue };
+            let drift = burn.tick(at[1], self.board.weather.wind_at(at));
+            if drift.rouse {
+                self.space.push(l.body, drift.push.map(f64::from), at, sw_core::space::Wake::Always);
+            }
+            self.space.set_movable_damping(l.body, drift.damping.0, drift.damping.1);
+            // An unlit one is lit by its object's state.
+            if object.flare_state == flare::FUSE && burn.state == flare::UNLIT {
+                burn.state = flare::FUSE;
+            }
+            object.flare_state = burn.state;
+            if burn.state == flare::GONE {
+                over.push(l.id);
+            }
+        }
+        over
     }
 
     /// Where a loose object's body is now, as the game's 4x4, and its
@@ -273,6 +329,89 @@ impl Physics {
 mod tests {
     use super::super::Physics;
     use sw_proto::object::{Body as ObjectBody, Object};
+
+    fn unturned(at: [f64; 3]) -> [f64; 16] {
+        super::matrix_of(at, [0.0, 0.0, 0.0, 1.0])
+    }
+
+    /// Under Bullet: a hand flare falls, lights after its fuse and burns
+    /// out; one with a parachute falls slowly once it is lit (at 3 km the
+    /// air lets it fall at 10 / -ln(1 - 0.98 * 0.69) m/s, about 9).
+    #[test]
+    fn flares_fall_burn_and_go() {
+        use sw_core::space::{with_backend, Backend};
+        with_backend(Backend::Bullet, || {
+            let mut physics = Physics::new(None, Vec::new());
+            let flare = |id, kind, parachute| Object { flare_state: 2, flare_parachute: parachute, ..Object::new(id, ObjectBody::Other(kind), unturned([id as f64 * 5.0, 3000.0, 0.0])) };
+            // A hand flare has no parachute, whatever its object says.
+            let mut loose = vec![flare(1, 57, true), flare(2, 62, true), Object::new(3, ObjectBody::Other(71), unturned([20.0, 3000.0, 0.0]))];
+            let mut tick = |loose: &mut Vec<Object>| {
+                physics.keep_movables(loose);
+                physics.movables_tick();
+                let over = physics.flares_tick(loose, &mut || 0);
+                physics.step(&mut [], 1);
+                let falls: Vec<f32> = [1, 2, 3].iter().map(|id| physics.movable_state(*id).map_or(f32::NAN, |s| s.1[1])).collect();
+                (over, falls)
+            };
+            let mut seen = Vec::new();
+            for _ in 0..600 {
+                let (over, falls) = tick(&mut loose);
+                assert!(over.is_empty());
+                seen.push((loose[0].flare_state, loose[1].flare_state, falls));
+            }
+            assert_eq!((seen[11].0, seen[12].0), (2, 3), "0.2 s of fuse");
+            assert_eq!((seen[119].1, seen[120].1), (2, 3), "2 s under a parachute");
+            let f = &seen[599].2;
+            println!("flares: falling at {f:?} after 10 s");
+            assert!(f[0] < -25.0, "the hand flare: {f:?}");
+            assert!(f[1] > -11.0 && f[1] < -7.0, "the parachute in the thin air: {f:?}");
+            assert!(f[2] < -60.0, "the glowstick has no damping: {f:?}");
+            // 60 s less than what has passed, 30 s more, and it goes.
+            let mut left = 0;
+            while tick(&mut loose).0 != [2] {
+                left += 1;
+                assert!(left < 6000);
+            }
+            assert_eq!((loose[0].flare_state, loose[1].flare_state), (3, 5));
+            assert!((4900..5050).contains(&left), "{left}");
+        });
+    }
+
+    /// How the original's fell from 400 m, let go at 1 m/s along z in calm
+    /// air (v1.15.33, 2026-12-28): a glowstick with nothing to hold it, a
+    /// flare of a gun and a hand flare in the air's damping. The hand
+    /// flare's way along z had a little of the wind in it and is not looked
+    /// at.
+    #[test]
+    fn flares_and_glowsticks_fall_as_the_originals() {
+        use sw_core::space::{with_backend, Backend};
+        // Metres fallen, 20 ticks apart.
+        let stick = [0.0138, 0.7404, 2.5705, 5.5044, 9.5419, 14.6833, 20.9285, 28.2777, 36.7311, 46.2887];
+        let flare = [0.0065, 0.6609, 2.3371, 4.9654, 8.4811, 12.8236, 17.9365, 23.7671, 30.2663, 37.3881];
+        with_backend(Backend::Bullet, || {
+            for (kind, first, seen) in [(71, 3, stick), (63, 2, flare), (57, 2, flare)] {
+                let mut physics = Physics::new(None, Vec::new());
+                let mut let_go = Object { flare_state: 2, ..Object::new(1, ObjectBody::Other(kind), unturned([0.0, 399.946, 0.0])) };
+                let_go.movable_velocity = [0.0, 0.0, 1.0];
+                let mut loose = vec![let_go];
+                let mut fell = Vec::new();
+                for tick in 1..=first + 180 {
+                    physics.keep_movables(&loose);
+                    physics.movables_tick();
+                    physics.flares_tick(&mut loose, &mut || 0);
+                    physics.step(&mut [], tick);
+                    if tick % 20 == first {
+                        fell.push(399.946 - physics.movable_state(1).unwrap().0[13]);
+                    }
+                }
+                println!("flares: {kind} fell {fell:.4?}");
+                assert_eq!(fell.len(), seen.len());
+                for (f, s) in fell.iter().zip(seen) {
+                    assert!((f - s).abs() < 0.002 + 0.002 * s, "{kind}: {f} for {s}");
+                }
+            }
+        });
+    }
 
     /// Under Bullet: a grenade let go 3 m above a calm sea falls into it
     /// and is held up by the water's push (`sub_140405430`: up to `0.3 m`

@@ -7,8 +7,9 @@
 //! the type its ammunition and whether it is spent give ([`of_casing`]), a
 //! dropped item (65) of its item's type ([`of_item`]), a piece of coal or
 //! ore (69, or item 28) of its kind's ([`of_piece`]), a bomb (66, type 99),
-//! a grenade (67, type 110), a loot crate ([`of_loot`]), the props
-//! ([`of_prop`]), and the flares, not ported here. Its size is the
+//! a grenade (67, type 110), the flares (57, 62, 63), chaff (68) and a
+//! glowstick (71), a loot crate ([`of_loot`]) and the props ([`of_prop`]).
+//! Its size is the
 //! type's ([`size`]) times the object's `movable_scale` (1 for an item),
 //! its mass the type's density ([`density`]) times the scale cubed
 //! (`sub_140408130`). The body (`sub_1404012F0`) is a box of those
@@ -62,9 +63,12 @@ pub const GRENADE: u32 = 110;
 /// A flare launcher's chaff (`sub_140446830` case 68), as its flares are
 /// (case 63).
 pub const CHAFF: u32 = 53;
-
-/// A glowstick (object 71, 0x14049A440: at scale 1).
+/// A hand flare, a flare gun's flare with smoke and a glowstick (v1.15.33
+/// `sub_14049A440` cases 57, 62 and 71: all at scale 1).
+pub const FLARE: u32 = 51;
+pub const FLARE_CARTRIDGE: u32 = 52;
 pub const GLOWSTICK: u32 = 146;
+
 /// A drill rod (object 73): its body is `space::rods`'.
 pub const ROD: u32 = 163;
 

@@ -40,6 +40,7 @@ pub mod explosion;
 pub mod fire;
 pub mod drive;
 pub mod fish;
+pub mod flare;
 pub mod flight;
 pub mod fluid;
 pub mod forest;

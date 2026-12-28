@@ -37,6 +37,7 @@ pub mod disc;
 pub mod engine;
 pub mod modular;
 pub mod motor;
+pub mod pad;
 pub mod power;
 pub mod propeller;
 pub mod rudder;

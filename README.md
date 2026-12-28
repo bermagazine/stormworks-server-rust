@@ -38,14 +38,16 @@ builds.
   character is kept between visits.
 - **Vehicles:** spawning from a workbench or a file, returning to the editor,
   wheels, tracks, skis, engines (modular ones included), propellers, rotors,
-  wings, rocket and jet engines, pistons, hinges, doors, winches, ropes, nets,
-  sails, connectors, trains, steam, reactors, fluids and gases, electricity.
+  wings, rocket and jet engines, pistons, hinges, doors, friction pads, winches,
+  ropes, nets, sails, connectors, trains, steam, reactors, fluids and gases,
+  electricity.
 - **Flooding:** water, air and gas pass through open doors, hatches, docked doors
   and breaches; a hull gets heavier, settles and sinks, and a boat floats in a
   flooded hold.
 - **Logic:** logic gates, microcontrollers and their Lua, sensors, radars,
   cameras.
-- **Weapons:** guns, missiles, warheads, damage, fire, EMP.
+- **Weapons:** guns, missiles with radar and laser seekers, warheads, bombs that
+  hold on to what they are placed on, flares, damage, fire, EMP.
 - **World:** the map is made from the `seed` as the original makes it, with the
   arid and space DLC lands; terrain and collisions from the game's data, waves,
   weather, wind, time of day, tornadoes, buying islands. Trees stop vehicles and

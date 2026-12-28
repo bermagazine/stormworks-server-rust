@@ -195,8 +195,9 @@ impl Sessions {
         // other way round (case 96, 0x14069FA67..0x14069FAAD: xmm7 = -pi,
         // xmm6 = pi from 0x140699128). The velocity goes to `obj+0x510`
         // and the body only when the object has a physics body after it is
-        // added (0x14069FBAD..0x14069FC52); here it is always set.
-        let object = Object { lifespan: lifespan(kind), movable_velocity: velocity, ..Object::new(world.new_object_id(), Body::Item(item), transform) };
+        // added (0x14069FBAD..0x14069FC52); here it is always set. Out of
+        // everyone's reach it is gone (`+5`, v1.15.33 `sub_1406EF370`).
+        let object = Object { lifespan: lifespan(kind), is_discard: true, movable_velocity: velocity, ..Object::new(world.new_object_id(), Body::Item(item), transform) };
         match object.encode() {
             Ok(data) => self.tell_everyone(&Event::AddObject { object_id: object.id as u32, data }),
             Err(e) => self.warn(format!("could not encode a piece of coal: {e}")),
@@ -245,6 +246,7 @@ mod tests {
         let [piece] = &added(&out, 1)[..] else { panic!() };
         assert_eq!((piece.kind(), piece.position(), piece.lifespan, piece.movable_velocity), (65, [1.0, 25.0, 2.0], 14400, [0.0, 2.0, 0.0]));
         assert_eq!(piece.body, Body::Item(Item { item: 28, uses: 7, ..Item::EMPTY }));
+        assert!(piece.is_discard);
         // Turned, but still a rotation.
         let m = piece.transform;
         let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);

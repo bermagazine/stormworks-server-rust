@@ -125,6 +125,11 @@ impl Placed {
 }
 
 impl Placed {
+    /// The leaf of a door, by its place among the logic's doors.
+    pub(super) fn door_leaf(&self, door: usize) -> Option<BodyId> {
+        self.doors.get(door).copied().flatten().map(|(leaf, _)| leaf)
+    }
+
     /// Whether a tick of the drive moves, after the vehicle's logic,
     /// something of these that another vehicle's tick can meet in the
     /// world: a class-41 wheel's ball ([`move_balls`]), a class-4 wheel's
@@ -151,6 +156,21 @@ impl Placed {
     /// ([`Placed::owned`]).
     pub(super) fn owner_of(&self, id: BodyId) -> Option<u32> {
         self.owned.iter().find(|(b, _)| *b == id).map(|(_, body)| *body)
+    }
+
+    /// The document body of the component a part's owner record names
+    /// (`obj+192`'s `+16`, v1.15.33): the copies of a class-41 wheel's ball
+    /// (`sub_140310970`), a door's leaf (`sub_14033DF80`, `sub_14033FA90`),
+    /// a pressure plate's sphere (`sub_14032AEF0`) and a rotor's or a
+    /// propeller's blades (`sub_1402A4A30`, `sub_1402BC270`) do. A class-4
+    /// wheel's ball (`sub_14030C610`) and a ski (`sub_1403878A0`) carry the
+    /// body's own record, which names none.
+    pub(super) fn component_body(&self, id: BodyId, moving: &Moving, drive: &Train) -> Option<u32> {
+        let at = |list: &[Option<(BodyId, JointId)>]| list.iter().position(|made| made.is_some_and(|(b, _)| b == id));
+        self.owner_of(id)
+            .or_else(|| at(&self.plates).and_then(|i| moving.plates.get(i)).map(|p| p.body))
+            .or_else(|| at(&self.rotors).and_then(|i| drive.rotors.get(i)).map(|r| r.body))
+            .or_else(|| at(&self.propellers).and_then(|i| drive.propellers.get(i)).map(|p| p.body))
     }
 
     /// The parts' bodies whose owner record is of kind 1, a vehicle's, as
@@ -836,7 +856,7 @@ pub(super) fn skis(space: &mut Space, placed: &mut Placed, own: &[BodyId], piece
 
 /// A number for a thing a wheel's tyre touches: a body's (odd), or one of
 /// the ground's objects (this bit and its number).
-fn object_of(body: Option<BodyId>) -> u64 {
+pub(super) fn object_of(body: Option<BodyId>) -> u64 {
     use std::hash::{Hash, Hasher};
     body.map_or(GROUND_OBJECTS, |id| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -845,11 +865,11 @@ fn object_of(body: Option<BodyId>) -> u64 {
     })
 }
 
-const GROUND_OBJECTS: u64 = 1 << 63;
+pub(super) const GROUND_OBJECTS: u64 = 1 << 63;
 
 /// A body's frame as the original's f64 matrix has it: its centre of mass
 /// and the columns of its turn.
-fn frame_of(centre: [f64; 3], rotation: [f32; 4]) -> disc::Frame64 {
+pub(super) fn frame_of(centre: [f64; 3], rotation: [f32; 4]) -> disc::Frame64 {
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| crate::vehicle::rotate(rotation, e));
     disc::Frame64 { origin: centre, axes }
 }
@@ -951,6 +971,7 @@ mod tests {
     use crate::vehicle::{Definition, Vehicle};
     use sw_core::definition::{Catalog, ComponentDefinition, LogicNode, Surface, Voxel, Wheel};
     use sw_core::drive::attributes::Attributes;
+    use sw_core::space::BodyId;
     use sw_proto::Transform;
 
     fn cell(position: [i32; 3]) -> Voxel {
@@ -1318,6 +1339,35 @@ mod tests {
             last.push((pressed(&vehicles), plate(&vehicles)));
         }
         (free.0 > 0, free.1, last)
+    }
+
+    /// Under Bullet: a pressure plate's sphere names its component, and so
+    /// the body that is on; a class-4 wheel's ball names none.
+    #[test]
+    fn a_part_names_its_component_or_none() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            let mut catalog = ski_catalog();
+            let block = |name: &str, x: i32| format!("<c d=\"{name}\"><o r=\"{PLAIN}\"><vp x=\"{x}\"/></o></c>");
+            let deck = format!("<vehicle><bodies><body unique_id=\"1\"><components>{}{}</components></body><body unique_id=\"2\"><components>{}{}</components></body></bodies></vehicle>", block("heavy", 0), block("heavy", 1), block("heavy", 10), block("plate", 11));
+            let mut physics = Physics::new(None, Vec::new());
+            let mut vehicles = [vehicle(&deck, &mut catalog, 1, [0.0, 50.0, 0.0]), vehicle(&cart(0.0), &mut catalog, 2, [50.0, 50.0, 0.0])];
+            for v in &mut vehicles {
+                assert!(physics.add(v));
+            }
+            let named = |at: usize, id: BodyId| {
+                let logic = vehicles[at].logic.as_ref().unwrap();
+                physics.bodies[at].parts.component_body(id, logic.moving(), logic.drive())
+            };
+            let sphere = physics.bodies[0].parts.plates[0].unwrap().0;
+            assert_eq!(named(0, sphere), Some(1));
+            let ball = physics.bodies[1].parts.discs[0].unwrap().0;
+            assert_eq!(named(1, ball), None);
+            // A pad goes through the sphere when it is on the sphere's own
+            // body, and holds on to it from another; the ball it always holds.
+            assert!(physics.passed_by_pad(0, 1, sphere, vehicles[0].logic.as_ref().unwrap()));
+            assert!(!physics.passed_by_pad(0, 0, sphere, vehicles[0].logic.as_ref().unwrap()));
+            assert!(!physics.passed_by_pad(1, 0, ball, vehicles[1].logic.as_ref().unwrap()));
+        });
     }
 
     /// Under Bullet: pressure plates (100 N each) say nothing while free or

@@ -97,6 +97,9 @@ pub(super) struct Connections {
     /// Reactor parts whose partner went with its vehicle: they let go of
     /// its stand-in at the next pass.
     grip_orphans: Vec<(u32, u32)>,
+    /// Hardpoint attachments of other vehicles launched in this tick, until
+    /// their vehicle's turn comes or the scan.
+    launched: Vec<(u32, u32)>,
 }
 
 /// Two reactor parts that hold each other (`comp+1176` both ways), each
@@ -151,6 +154,8 @@ pub(super) struct Link {
     /// and each side's place in its vehicle's `torque::Net::foreign`.
     sent: [Option<(f32, f32)>; 2],
     torque_entries: [usize; 2],
+    /// A hardpoint and an attachment of another vehicle.
+    launches: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -175,7 +180,7 @@ impl Link {
     /// Two docked docks (`docks`), with what joins their electricity
     /// between two vehicles.
     pub(super) fn dock(a: (u32, u32), b: (u32, u32), joint: Option<JointId>, electric: Option<Shared>) -> Link {
-        Link { a, b, joint, slider: false, fluid: false, electric, torque: false, sent: [None; 2], torque_entries: [0; 2] }
+        Link { a, b, joint, slider: false, fluid: false, electric, torque: false, sent: [None; 2], torque_entries: [0; 2], launches: false }
     }
 
     fn crosses(&self) -> bool {
@@ -446,15 +451,16 @@ impl Connections {
     /// Every pair of vehicles whose ticks [`Connections::before_tick`] and
     /// [`Connections::after_tick`] hand something from one to the other:
     /// a reactor grip that holds a part of the other, a connector's or a
-    /// dock's link that bridges their torque islands, or their electric
-    /// networks - unless both have infinite batteries (`infinite`): then
-    /// every store slot lends nothing (`Grid::lend`), the shared store has
-    /// no capacity and no tick writes it back (`Grid::end`), and what is
-    /// handed over is nothing, always the same. A link of values or fluids
+    /// dock's link that bridges their torque islands, a hardpoint that can
+    /// launch the other's attachment, or their electric networks - unless
+    /// both have infinite batteries (`infinite`): then every store slot
+    /// lends nothing (`Grid::lend`), the shared store has no capacity and no
+    /// tick writes it back (`Grid::end`), and what is handed over is
+    /// nothing, always the same. A link of values or fluids
     /// only hands nothing over in the loop (`pass_connections` before it).
     pub(super) fn joined_pairs<'a>(&'a self, infinite: impl Fn(u32) -> bool + 'a) -> impl Iterator<Item = (u32, u32)> + 'a {
         let grips = self.grips.iter().filter(|g| g.guests.is_some()).map(|g| (g.a.0, g.b.0));
-        let links = self.links.iter().chain(&self.docks).filter(move |l| l.torque || (l.electric.is_some() && !(infinite(l.a.0) && infinite(l.b.0))));
+        let links = self.links.iter().chain(&self.docks).filter(move |l| l.torque || l.launches || (l.electric.is_some() && !(infinite(l.a.0) && infinite(l.b.0))));
         grips.chain(links.map(|l| (l.a.0, l.b.0)))
     }
 
@@ -484,6 +490,14 @@ impl Connections {
                         nuclear.set_guest(guests[side], state);
                     }
                 }
+            }
+        }
+        // A hardpoint that ticked before this vehicle launched its
+        // attachment (step B sets the partner's `+2724`, v1.15.33
+        // `sub_14033AEC0`): it says "Launched" in this very tick.
+        if !self.launched.is_empty() {
+            if let Some(logic) = vehicle.logic.as_mut() {
+                self.launched.iter().filter(|end| end.0 == id).for_each(|end| logic.connector_launched(end.1));
             }
         }
         if self.crossing == 0 {
@@ -521,6 +535,13 @@ impl Connections {
                     g.state[side] = logic.nuclear().guest_state(end.1);
                     g.written[1 - side] = logic.nuclear().written(guests[side]);
                 }
+            }
+        }
+        if !self.links.is_empty() {
+            for (k, _) in logic.connectors().iter().enumerate().filter(|(_, c)| c.launching) {
+                let end = (vehicle.id, k as u32);
+                let other = self.links.iter().filter(|l| l.launches).find_map(|l| if l.a == end { Some(l.b) } else { (l.b == end).then_some(l.a) });
+                self.launched.extend(other);
             }
         }
         if self.crossing == 0 {
@@ -665,7 +686,7 @@ fn lock_grippers(space: &mut Space, bodies: &[Body], connections: &mut Connectio
             joint
         });
         let (gripper, head) = ((g.vehicle, g.connector), (h.vehicle, h.connector));
-        connections.links.push(Link { a: gripper, b: head, joint, slider: true, fluid: false, electric: None, torque: false, sent: [None; 2], torque_entries: [0; 2] });
+        connections.links.push(Link { a: gripper, b: head, joint, slider: true, fluid: false, electric: None, torque: false, sent: [None; 2], torque_entries: [0; 2], launches: false });
         connections.free[f].taken = true;
         if let Some(logic) = logic_mut(vehicles, g.vehicle) {
             logic.set_connected(g.connector, true);
@@ -850,6 +871,7 @@ impl Physics {
             return told;
         }
         let Physics { space, bodies, connections, .. } = self;
+        connections.launched.clear();
         // Pass 1: an end that no longer attracts lets go.
         let mut i = 0;
         while i < connections.links.len() {
@@ -859,9 +881,8 @@ impl Physics {
             // 1` before this scan lets the pair go), so the missile is told
             // "Launched" though the link goes now. What `pass_connections`
             // hands on comes a tick late and would find no link.
-            // UNVERIFIED: the original's attachment sees it in this tick
-            // when its vehicle ticks after the launcher's, here always in
-            // the next.
+            // One whose vehicle ticks after the launcher's had it already
+            // (`before_tick`).
             let launching = |end: (u32, u32)| logic_of(vehicles, end.0).and_then(|l| l.connectors().get(end.1 as usize)).is_some_and(|c| c.launching);
             let launched = [launching(link.a), launching(link.b)];
             for (from, to) in [(0, link.b), (1, link.a)] {
@@ -1084,7 +1105,8 @@ impl Physics {
                         crossing(vehicles, ends_a, ends_b)
                     };
                     let fluid = ca.fluid != connector::NONE && cb.fluid != connector::NONE;
-                    let link = Link { a: ends_a, b: ends_b, joint, slider: false, fluid, electric, torque, sent: [None; 2], torque_entries: [0; 2] };
+                    let launches = ends_a.0 != ends_b.0 && [ca.kind, cb.kind].contains(&connector::types::HARDPOINT_BODY);
+                    let link = Link { a: ends_a, b: ends_b, joint, slider: false, fluid, electric, torque, sent: [None; 2], torque_entries: [0; 2], launches };
                     connections.crossing += usize::from(link.crosses());
                     connections.links.push(link);
                     free[i].taken = true;

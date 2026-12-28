@@ -846,6 +846,12 @@ impl Space {
                     side.world.set_velocity(body, velocity, [0.0; 3]);
                 }
             }
+            MovableOp::Flags { handle, flags } => {
+                let Some(side) = self.side() else { return };
+                if let Some(&body) = side.bodies.get(&handle) {
+                    side.world.set_collision_flags(body, flags);
+                }
+            }
         }
     }
 
@@ -955,6 +961,20 @@ impl Space {
                 fraction: h.fraction,
                 point: h.point,
                 normal: h.normal,
+            })
+            .collect()
+    }
+
+    /// The object of the ground beside each hit ([`Space::pad_ray`]). A
+    /// wheel's ghost is no hit: it is no rigid body (0x140316F40: `+184`).
+    pub(super) fn bullet_pad_ray(&self, from: [f64; 3], to: [f64; 3], group: i32, mask: i32) -> Vec<(super::AllHit, Option<super::GroundObject>)> {
+        let Some(side) = self.bullet.as_deref() else { return Vec::new() };
+        let hits = side.world.ray_all(from, to, group, mask);
+        hits.into_iter()
+            .filter(|h| h.ghost.is_none())
+            .map(|h| {
+                let hit = super::AllHit { body: handle_of(h.user).map(BodyId), ground: is_ground(h.user), child: h.child, fraction: h.fraction, point: h.point, normal: h.normal };
+                (hit, side.ground_object(h.user))
             })
             .collect()
     }

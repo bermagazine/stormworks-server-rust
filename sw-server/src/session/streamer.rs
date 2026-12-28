@@ -305,7 +305,7 @@ impl Sessions {
     /// (`obj+5`: then it is taken out for good, `+4`), `onObjectUnload`
     /// queued (entry 6). An object of the recorded world leaves the
     /// recording for good and is kept where its physics last was.
-    fn let_object_go(&mut self, object_id: u32) {
+    pub(super) fn let_object_go(&mut self, object_id: u32) {
         let object = match self.loose.iter().position(|o| o.id as u32 == object_id) {
             Some(i) => Some(self.loose.remove(i)),
             None => self.world.as_mut().and_then(|w| {
@@ -483,12 +483,16 @@ impl Sessions {
     /// `offset_vehicle`. UNVERIFIED: the bodies go through the state
     /// file's six decimals here (taken out and put back in the physics);
     /// the recorded world's objects are not moved.
-    fn move_batch(&mut self, m: &streamer::Move) {
+    pub(super) fn move_batch(&mut self, m: &streamer::Move) {
         let d = m.offset;
         for &id in &m.objects {
             let shift = |t: &mut [f64; 16]| (0..3).for_each(|k| t[12 + k] += d[k]);
             if let Some(o) = self.loose.iter_mut().find(|o| o.id as u32 == id) {
                 shift(&mut o.transform);
+                let at = o.position();
+                if let Some(physics) = &mut self.physics {
+                    physics.place_movable(id, at);
+                }
             } else if let Some(p) = self.peers.iter_mut().find(|p| p.character.as_ref().is_some_and(|c| c.id as u32 == id)) {
                 let c = p.character.as_mut().expect("found");
                 shift(&mut c.transform);

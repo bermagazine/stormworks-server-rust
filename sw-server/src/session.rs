@@ -1643,8 +1643,10 @@ impl Sessions {
             // The host's loose objects: bodies for those that have them, and
             // the water on them (`physics::movables`).
             physics.keep_movables(&self.loose);
+            physics.hold_bombs(&mut self.loose, world.spawned());
             physics.movables_tick();
         }
+        self.flares_step();
         self.hands_step();
         self.locators_step();
         // The world's step starts here, the end of the original's scene tick
@@ -1679,11 +1681,13 @@ impl Sessions {
             let stepped = physics.step_finish(world.spawned_mut());
             moved.extend(stepped.into_iter().filter(|e| !matches!(e, Event::SetVehicleBodyMotionState { .. })));
         }
-        // The loose objects are where their bodies went.
+        // The loose objects are where their bodies went, at their speed
+        // (v1.15.33 `sub_14049BFF0`: `+16`, `+1296`).
         if let Some(physics) = &self.physics {
             for object in &mut self.loose {
-                if let Some((transform, _, _)) = physics.movable_state(object.id as u32) {
+                if let Some((transform, velocity, _)) = physics.movable_state(object.id as u32) {
                     object.transform = transform;
+                    object.movable_velocity = velocity;
                 }
             }
         }
@@ -6459,6 +6463,47 @@ mod tests {
         assert_eq!((told[0].kind, told[0].vehicle_id, told[0].body, told[0].amount, told[0].radius, told[0].normal), (0, 1, 0, 4000.0, 2.0, [0.0; 3]));
         assert_eq!(of_type(&out, 2, 52).len(), 1);
         assert_eq!(damage(&s), [3; 9]);
+        assert_eq!(s.counters.unhandled_requests, 0);
+    }
+
+    /// Request 92 names a vehicle's body by its `unique_id` (`sub_1404206F0`
+    /// against `body+5156`, v1.15.33): the bomb is made in that body's own
+    /// frame and falls with it. Any other number makes no bomb, as the
+    /// original did when it was asked for body 0 of a vehicle of body 1.
+    #[test]
+    fn a_bomb_is_put_on_a_vehicles_body_by_its_unique_id() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        let parts: Vec<(&str, u8, &str, [i32; 3], &str)> = (0..9).map(|i| ("01_block", 0, "", [i % 3, 0, i / 3], "")).collect();
+        let mut definition = Definition::parse(&built(&parts, &[]), Some(&mut driving())).unwrap();
+        definition.body_ids = vec![7];
+        let centre = definition.centres[0].map(f64::from);
+        s.spawn_vehicle("plate", definition, Transform { pos: [0.0, 500.0, 0.0], ..Transform::default() }).unwrap();
+        s.stream_now();
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let put = |body: u32| {
+            let mut b: Vec<u8> = [1, body, 0, 0, 0].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            b.push(0);
+            b.extend(u32::MAX.to_le_bytes());
+            let m = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0];
+            b.extend(m.iter().flat_map(|v| v.to_le_bytes()));
+            request(2, vec![Request::Other { type_id: 92, body: b }])
+        };
+        let bombs = |s: &Sessions| s.loose.iter().filter(|o| o.kind() == 66).map(|o| o.position()).collect::<Vec<_>>();
+        tick(&mut s, &cfg, 2, 43, &[put(0)]);
+        assert!(bombs(&s).is_empty());
+        tick(&mut s, &cfg, 2, 43, &[put(7)]);
+        let at = bombs(&s);
+        assert_eq!(at.len(), 1);
+        let above = |s: &Sessions| {
+            let (bomb, plate) = (bombs(s)[0], s.world().unwrap().spawned()[0].transform.pos);
+            [0, 1, 2].map(|k| bomb[k] - plate[k] - centre[k] - [0.0, 1.0, 0.0][k])
+        };
+        for _ in 0..60 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        assert!(bombs(&s)[0][1] < at[0][1] - 3.0, "it falls with the plate: {:?}", bombs(&s));
+        assert!(above(&s).iter().all(|v| v.abs() < 0.1), "{:?}", above(&s));
         assert_eq!(s.counters.unhandled_requests, 0);
     }
 

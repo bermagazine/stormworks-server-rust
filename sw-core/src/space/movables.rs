@@ -14,7 +14,14 @@ use crate::movable::{self, Shape, Wet};
 pub(super) enum MovableOp {
     Body { handle: RigidBodyHandle, half: [f64; 3], mass: f64, groups: (i32, i32), ccd: Option<f64> },
     Velocity { handle: RigidBodyHandle, velocity: [f64; 3] },
+    Flags { handle: RigidBodyHandle, flags: i32 },
 }
+
+/// Bullet's `m_collisionFlags` as `event_set_collision_flags`
+/// (`sub_140102B90`, v1.15.33) writes them on a bomb: it stands where it
+/// is, and it touches nothing while rays and overlaps still find it.
+pub const STANDS: i32 = 1;
+pub const TOUCHES_NOTHING: i32 = 4;
 
 /// Bullet's default friction (`btRigidBodyConstructionInfo`).
 const FRICTION: f64 = 0.5;
@@ -91,6 +98,33 @@ impl Space {
         if let Some(rigid) = self.world.bodies.get_mut(body.0) {
             rigid.set_linear_damping(super::per_second(f64::from(soak.damping.0)));
             rigid.set_angular_damping(super::per_second(f64::from(soak.damping.1)));
+        }
+    }
+
+    /// A movable's collision flags ([`STANDS`], [`TOUCHES_NOTHING`]). One
+    /// that no longer stands is roused.
+    pub fn set_movable_flags(&mut self, body: BodyId, flags: i32) {
+        let Some(rigid) = self.world.bodies.get_mut(body.0) else { return };
+        let stands = flags & STANDS != 0;
+        rigid.set_body_type(if stands { RigidBodyType::Fixed } else { RigidBodyType::Dynamic }, !stands);
+        for collider in rigid.colliders().to_vec() {
+            if let Some(c) = self.world.colliders.get_mut(collider) {
+                c.set_sensor(flags & TOUCHES_NOTHING != 0);
+            }
+        }
+        if self.bullet.is_some() {
+            self.bullet_movable(MovableOp::Flags { handle: body.0, flags });
+        }
+        if !stands {
+            self.wake(body);
+        }
+    }
+
+    /// A movable's damping, over what [`Space::movable_tick`] set.
+    pub fn set_movable_damping(&mut self, body: BodyId, linear: f32, angular: f32) {
+        if let Some(rigid) = self.world.bodies.get_mut(body.0) {
+            rigid.set_linear_damping(super::per_second(f64::from(linear)));
+            rigid.set_angular_damping(super::per_second(f64::from(angular)));
         }
     }
 }

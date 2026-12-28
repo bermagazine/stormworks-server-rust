@@ -270,6 +270,9 @@ fn under_bullet_the_wheels_rays_ghosts_and_balls_are_the_originals() {
         let hits = space.ray_all([b[0], b[1], b[2] - 3.0], [b[0], b[1], b[2] + 3.0], 127, 255);
         assert!(hits.iter().all(|h| !h.ground && (h.body == Some(body) || h.body == Some(ball))), "{hits:?}");
         assert!(hits.iter().any(|h| h.body == Some(body) && (h.point[2] - (b[2] - 0.5)).abs() < 1e-3), "{hits:?} ghost at {b:?}");
+        // A friction pad's goes through the ghost and meets the ball alone.
+        let pad = space.pad_ray([b[0], b[1], b[2] - 3.0], [b[0], b[1], b[2] + 3.0], 127, 255);
+        assert_eq!(pad.iter().map(|(h, _)| h.body).collect::<Vec<_>>(), [Some(ball)]);
         // Put elsewhere, the ball keeps its speed; the hinge's frame moves.
         let before = space.frame(ball).unwrap();
         space.place_body(ball, [before.centre[0], before.centre[1] - 0.05, before.centre[2]]);

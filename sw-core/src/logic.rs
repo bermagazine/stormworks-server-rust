@@ -50,6 +50,7 @@ pub mod moving;
 pub mod parts;
 pub mod rail_wheels;
 pub mod screens;
+pub mod seeker;
 pub mod sensor;
 pub mod signal;
 pub mod weapon;
@@ -401,6 +402,12 @@ pub struct Logic {
     /// Radios, advanced radars, monitors, cameras and the like
     /// ([`signal`]).
     signals: Vec<signal::Signal>,
+    /// Its laser seekers ([`seeker`]): body, component and which of
+    /// `signals`.
+    seekers: Vec<(u32, u32, u32)>,
+    /// Its friction pads ([`crate::drive::pad`]), which have no slots and
+    /// are ticked in the world.
+    pads: Vec<crate::drive::pad::Pad>,
     /// The time its scripts may take, with [`crate::chip::LUA_GUARD`].
     purse: crate::chip::Purse,
     /// The monitors scripts draw on ([`screens`]).
@@ -549,6 +556,10 @@ impl Logic {
                 let Ok(definition) = catalog.get(&component.definition) else { continue };
                 if let Some(part) = hook::RopePart::new(&definition, component, (b as u32, c as u32)) {
                     logic.rope_parts.push(part);
+                }
+                if definition.class == crate::drive::pad::CLASS_FRICTION_BLOCK {
+                    logic.pads.push(crate::drive::pad::Pad::new(b as u32, component, plan.drive(b, c).grip_factor));
+                    continue;
                 }
                 if definition.class == CLASS_MICROPROCESSOR {
                     // What it is made of is the component's own; one that
@@ -832,7 +843,11 @@ impl Logic {
                             }
                             logic.pressable.entry((b as u32, component.position)).or_insert(part);
                         }
-                        logic.radars |= class == signal::CLASS_RADAR;
+                        if class == signal::CLASS_RADAR && definition.signal.radar_type == seeker::SEEKER {
+                            logic.seekers.push((b as u32, c as u32, logic.signals.len() as u32));
+                        } else {
+                            logic.radars |= class == signal::CLASS_RADAR;
+                        }
                         logic.looks |= made.looks();
                         logic.signals.push(made);
                         Kind::Signal { signal: logic.signals.len() as u32 - 1 }
@@ -1430,6 +1445,7 @@ impl Logic {
                     let t = u32::from(logic.gates[gate as usize].gate_type);
                     parts::is_part_gate(t) || parts::gate_draws(t)
                 }
+                Kind::Signal { signal } => logic.signals[signal as usize].draws(),
                 _ => false,
             }));
         logic.drive.settle();
@@ -1468,6 +1484,11 @@ impl Logic {
 
     pub fn parts(&self) -> &[Part] {
         &self.parts
+    }
+
+    /// Its friction pads.
+    pub fn pads(&self) -> &[crate::drive::pad::Pad] {
+        &self.pads
     }
 
     /// How many links carry values.
@@ -1530,6 +1551,8 @@ impl Logic {
     pub fn senses(&self) -> bool {
         self.gates.iter().any(|g| gate::is_sensor(u32::from(g.gate_type)) || (g.gate_type == 46 && !g.rail_searched))
             || self.signals.iter().any(signal::Signal::looks)
+            // A laser beacon leaves its spot where it is, at rest too.
+            || self.lamps.iter().any(|l| l.beacon.is_some())
             || self.misc.looks()
             // A funnel throws from its place, a vacuum's and a drill's
             // sensors are put where they are, at rest or fixed too.
@@ -3318,6 +3341,12 @@ impl Logic {
                 Kind::Fluid { part } => changed |= drive.fluid(*part, bools, numbers, composites, place),
             }
             changed |= before != part.kind;
+        }
+        // The laser seekers' step C draws after every part's step B.
+        for &(body, component, signal) in &self.seekers {
+            if let signal::Signal::Radar(radar) = &mut signals[signal as usize] {
+                radar.seeker_draw(bools, numbers, self.damage.value(body, component), &mut drive.power);
+            }
         }
         let timed = crate::prof::zone(crate::prof::Zone::DriveEnd);
         drive.post_tick(numbers);

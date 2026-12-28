@@ -120,7 +120,9 @@ impl Sessions {
         let fields = (word(body, 0), body.get(4..).and_then(ch::read_item), word(body, 26), word(body, 30), body.get(34..).and_then(ch::read_item));
         let (Some(slot), Some(in_slot), Some(object_id), Some(value), Some(mut shown)) = fields else { return };
         let Some(character) = self.peers[index].character.as_ref().map(|c| c.id as u32) else { return };
-        let pickable = |o: &Object| matches!(o.kind(), 65 | 66) && !o.is_discard;
+        // One that goes when it is unloaded (`+5`) is picked up all the same:
+        // only `+4`, being deleted, is looked at (v1.15.33 `sub_1406591D0`).
+        let pickable = |o: &Object| matches!(o.kind(), 65 | 66);
         let mut object = match self.loose.iter().position(|o| o.id as u32 == object_id && pickable(o)) {
             Some(i) => self.loose.remove(i),
             None => match self.world.as_mut().and_then(|w| w.take_object(object_id, pickable)) {
@@ -233,14 +235,15 @@ impl Sessions {
         }
     }
 
-    /// Every tick dropped items age; one whose time is up is taken out
-    /// of the world, as the original does with an object whose lifespan
-    /// is over (UNVERIFIED: the original's ageing of objects was not read).
+    /// Every tick loose objects age; one that has a lifespan and is older
+    /// is taken out of the world (the end of the object's tick
+    /// `sub_14049BFF0`, v1.15.33: `+1064` not 0 and, as unsigned numbers,
+    /// `+1060` above it).
     pub(super) fn age_loose_items(&mut self) {
         let mut expired = Vec::new();
         self.loose.retain_mut(|o| {
             o.time_alive = o.time_alive.saturating_add(1);
-            let keep = o.lifespan <= 0 || o.time_alive < o.lifespan;
+            let keep = o.lifespan == 0 || o.time_alive as u32 <= o.lifespan as u32;
             if !keep {
                 expired.push(o.id as u32);
             }
@@ -574,7 +577,8 @@ mod tests {
         let (mut s, cfg) = two_in_the_world();
         let flashlight = ch::slot(s.peer(2).unwrap().character().unwrap(), 2).unwrap();
         tick(&mut s, &cfg, 2, 43, &[other(2, 78, discard(2, flashlight, 3134, [1.0, 25.0, 2.0]))]);
-        s.loose[0].time_alive = 35_998;
+        // Its 36000 ticks are not up until it is older (`sub_14049BFF0`).
+        s.loose[0].time_alive = 35_999;
         let out = tick(&mut s, &cfg, 2, 43, &[]);
         assert!(of_type(&out, 1, 79).is_empty());
         let out = tick(&mut s, &cfg, 2, 43, &[]);

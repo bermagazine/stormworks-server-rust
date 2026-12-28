@@ -359,6 +359,12 @@ pub struct Radar {
     pub sight: Option<V3>,
     pub rates: [f32; 2],
     pub command: [f32; 2],
+    /// A laser seeker's (type 2, [`super::seeker`]): its wavelength input,
+    /// `is_infrared` (comp+1197), and on a tick it looks what its draw
+    /// got and the wavelength asked for.
+    pub wavelength: u32,
+    pub infrared: bool,
+    pub scan: Option<(f32, i32)>,
 }
 
 /// A monitor (4.1).
@@ -564,6 +570,9 @@ impl Signal {
                     sight: None,
                     rates: [0.0; 2],
                     command: [0.0; 2],
+                    wavelength: places[5],
+                    infrared: s.is_infrared,
+                    scan: None,
                 })
             }
             CLASS_MONITOR => {
@@ -626,6 +635,11 @@ impl Signal {
             Signal::Camera(c) => c.electric = electric,
             _ => {}
         }
+    }
+
+    /// Whether its own tick draws electricity, a vehicle at rest too.
+    pub fn draws(&self) -> bool {
+        matches!(self, Signal::Radio(_) | Signal::Radar(_) | Signal::Monitor(_) | Signal::Camera(_))
     }
 
     /// Whether it asks the world anything: it wants the body's frame
@@ -744,7 +758,7 @@ pub(super) fn mirrored(v: V3, s: V3) -> V3 {
 /// the frame `X * [C * diag(s) | p]` the radio (`sub_140346850`,
 /// 0x140346AE8..0x140346B35) and the advanced radar (`sub_1402CCBE0`,
 /// 0x1402CCECA..0x1402CCF5B) build.
-fn place(mount: &Mount, frame: &BodyFrame) -> ([f64; 3], [V3; 3]) {
+pub(super) fn place(mount: &Mount, frame: &BodyFrame) -> ([f64; 3], [V3; 3]) {
     let at = frame.point(frame.turn(mount.position));
     let s = mount.signs();
     (at, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|a| frame.turn(mount.turn(mirrored(a, s)))))
@@ -831,11 +845,11 @@ impl Radio {
 impl Radar {
     /// 3.3.
     fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], place_in: Option<(&BodyFrame, &dyn Sensing)>, power: &mut Grid) -> bool {
-        // The laser seeker does nothing here (0x1402CCC7B).
+        // The laser seeker works in step C ([`super::seeker`]; 0x140320DF0
+        // returns at once for it).
         if self.radar_type == 2 {
             return false;
         }
-        let before = (composites[self.data as usize], composites[self.missile as usize], numbers[self.rotation as usize]);
         // 0x1402CCC8C..0x1402CCD2B: a radar whose network holds nothing
         // works as one switched off; one that works draws by its range.
         let held = power.held_level(self.electric);
@@ -844,6 +858,12 @@ impl Radar {
             power.consume(self.electric, self.range * 0.009_999_999_8 / 100_000.0);
         }
         self.work(active, composites[self.gimbal as usize], place_in);
+        self.give(numbers, composites)
+    }
+
+    /// Its outputs of a tick, whatever its type.
+    pub(super) fn give(&mut self, numbers: &mut [f32], composites: &mut [Composite]) -> bool {
+        let before = (composites[self.data as usize], composites[self.missile as usize], numbers[self.rotation as usize]);
         // Every tick, each target with fresh noise from the C runtime's
         // `rand()`: the distance times U(1 - n_d, 1 + n_d), then the
         // azimuth and the elevation plus U(-n_a, n_a) each, in that order;
@@ -872,7 +892,7 @@ impl Radar {
         before != (composites[self.data as usize], composites[self.missile as usize], numbers[self.rotation as usize])
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.count = 0;
         self.sight = None;
         self.rates = [0.0; 2];
@@ -996,7 +1016,11 @@ impl Radar {
                 world.radar_contact(target.vehicle);
             }
         }
-        // Guidance from the first target's line of sight.
+        self.guide(first, x, forward, up);
+    }
+
+    /// Guidance from the first target's line of sight.
+    pub(super) fn guide(&mut self, first: Option<V3>, x: V3, forward: V3, up: V3) {
         let rates_before = self.rates;
         self.rates = [0.0; 2];
         self.command = [0.0; 2];
@@ -1044,12 +1068,16 @@ fn frustum(side: V3, up: V3, forward: V3, fov: [f32; 2], reach: f32) -> [([f64; 
 }
 
 /// Azimuth (toward +x positive) and elevation of a direction, in turns,
-/// against a component's axes (3.3).
-fn angles(u: V3, x: V3, forward: V3, up: V3) -> (f32, f32) {
+/// against a component's axes (3.3). The azimuth is the angle that turns
+/// forward onto the direction (v1.15.33 `sub_1400D8B70`, called so by
+/// `sub_140320DF0` and `sub_140323A70`): an arc cosine, whose first step
+/// from 0 is 5.5e-5 turns. A missile's command is its change times 10000,
+/// so the steps are felt. Straight up or down it is that of (1, 0).
+pub(super) fn angles(u: V3, x: V3, forward: V3, up: V3) -> (f32, f32) {
     let (a, b) = (dot(u, x), dot(u, forward));
     let l = (a * a + b * b).sqrt();
-    let (a, b) = if l > 0.0 { (a / l, b / l) } else { (0.0, 1.0) };
-    (clean(a.atan2(b) / TURN), clean(0.25 - dot(u, up).clamp(-1.0, 1.0).acos() / TURN))
+    let flat = if l <= 0.0 { [1.0, 0.0] } else { [a / l, b / l] };
+    (clean(-angle_onto([0.0, 1.0], flat) / TURN), clean(0.25 - dot(u, up).clamp(-1.0, 1.0).acos() / TURN))
 }
 
 /// `sub_1400C90B0`: of length one; (1, 0, 0) when it has none.
@@ -1074,9 +1102,10 @@ fn unit_or_x(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// `sub_1400C83C0`: the angle that turns `a` onto `b` (both of length
-/// one): the angle between them, with the sign whose turn of `a` comes
-/// nearer `b` (the negative one when both come as near).
+/// `sub_1400C83C0` (v1.15.33 `sub_1400D8B70`): the angle that turns `a`
+/// onto `b` (both of length one): the angle between them, with the sign
+/// whose turn of `a` comes nearer `b` (the negative one when both come as
+/// near).
 fn angle_onto(a: [f32; 2], b: [f32; 2]) -> f32 {
     let d = a[1] * b[1] + a[0] * b[0];
     let d = if d > -1.0 {
@@ -1325,6 +1354,27 @@ impl Lamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A radar's azimuth is an arc cosine with a sign (`sub_1400D8B70`):
+    /// to the x side above 0, nothing at all within some 1e-4 of ahead,
+    /// then only the angles whose cosine is 1 less a few times 2^-24, the
+    /// first 5.5e-5 turns; straight up it is a quarter.
+    #[test]
+    fn a_radars_azimuth_goes_in_the_steps_of_an_arc_cosine() {
+        let at = |u: V3| angles(u, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        for (x, z) in [(0.6f32, 0.8f32), (-0.6, 0.8), (0.8, -0.6), (-0.8, -0.6)] {
+            let (azimuth, elevation) = at([x, 0.0, z]);
+            assert!((azimuth - x.atan2(z) / TURN).abs() < 1e-5 && elevation.abs() < 1e-6, "{x} {z}: {azimuth} {elevation}");
+        }
+        assert_eq!(at([1e-4, 0.0, 1.0]).0, 0.0);
+        let steps: Vec<f32> = (0..100).map(|k| at([k as f32 * 1e-5, 0.0, 1.0]).0).filter(|a| *a != 0.0).collect();
+        assert!(steps.len() > 50);
+        for a in steps {
+            let k = (a * TURN).powi(2) * 8_388_608.0;
+            assert!(k > 0.9 && (k - k.round()).abs() < 0.01, "{a}: {k}");
+        }
+        assert_eq!(at([0.0, 1.0, 0.0]), (0.25, 0.25));
+    }
 
     /// `sub_140351230`: the host's launch is request 87 from the voxel in
     /// front of the launcher, along its y axis at the muzzle velocity plus
