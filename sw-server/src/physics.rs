@@ -1106,7 +1106,7 @@ impl Physics {
     /// The sea's patch over a box of the world (`sub_140209C70`), or none
     /// above the highest any water stands or without a sea.
     pub(crate) fn sea_patch(&self, low: [f64; 3], high: [f64; 3]) -> Option<sw_core::waves::Patch> {
-        self.space.sea().filter(|sea| low[1] <= sea.highest()).map(|sea| sea.patch(low, high))
+        sea_patch(&self.space, low, high)
     }
 
     /// All vehicles' step A runs before any step B. The manager's list was
@@ -1688,7 +1688,7 @@ impl Physics {
         // from there.
         let com = self.space.mass_centre(piece.id).unwrap_or(f.centre);
         let mass_centre = [0, 1, 2].map(|i| (com[i] - motion.position[i]) as f32);
-        Some(BodyFrame { body_mass: piece.mass as f32, gravity: (sw_core::space::GRAVITY * piece.gravity) as f32, carried: self.space.carried(piece.id), mass_centre, ..frame })
+        Some(BodyFrame { body_mass: piece.mass as f32, gravity: (sw_core::space::GRAVITY * piece.gravity) as f32, carried: self.space.carried(piece.id), waters: self.space.waters(piece.id), mass_centre, ..frame })
     }
 
     /// One tick. The vehicles are moved to where their bodies are; returned
@@ -1752,7 +1752,18 @@ impl Physics {
         drop(before);
         {
             let _timed = sw_core::prof::zone(sw_core::prof::Zone::Space);
-            self.space.step_launch();
+            // How high the water stands in the compartments others are in.
+            let bodies = &self.bodies;
+            let vehicles = &*vehicles;
+            self.space.step_launch_in(&|id, index, room, frame| {
+                let found = bodies.iter().find_map(|body| Some((body, body.pieces.iter().position(|piece| piece.id == id)?)));
+                let level = found.and_then(|(body, piece)| {
+                    let of = body.piece_of.iter().enumerate().filter(|(_, p)| **p == piece).nth(index)?.0;
+                    let logic = vehicles.iter().find(|v| v.id == body.vehicle)?.logic.as_ref()?;
+                    logic.compartment_level(of as u32, room, frame)
+                });
+                level.unwrap_or(frame.centre[1] as f32 - 1000.0)
+            });
         }
         self.launched = Some((tick, told));
     }
@@ -2358,6 +2369,12 @@ fn read_rails(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, order:
     (sw_core::rail::Rails::of_tiles(order.iter().filter_map(|&at| of(at))), texts.values().flatten().count())
 }
 
+/// The sea's patch over a box of the world (`sub_140209C70`), or none above
+/// the highest any water stands or without a sea.
+fn sea_patch(space: &Space, low: [f64; 3], high: [f64; 3]) -> Option<sw_core::waves::Patch> {
+    space.sea().filter(|sea| low[1] <= sea.highest()).map(|sea| sea.patch(low, high))
+}
+
 /// The world around one vehicle, as the parts of its drive ask for it.
 struct Around<'a> {
     space: &'a Space,
@@ -2372,7 +2389,7 @@ struct Around<'a> {
 
 /// A frame for a piece the world does not have.
 const STILL: BodyFrame =
-    BodyFrame { centre: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0; 3], spin: [0.0; 3], mass: 0.0, body_mass: 0.0, gravity: 10.0, carried: false, mass_centre: [0.0; 3] };
+    BodyFrame { centre: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0; 3], spin: [0.0; 3], mass: 0.0, body_mass: 0.0, gravity: 10.0, carried: false, waters: sw_core::drive::Waters::Patch, mass_centre: [0.0; 3] };
 
 impl Surroundings for Around<'_> {
     /// What a wheel's ray meets: the ground, or a vehicle - which then
@@ -2420,6 +2437,10 @@ impl Surroundings for Around<'_> {
 
     fn water(&self, x: f64, z: f64) -> f64 {
         self.space.water_height(x, z)
+    }
+
+    fn sea(&self, low: [f64; 3], high: [f64; 3]) -> Option<sw_core::waves::Patch> {
+        sea_patch(self.space, low, high)
     }
 
     fn sensing(&self) -> &dyn sw_core::logic::sensor::Sensing {

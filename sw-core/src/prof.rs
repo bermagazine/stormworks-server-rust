@@ -33,6 +33,7 @@ zones! {
     LogicVehicle => "  logic: vehicles' tick (Logic::tick_bodies)",
     DriveBegin => "    drive begin (torque net, power A, fluids begin)",
     Compartments => "    compartments (fluids.tick_compartments)",
+    Flooding => "    water through doors and holes (logic::flooding)",
     PartsChip => "    parts: microcontrollers",
     PartsLua => "      of them Lua scripts",
     PartsGate => "    parts: gates and sensors",

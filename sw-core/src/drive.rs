@@ -154,6 +154,11 @@ pub trait Surroundings {
     fn ray(&self, from: [f64; 3], direction: V3, length: f32) -> Option<wheel::Contact>;
     /// How high the water stands at a place.
     fn water(&self, x: f64, z: f64) -> f64;
+    /// The patch of the sea over a body's box in the world, which its doors
+    /// go by ([`crate::logic::flooding`]); `None` for one out of its reach.
+    fn sea(&self, _low: [f64; 3], _high: [f64; 3]) -> Option<crate::waves::Patch> {
+        None
+    }
     /// What the sensors that look at the world ask of it
     /// ([`crate::logic::sensor`]); a world with nothing in it unless said.
     fn sensing(&self) -> &dyn crate::logic::sensor::Sensing {
@@ -245,14 +250,30 @@ pub struct BodyFrame {
     /// 0x14039CAF3..). 10 unless whoever makes the frame knows better.
     pub gravity: f32,
     /// Whether the body is carried in a closed compartment of another
-    /// (`body+5224`, as the last step found it): it then has no wind.
+    /// (`body+5216`, as the last step found it): it then has no wind.
     pub carried: bool,
+    /// The water around the body by its own water's task.
+    pub waters: Waters,
     /// Where the body's centre of mass is from [`BodyFrame::centre`], in
     /// the world's directions: nothing when the frame stands at it. The
     /// server's frames stand at the origin of the vehicle's grid, so a part
     /// that pushes at the centre of mass or reads its velocity (`a5+120`,
     /// `a5+152` of the original's component ticks) goes by this.
     pub mass_centre: V3,
+}
+
+/// The water a body has around it (`B+1984`, made each tick by
+/// `sub_1403EFF20`, v1.15.33), which its doors and fires go by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Waters {
+    /// The patch of the sea over its box.
+    Patch,
+    /// The level water of the compartment of another body it is carried in
+    /// (`B+2008`, `B+2028`).
+    Level(f32),
+    /// None of its own, for a static vehicle's first body and one the water
+    /// does not act on (`B+2384` 0): its doors ask the sea itself.
+    Sea,
 }
 
 impl BodyFrame {
@@ -264,7 +285,7 @@ impl BodyFrame {
             [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
             [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
         ];
-        BodyFrame { centre, axes, velocity, spin, mass, body_mass: mass, gravity: 10.0, carried: false, mass_centre: [0.0; 3] }
+        BodyFrame { centre, axes, velocity, spin, mass, body_mass: mass, gravity: 10.0, carried: false, waters: Waters::Patch, mass_centre: [0.0; 3] }
     }
 
     /// How fast the centre of mass moves (the original's `a5+152`).

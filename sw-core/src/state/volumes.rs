@@ -99,9 +99,17 @@ pub(super) struct Shape {
     pub sum: [i64; 3],
     pub low: Cell,
     pub high: Cell,
+    /// The box of the cells its faces are on (`Cv+0..20`, grown by
+    /// `sub_14025DEE0` with each face): of a room of blocks, its walls.
+    pub walls: [Cell; 2],
 }
 
 impl Shape {
+    fn wall(&mut self, faces: &[(Cell, u8)]) {
+        let first = faces.first().map_or([0; 3], |(cell, _)| *cell);
+        self.walls = faces.iter().fold([first; 2], |[low, high], (cell, _)| [[0, 1, 2].map(|i| low[i].min(cell[i])), [0, 1, 2].map(|i| high[i].max(cell[i]))]);
+    }
+
     fn take(&mut self, cell: Cell, halves: u32) {
         if self.weight == 0 {
             (self.low, self.high) = (cell, cell);
@@ -472,6 +480,48 @@ pub struct DoorObject {
     /// The component of a door that is one (classes 13, 29, 50, 51), whose
     /// tick says whether it is open (`[comp+752]+122`).
     pub door: Option<usize>,
+    /// The joint half of a turret ring (`[comp+1008]`), which is open from
+    /// the start and stays so (`D+122` = 1, 0x140419C00).
+    pub ring: Option<usize>,
+}
+
+/// A door as the walks of a body's hull found it (0xB0 bytes, in
+/// `B+2096` = `body+3856`, made in `sub_1403EC5A0`): the way of water and
+/// gas between two volumes of the body, or a volume and the outside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Portal {
+    /// The volume of the walk that came to it first (`+72`) and of the one
+    /// that came to its other side (`+80`), counted within the body;
+    /// `None` for the outside - and for the other side of a door no walk
+    /// came to but by that very face, as the original leaves it.
+    pub a: Option<u32>,
+    pub b: Option<u32>,
+    /// Its door object (`+88`), counted within the body.
+    pub door: u32,
+    /// The corners of its opening (`+104..+148`), metres from the origin
+    /// of the grid.
+    pub corners: [[f32; 3]; 4],
+    /// `D+84` and `D+88`: the cells of the opening each way, less one.
+    pub side_dist: i32,
+    pub up_dist: i32,
+}
+
+impl Portal {
+    /// The record of a door that a walk came to, its other side not known
+    /// yet. The corners in the original's order of f32 operations.
+    fn of(a: Option<u32>, door: u32, object: &DoorObject) -> Portal {
+        let f = |v: Cell| v.map(|v| v as f32);
+        let (side, up, base) = (f(object.side), f(object.up), f(object.base));
+        let (along, tall) = (object.side_dist as f32 + 1.0, object.up_dist as f32 + 1.0);
+        let first = [0, 1, 2].map(|i| (base[i] - side[i] * 0.5) - up[i] * 0.5);
+        let corners = [
+            first.map(|v| v * 0.25),
+            [0, 1, 2].map(|i| (first[i] + side[i] * along) * 0.25),
+            [0, 1, 2].map(|i| (first[i] + up[i] * tall) * 0.25),
+            [0, 1, 2].map(|i| (tall * up[i] + (first[i] + along * side[i])) * 0.25),
+        ];
+        Portal { a, b: None, door, corners, side_dist: object.side_dist, up_dist: object.up_dist }
+    }
 }
 
 /// A panel mount of a body (`body+4872`, 0x50 bytes, 0x1403C7129): a
@@ -626,7 +676,7 @@ pub(crate) fn door_objects(components: &[ComponentPlan], kinds: &[Arc<ComponentD
         // 0x1403C6855..: moved in by one cell along both, two cells
         // shorter.
         let base = step(step(ring.low, side), up);
-        doors.push(DoorObject { normal: ring.normal, side, up, side_dist: across - 2, up_dist: tall - 2, base, custom: true, controller: ring.controller, door: None });
+        doors.push(DoorObject { normal: ring.normal, side, up, side_dist: across - 2, up_dist: tall - 2, base, custom: true, controller: ring.controller, door: None, ring: None });
     }
     // Doors and turret rings: the opening is their definition's.
     let whole = |index: usize| -> DoorObject {
@@ -643,13 +693,14 @@ pub(crate) fn door_objects(components: &[ComponentPlan], kinds: &[Arc<ComponentD
             custom: false,
             controller: None,
             door: None,
+            ring: None,
         }
     };
     for index in (0..components.len()).filter(|i| DOORS.contains(&kinds[*i].class)) {
         doors.push(DoorObject { door: Some(index), ..whole(index) });
     }
     for index in (0..components.len()).filter(|i| JOINTS.contains(&kinds[*i].class) && components[*i].definition.contains("multibody_turret")) {
-        doors.push(whole(index));
+        doors.push(DoorObject { ring: Some(index), ..whole(index) });
     }
     Ok(doors)
 }
@@ -855,11 +906,15 @@ impl Rings {
 /// A door in the making: its faces on the side a walk came from, and
 /// what lies on their other side.
 #[derive(Default)]
-struct Portal {
+struct Doorway {
     near: Vec<(Cell, u8)>,
     /// Whether the cell has faces of a door at all, the cell, the type.
     far: Vec<(bool, Cell, u8)>,
     done: bool,
+    /// Its first face's door object, and the volumes on its two sides.
+    door: Option<u32>,
+    a: Option<u32>,
+    b: Option<u32>,
 }
 
 /// The generator at work on one body.
@@ -875,8 +930,9 @@ struct Hull<'a> {
     start: Option<Cell>,
     /// Edges entered that run across a side of their cell.
     diagonals: Vec<(Cell, u16)>,
-    /// Faces of doors that a walk came to, in the order it did.
-    seen: Vec<(Cell, u8)>,
+    /// Faces of doors that a walk came to, in the order it did, with the
+    /// volume the walk was of (`None`: the outside).
+    seen: Vec<(Cell, u8, Option<u32>)>,
     /// The volume of each inside cell, -1 while it has none.
     inside: Map<i32>,
     /// How many cells the outside has inside it.
@@ -897,6 +953,7 @@ struct Hull<'a> {
     /// The faces of doors with their door objects, in the order entered
     /// (`B+1952`: object, cell, type).
     door_faces: Vec<(u32, Cell, u8)>,
+    doorways: Vec<Doorway>,
     queue: VecDeque<(Cell, usize, u32)>,
     visited: Vec<Cell>,
 }
@@ -961,9 +1018,9 @@ impl Hull<'_> {
 
     /// A face of a door that a walk has come to is noted
     /// (`sub_140391C20`).
-    fn note(&mut self, index: usize, cell: Cell, t: u8) {
+    fn note(&mut self, index: usize, cell: Cell, t: u8, outside: bool) {
         if self.nodes[index].door >> t & 1 != 0 {
-            self.seen.push((cell, t));
+            self.seen.push((cell, t, if outside { None } else { Some(self.found.len() as u32) }));
         }
     }
 
@@ -993,7 +1050,7 @@ impl Hull<'_> {
                             self.nodes[index].assigned |= 1 << t;
                             if outside {
                                 self.nodes[index].skin |= 1 << t;
-                                self.note(index, at, t);
+                                self.note(index, at, t, true);
                             } else {
                                 self.walls.push((at, t));
                             }
@@ -1044,7 +1101,7 @@ impl Hull<'_> {
                     self.walls.push((cell, t));
                     self.through_pipes(cell, t, false, rings);
                 }
-                self.note(index, cell, t);
+                self.note(index, cell, t, outside);
             } else if !rings.meet(ring, head, twin, cell)? {
                 return Err(format!("a walk of the hull comes back to the face at {cell:?} over an edge it does not have: the original goes round for ever there"));
             }
@@ -1090,7 +1147,7 @@ impl Hull<'_> {
                 self.nodes[index].assigned |= 1 << t;
                 self.through_pipes(cell, t, true, rings);
                 self.nodes[index].skin |= 1 << t;
-                self.note(index, cell, t);
+                self.note(index, cell, t, true);
                 break;
             }
         }
@@ -1168,6 +1225,7 @@ impl Hull<'_> {
     fn cells(&mut self, volume: i32) -> u32 {
         self.whole_by_volume.push(Vec::new());
         let mut walls = std::mem::take(&mut self.walls);
+        self.shape.wall(&walls);
         // At the edge of the grid the original's own way is gone, cell
         // by cell: there its lookups fall on other cells than they name.
         if walls.iter().any(|(cell, _)| folded(*cell) != *cell || !(-254..=253).contains(&cell[2])) {
@@ -1314,7 +1372,7 @@ impl Hull<'_> {
             rings.begin(*cell, *t);
             self.nodes[index].assigned |= 1 << t;
             self.walls.push((*cell, *t));
-            self.note(index, *cell, *t);
+            self.note(index, *cell, *t, false);
             self.through_pipes(*cell, *t, false, rings);
             self.walk(rings, false)?;
             self.shape = Shape::default();
@@ -1327,7 +1385,7 @@ impl Hull<'_> {
     /// The walk around a door from one of its faces, over the faces of
     /// doors of the same type that lie in one plane with it. Whether it
     /// came to an end; if not the generator stops where it is.
-    fn around_door(&mut self, portal: &mut Portal, cell: Cell, t: u8, rings: &mut Rings) -> Result<bool, String> {
+    fn around_door(&mut self, portal: &mut Doorway, cell: Cell, t: u8, rings: &mut Rings) -> Result<bool, String> {
         rings.clear();
         rings.begin(cell, t);
         if let Some(index) = self.node(cell) {
@@ -1357,8 +1415,9 @@ impl Hull<'_> {
                     if t != EDGES[edge.id as usize].0 {
                         // A door's face of another type: no way on.
                     } else if self.nodes[index].taken >> t & 1 == 0 {
-                        if let Some(place) = self.seen.iter().position(|seen| *seen == (cell, t)) {
-                            portal.near.push(self.seen.remove(place));
+                        if let Some(place) = self.seen.iter().position(|seen| (seen.0, seen.1) == (cell, t)) {
+                            self.seen.remove(place);
+                            portal.near.push((cell, t));
                         }
                         rings.expand(ring, head, cell, t, twin);
                         self.nodes[index].taken |= 1 << t;
@@ -1399,21 +1458,29 @@ impl Hull<'_> {
     /// The volumes behind doors (0x140399522 .. 0x14039AFD6): a door
     /// whose other side no walk came to has one there.
     fn behind_doors(&mut self, rings: &mut Rings) -> Result<(), String> {
-        let mut portals: Vec<Portal> = Vec::new();
+        let mut portals = Vec::new();
+        let done = self.behind_doors_into(&mut portals, rings);
+        self.doorways = portals;
+        done
+    }
+
+    fn behind_doors_into(&mut self, portals: &mut Vec<Doorway>, rings: &mut Rings) -> Result<(), String> {
         loop {
             // The faces of doors that walks came to, from the last: each
             // is the other side of a door already begun, or begins one.
-            while let Some((cell, t)) = self.seen.pop() {
+            while let Some((cell, t, of)) = self.seen.pop() {
                 let known = portals.iter().position(|portal| portal.far.iter().any(|far| *far == (true, cell, t)));
                 if let Some(known) = known {
                     for (is_door, cell, t) in &portals[known].far {
-                        if let Some(place) = self.seen.iter().position(|seen| *is_door && seen == &(*cell, *t)) {
+                        if let Some(place) = self.seen.iter().position(|seen| *is_door && (seen.0, seen.1) == (*cell, *t)) {
                             self.seen.remove(place);
                         }
                     }
+                    portals[known].b = of;
                     portals[known].done = true;
                 } else {
-                    let mut portal = Portal { near: vec![(cell, t)], ..Portal::default() };
+                    let door = self.door_faces.iter().find(|face| (face.1, face.2) == (cell, t)).map(|face| face.0);
+                    let mut portal = Doorway { near: vec![(cell, t)], door, a: of, ..Doorway::default() };
                     let ended = self.around_door(&mut portal, cell, t, rings)?;
                     portals.push(portal);
                     if !ended {
@@ -1508,6 +1575,44 @@ struct Walls {
     fire: crate::fire::Geometry,
     /// [`Generated::collision`].
     collision: Vec<Cell>,
+    /// The doors that walks came to: the door object, and the volumes on
+    /// the two sides ([`Portal`]).
+    doorways: Vec<(u32, Option<u32>, Option<u32>)>,
+    /// [`Inside`], for a body with volumes.
+    cells: Arc<Inside>,
+}
+
+/// Every cell inside a body's hull with its volume, as the generator's map
+/// has it at the end (`B+2144` = `body+3904`): -1 for a cell of none,
+/// which the hull's own blocks are too.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Inside {
+    /// By [`key`], sorted.
+    cells: Vec<(u32, i32)>,
+    /// The first and the last cell each way with a face of the outside (the
+    /// box `B+280` is around them), for a body that floats (`B+1556`).
+    pub skin: Option<(Cell, Cell)>,
+}
+
+impl Inside {
+    /// What the map has for a cell; `None` for one outside the hull. A
+    /// cell beyond the map is the outermost of its row ([`folded`]).
+    pub fn at(&self, cell: Cell) -> Option<i32> {
+        let key = key(folded(cell));
+        self.cells.binary_search_by_key(&key, |(k, _)| *k).ok().map(|i| self.cells[i].1)
+    }
+
+    /// The cells the map has from `from` on, `count` along x, which must
+    /// lie within the map: how far along, and the volume.
+    pub fn row(&self, from: Cell, count: u32) -> impl Iterator<Item = (u32, i32)> + '_ {
+        let first = key(from);
+        let at = self.cells.partition_point(|(k, _)| *k < first);
+        self.cells[at..].iter().take_while(move |(k, _)| *k < first + count).map(move |(k, volume)| (k - first, *volume))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
 }
 
 /// The hull generator on a body, to its end ([`Run`]). An error only where
@@ -1516,7 +1621,7 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
     let inputs = Inputs::of(components, kinds, plates, grid)?;
     let faced = !(inputs.faces.is_empty() && inputs.doors.iter().all(|door| door.faces.is_empty()));
     if !faced && inputs.ports.is_empty() {
-        let walls = Walls { found: Vec::new(), inside: Vec::new(), fire: crate::fire::Geometry::default(), collision: Vec::new() };
+        let walls = Walls { found: Vec::new(), inside: Vec::new(), fire: crate::fire::Geometry::default(), collision: Vec::new(), doorways: Vec::new(), cells: Arc::default() };
         let walked = Walked { down: false, skin: Vec::new(), displaced: Vec::new(), survey: Survey::default(), volumes: Ok(walls) };
         return Ok(Run { faced, walked: Ok(walked) });
     }
@@ -1574,7 +1679,18 @@ pub(super) fn run(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinition
             let mut inside: Vec<(Cell, u32)> = hull.inside.iter().filter(|(_, of)| **of >= 0).map(|(k, of)| (decode(*k), *of as u32)).collect();
             inside.sort_unstable();
             let fire = hull.fire_geometry(inputs.sides);
-            Ok(Walls { found: std::mem::take(&mut hull.found), inside, fire, collision })
+            let doorways = hull.doorways.iter().filter_map(|way| Some((way.door?, way.a, way.b))).collect();
+            let mut cells = Vec::new();
+            if !hull.found.is_empty() {
+                cells.extend(hull.inside.iter().map(|(k, of)| (*k, *of)));
+                cells.sort_unstable();
+            }
+            let around = skin.iter().fold(None, |of: Option<(Cell, Cell)>, (cell, _)| {
+                let (low, high) = of.unwrap_or((*cell, *cell));
+                Some(([0, 1, 2].map(|i| low[i].min(cell[i])), [0, 1, 2].map(|i| high[i].max(cell[i]))))
+            });
+            let cells = Arc::new(Inside { cells, skin: around.filter(|_| down) });
+            Ok(Walls { found: std::mem::take(&mut hull.found), inside, fire, collision, doorways, cells })
         }
     };
     Ok(Run { faced, walked: Ok(Walked { down, skin, displaced, survey, volumes }) })
@@ -1657,6 +1773,18 @@ pub(super) fn reactors(components: &[ComponentPlan], kinds: &[Arc<ComponentDefin
     linked
 }
 
+/// The portals of a body from a [`Run`] of the generator, with its door
+/// objects ([`door_objects`]), and the cells inside its hull.
+pub(super) fn portals(run: &Run, objects: &[DoorObject]) -> Result<(Vec<Portal>, Arc<Inside>), String> {
+    let volumes = generated_volumes(run)?;
+    let portals = volumes
+        .doorways
+        .iter()
+        .filter_map(|&(door, a, b)| Some(Portal { b, ..Portal::of(a, door, objects.get(door as usize)?) }))
+        .collect();
+    Ok((portals, volumes.cells.clone()))
+}
+
 /// The volume a cell is in, looked up as the original looks it up in
 /// `B+2144` (`sub_14023D6F0`; a cell of no volume, -1, gives none).
 pub(super) fn volume_at(inside: &[(Cell, u32)], cell: Cell) -> Option<u32> {
@@ -1694,13 +1822,14 @@ pub(super) fn skin(components: &[ComponentPlan], kinds: &[Arc<ComponentDefinitio
 
 /// What one run of the generator gives a body's water (`read_water.md` 1,
 /// 2.1, 7.5): [`displacing`], [`skin`], whether a downward face was entered
-/// (`B+1556`), and the cells of its closed compartments ([`compartments`];
+/// (`B+1556`), and the cells of its closed compartments with which it is
+/// (as [`compartments`];
 /// empty when the walk of the volumes fails, which leaves the rest).
 pub(super) struct Generated {
     pub displaced: Vec<(Cell, u8)>,
     pub skin: Vec<(Cell, u64)>,
     pub down: bool,
-    pub compartments: Vec<Cell>,
+    pub compartments: Vec<(Cell, u32)>,
     /// Whole cells copied from volumes marked by physics_flooder (type 19).
     pub collision: Vec<Cell>,
 }
@@ -1717,7 +1846,7 @@ pub(super) fn displacing_and_skin_of(run: &Run) -> Result<Generated, String> {
     }
     let walked = run.walked.as_ref().map_err(Clone::clone)?;
     let (compartments, collision) = match &walked.volumes {
-        Ok(walls) => (walls.inside.iter().map(|(cell, _)| *cell).collect(), walls.collision.clone()),
+        Ok(walls) => (walls.inside.clone(), walls.collision.clone()),
         Err(_) => (Vec::new(), Vec::new()),
     };
     Ok(Generated { displaced: walked.displaced.clone(), skin: walked.skin.clone(), down: walked.down, compartments, collision })
@@ -1780,6 +1909,7 @@ impl<'a> Hull<'a> {
             walls: Vec::new(),
             volume_faces: Vec::new(),
             door_faces: Vec::new(),
+            doorways: Vec::new(),
             queue: VecDeque::new(),
             visited: Vec::new(),
         }

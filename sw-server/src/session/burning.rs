@@ -47,6 +47,11 @@ impl Sessions {
                         }
                     }
                 }
+                match frame.waters {
+                    sw_core::drive::Waters::Level(level) => return Box::new(Flat(level)),
+                    sw_core::drive::Waters::Sea => return Box::new(Flat(0.0)),
+                    sw_core::drive::Waters::Patch => {}
+                }
                 match physics.sea_patch(low, high) {
                     Some(patch) if low[0] <= high[0] => Box::new(patch),
                     _ => Box::new(Flat(0.0)),

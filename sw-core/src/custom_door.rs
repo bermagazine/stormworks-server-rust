@@ -198,7 +198,7 @@ mod tests {
     use super::*;
 
     fn object(base: [i32; 3], side: [i32; 3], up: [i32; 3], dists: [i32; 2]) -> DoorObject {
-        DoorObject { normal: [0, 0, 1], side, up, side_dist: dists[0], up_dist: dists[1], base, custom: true, controller: Some(4), door: None }
+        DoorObject { normal: [0, 0, 1], side, up, side_dist: dists[0], up_dist: dists[1], base, custom: true, controller: Some(4), door: None, ring: None }
     }
 
     fn mount(base: [i32; 3], side: [i32; 3], up: [i32; 3], dists: [i32; 2]) -> PanelMount {

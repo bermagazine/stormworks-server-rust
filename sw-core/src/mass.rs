@@ -179,7 +179,7 @@ fn weigh_body(plan: &Blueprint, index: usize, gone: &[bool], catalog: &mut Catal
     // components the loader keeps ([`dropped`]).
     let water = crate::state::water_shared(catalog.hull_runs().as_deref(), &kept, &kinds, &plates).unwrap_or_else(|e| {
         failed = Some((kept.len(), e));
-        crate::state::Water { entries: crate::state::entries(&kept, &kinds), ..crate::state::Water::default() }
+        crate::state::Water { entries: crate::state::entries(&kept, &kinds), components: kept.len(), ..crate::state::Water::default() }
     });
     let mut water = water;
     weighed.displaced = Some(std::mem::take(&mut water.displaced));

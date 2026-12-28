@@ -111,8 +111,10 @@ pub struct BodyWater {
     pub skin: Arc<Skin>,
     /// Whether a face looking down was entered (`B+1556`).
     pub down: bool,
-    /// Its closed compartments' cells, sorted (`crate::state::Water`).
-    pub compartments: Arc<Vec<[i32; 3]>>,
+    /// Its closed compartments' cells, sorted, each with its compartment
+    /// (`crate::state::Water`), and how many components it has.
+    pub compartments: Arc<Vec<([i32; 3], u32)>>,
+    pub components: usize,
     /// The lowest and highest of its solid voxels: its box (`body+1368`).
     pub bounds: Option<([i32; 3], [i32; 3])>,
 }
@@ -161,6 +163,7 @@ impl BodyPart {
             skin: Arc::new(skin),
             down: body.skin.as_ref().map_or(true, |w| w.down),
             compartments: Arc::new(body.skin.as_ref().map_or_else(Vec::new, |w| w.compartments.clone())),
+            components: body.skin.as_ref().map_or(body.solid.len(), |w| w.components),
             bounds: (!body.solid.is_empty()).then_some(own_bounds),
         };
         // Its pieces grown into regions on their own, as each of the

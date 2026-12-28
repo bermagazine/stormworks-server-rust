@@ -283,9 +283,14 @@ pub struct Compartment {
     /// Where its weight acts: the middle of its cells, metres from the
     /// origin of the vehicle's grid.
     pub centre: [f32; 3],
-    /// Inclusive cell bounds of the body-local compartment box (Cv+0..20).
+    /// The lowest and highest of its cells. The heights the steam parts,
+    /// the heaters and the fires take from it go by these; the original's by
+    /// `walls`.
     pub low: [i32; 3],
     pub high: [i32; 3],
+    /// The lowest and highest of the cells its faces are on, its walls: the
+    /// box `Cv+0..20` its water stands in ([`crate::logic::flooding`]).
+    pub walls: [[i32; 3]; 2],
     /// Where its record is in the vehicle's state.
     pub state: usize,
 }
@@ -997,7 +1002,7 @@ impl Fluids {
         self.compartments = layout
             .compartments
             .iter()
-            .map(|c| Compartment { body: c.body, v: Volume::empty(c.capacity()), around: Blend::COMPARTMENT, centre: c.centre, low: c.low, high: c.high, state: c.at })
+            .map(|c| Compartment { body: c.body, v: Volume::empty(c.capacity()), around: Blend::COMPARTMENT, centre: c.centre, low: c.low, high: c.high, walls: c.walls, state: c.at })
             .collect();
         self.pushes.reserve(self.compartments.len()
             + self.parts.iter().filter(|p| matches!(p.kind, Kind::Rcs { .. })).count());
@@ -1500,6 +1505,12 @@ impl Fluids {
             self.asked = true;
         }
         moved
+    }
+
+    /// Something from outside the parts' ticks changed what is held, by
+    /// `amount`: the vehicle's weights are to be worked out again.
+    pub(crate) fn stir(&mut self, amount: f32) {
+        self.moved += amount;
     }
 
     /// Whether nothing moved in the last tick.

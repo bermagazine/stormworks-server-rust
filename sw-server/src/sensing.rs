@@ -50,6 +50,10 @@ pub struct Board {
     pub owners: sw_core::hash::HashMap<BodyId, u32>,
     /// The world's fish, by id, in the manager's order.
     pub fish: Vec<(u32, [f64; 3])>,
+    /// The oil on the sea, lent by the session for the vehicles' tick, and
+    /// what they let out in it: the place, how much, whose.
+    pub spill: sw_core::oil_spill::OilSpill,
+    spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
     spots: Vec<LaserSpot>,
     transponders: Vec<[f64; 3]>,
     pinged: Vec<u32>,
@@ -102,6 +106,15 @@ impl Board {
         drop(pinged);
         self.reports.borrow_mut().extend(left.reports.into_inner());
         self.next_radios.borrow_mut().extend(left.radios.into_inner());
+        self.spilt.borrow_mut().extend(left.spilt.into_inner());
+    }
+
+    /// The oil back as the vehicles' tick left it.
+    pub fn give_back_spill(&mut self) -> sw_core::oil_spill::OilSpill {
+        for (at, amount, vehicle) in self.spilt.get_mut().drain(..) {
+            self.spill.add(at, amount, vehicle as i32);
+        }
+        std::mem::take(&mut self.spill)
     }
 
     /// The reports of vehicles by radars this tick, taken off the board:
@@ -154,9 +167,18 @@ pub struct Left {
     pinged: RefCell<Vec<u32>>,
     reports: RefCell<Vec<u32>>,
     radios: RefCell<Vec<RadioRecord>>,
+    spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
 }
 
 impl Sensing for Looking<'_> {
+    fn oil_spill(&self, at: [f64; 3]) -> f32 {
+        self.board.spill.at(at)
+    }
+
+    fn spill_oil(&self, at: [f64; 3], amount: f32) {
+        self.out.spilt.borrow_mut().push((at, amount, self.vehicle));
+    }
+
     fn fresh(&self) -> bool {
         self.fresh
     }

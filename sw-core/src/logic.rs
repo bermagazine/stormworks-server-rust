@@ -42,6 +42,7 @@
 pub mod burning;
 pub mod connector;
 mod damaged;
+pub mod flooding;
 pub mod gate;
 pub mod hook;
 pub mod misc;
@@ -450,6 +451,8 @@ pub struct Logic {
     damage: crate::damage::Damage,
     /// The fires of its bodies ([`burning`]).
     fires: burning::Fires,
+    /// The water and gas through its doors and the holes in it.
+    flooding: flooding::Flooding,
     /// Its first-spawn coal and rod fuel came from a tile's stock already
     /// ([`Logic::fill_resources_from`]): the next [`Logic::fill_resources`]
     /// is passed over once.
@@ -2201,6 +2204,7 @@ impl Logic {
     pub fn fit_state(&mut self, layout: &crate::state::Layout) {
         self.drive.fluids.fit(layout);
         self.fires.fit(layout);
+        self.fit_flooding(layout);
         for &(body, component, volume) in &layout.temperature_probes {
             if let Some(index) = self.parts.iter().find_map(|part| {
                 if part.body == body && part.component == component {
@@ -2864,6 +2868,7 @@ impl Logic {
     pub fn tick_bodies<W: Surroundings>(&mut self, place: Option<(&[BodyFrame], &W)>, stir: bool) -> bool {
         let mut changed = false;
         self.hand_on_damage();
+        let flooded = self.flood_doors(place);
         let was_quiet = self.drive.is_quiet();
         let fluid_holder_due = self.holders.iter().any(|&index| {
             matches!(self.parts[index as usize].kind,
@@ -2911,6 +2916,9 @@ impl Logic {
         {
             let _timed = crate::prof::zone(crate::prof::Zone::DriveBegin);
             drive.begin(due);
+            // What came through the doors changes what the compartments
+            // weigh: the drive is not at rest until that has been told.
+            drive.fluids.stir(flooded);
         }
         // Step A of the train wheels (`sub_140316540`).
         rail_wheels.step_a();
@@ -3304,8 +3312,19 @@ impl Logic {
         if power_only {
             drive.end_power();
         }
+        let flooded = self.flood_breaches(place);
+        let drive = &mut self.drive;
+        drive.fluids.stir(flooded);
         drive.end(place);
+        let weighed = drive.ticked();
         drop(timed);
+        if weighed {
+            self.flooding_weighed();
+        }
+        let (bools, numbers, composites) = (&mut self.bools, &mut self.numbers, &mut self.composites);
+        let chips = &mut self.chips;
+        let signals = &mut self.signals;
+        let drive = &mut self.drive;
         // A drive that turns, or has just come to rest, is a change.
         changed |= due && !(was_quiet && drive.is_quiet());
         let _timed = crate::prof::zone(crate::prof::Zone::Links);

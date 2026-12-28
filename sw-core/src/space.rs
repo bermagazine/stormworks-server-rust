@@ -25,7 +25,7 @@ use crate::hash::HashMap;
 
 use rapier3d_f64::prelude::*;
 
-use crate::buoyancy::{CellTree, Flat};
+use crate::buoyancy::CellTree;
 use crate::definition::VOXEL;
 use crate::flight::air;
 use crate::hull::Hull;
@@ -173,6 +173,10 @@ struct Floating {
     /// What its tanks hold ([`Hull::carried`]): where from the centre of
     /// mass, in the body's directions, and how many newtons down.
     carried: Vec<([f64; 3], f64)>,
+    /// The sum of the water's forces it was last given while awake, and
+    /// whether the water reached it when last looked at.
+    last: Vector,
+    wetted: bool,
     /// The water object of each original body the rigid body is made of
     /// (`body+1848`): each with its own cells, skin, mass and gravity.
     bodies: Vec<Wet>,
@@ -206,12 +210,6 @@ struct Wet {
     /// Its solid voxels' box in the grid, metres (`body+1368`): none for a
     /// body with nothing solid, which then takes its cells'.
     bounds: Option<([f64; 3], [f64; 3])>,
-    /// Its closed compartments' cells, sorted: what carries a body whose
-    /// centre lies in one (`read_water.md` 7.5).
-    compartments: std::sync::Arc<Vec<[i32; 3]>>,
-    /// Whether its centre is in a closed compartment of another body this
-    /// tick (`body+5224`): its water is then inactive, and it has no wind.
-    carried: bool,
     /// What its skin felt in the last step: force and moment about its
     /// centre of mass, in the world (for prints).
     felt: [[f64; 3]; 2],
@@ -234,13 +232,83 @@ impl Wet {
             d: 0.0,
             buoyant: 0.0,
             spin: 0.0,
-            compartments: std::sync::Arc::clone(&water.compartments),
-            carried: false,
             felt: [[0.0; 3]; 2],
             bounds: water.bounds.map(|(lo, hi)| (lo.map(|v| f64::from(v) * cell - cell / 2.0), hi.map(|v| f64::from(v) * cell + cell / 2.0))),
         }
     }
 }
+
+/// A vehicle's rigid body, moving or not, as the search for the bodies that
+/// others carry sees it ([`Space::find_carried`]): its centre of mass in the
+/// grid, and each original body it is made of.
+struct Hold {
+    centre: [f64; 3],
+    bodies: Vec<Cargo>,
+}
+
+struct Cargo {
+    centre: [f64; 3],
+    /// How many components it has (`body+936`): a body is carried by one that
+    /// has more.
+    components: usize,
+    /// Its closed compartments' cells, sorted, each with its compartment, and
+    /// the middle of the box around them with the square of its half diagonal.
+    compartments: std::sync::Arc<Vec<([i32; 3], u32)>>,
+    reach: Option<([f64; 3], f64)>,
+    /// The water of the compartment of another body its centre is in, as the
+    /// last step found it (`body+5216`..`+5236`).
+    within: Option<Level>,
+}
+
+impl Cargo {
+    fn of(water: &crate::hull::BodyWater) -> Cargo {
+        let cell = f64::from(VOXEL);
+        let reach = (!water.compartments.is_empty()).then(|| {
+            let (mut low, mut high) = ([i32::MAX; 3], [i32::MIN; 3]);
+            for (at, _) in water.compartments.iter() {
+                for i in 0..3 {
+                    low[i] = low[i].min(at[i]);
+                    high[i] = high[i].max(at[i]);
+                }
+            }
+            let half = [0, 1, 2].map(|i| f64::from(high[i] - low[i] + 1) * cell / 2.0);
+            ([0, 1, 2].map(|i| f64::from(low[i] + high[i]) * cell / 2.0), half.iter().map(|h| h * h).sum())
+        });
+        Cargo { centre: water.centre, components: water.components, compartments: std::sync::Arc::clone(&water.compartments), reach, within: None }
+    }
+}
+
+/// Water that stands at one height and moves as one: a compartment's round a
+/// body that is carried in it (`B+2008`..`+2028`, `sub_1403EFF20`), or a sea
+/// with no waves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Level {
+    height: f32,
+    velocity: [f32; 3],
+}
+
+impl crate::buoyancy::Surface for Level {
+    fn height(&self, _x: f64, _z: f64) -> f64 {
+        f64::from(self.height)
+    }
+    fn range(&self, _lo: [f64; 2], _hi: [f64; 2]) -> (f64, f64) {
+        (f64::from(self.height), f64::from(self.height))
+    }
+}
+
+impl skin::Sea for Level {
+    fn surface(&self, _x: f64, _z: f64) -> (f64, [f32; 3], [f32; 3]) {
+        (f64::from(self.height), [0.0, 1.0, 0.0], self.velocity)
+    }
+    fn range(&self) -> (f64, f64) {
+        (f64::from(self.height), f64::from(self.height))
+    }
+}
+
+/// How high the water stands in a compartment of a body: the rigid body, the
+/// place of the original body among those it is made of, which of its
+/// compartments, and how the vehicle's grid lies ([`Space::step_launch_in`]).
+pub type Levels<'a> = dyn Fn(BodyId, usize, u32, &crate::drive::BodyFrame) -> f32 + 'a;
 
 /// Each body's mass and gravity (as a share of 10 m/s2) inside a rigid
 /// body of the world, for its water's `k` and lift, from what the vehicle's
@@ -672,6 +740,11 @@ pub enum Wake {
 /// The square of the change of acceleration that rouses a body.
 const WAKE_CHANGE: f64 = 0.7;
 
+/// Every how many steps the water, or without any the wind, on a body at rest
+/// is looked at, for whether it rouses it: the original does it every tick.
+const REST_LOOK_WET: u32 = 8;
+const REST_LOOK_DRY: u32 = 32;
+
 /// The forces pushed on one body for the step that follows.
 struct Pushed {
     handle: RigidBodyHandle,
@@ -849,6 +922,10 @@ pub struct Space {
     /// held while a step is in the air ([`flight`]).
     world: flight::Held<PhysicsWorld>,
     floating: HashMap<RigidBodyHandle, Floating>,
+    /// Every vehicle body, the fixed ones too, for who carries whom.
+    holds: HashMap<RigidBodyHandle, Hold>,
+    /// How many steps were made, for which bodies at rest are looked at.
+    steps: u32,
     /// What was pushed on bodies since the last step; a body's place in
     /// this list, plus one, is its `user_data`.
     pushed: Vec<Pushed>,
@@ -1004,7 +1081,7 @@ impl Space {
         world.insert_collider(floor, None);
         let flight = flight::Flight::new();
         let bullet = Side::chosen(&flight);
-        Space { world: flight::Held::new(world, flight), floating: HashMap::default(), pushed: Vec::new(), free: Vec::new(), spent: Default::default(), sea: None, sets: HashMap::default(), next_set: 0, skin_forces: SKIN_FORCES, push_log: Default::default(), wind: [0.0; 2], storms: None, weather: None, bullet, anchor: None, ropes: Vec::new() }
+        Space { world: flight::Held::new(world, flight), floating: HashMap::default(), holds: HashMap::default(), steps: 0, pushed: Vec::new(), free: Vec::new(), spent: Default::default(), sea: None, sets: HashMap::default(), next_set: 0, skin_forces: SKIN_FORCES, push_log: Default::default(), wind: [0.0; 2], storms: None, weather: None, bullet, anchor: None, ropes: Vec::new() }
     }
 
     /// Adds ground of a tile's meshes: triangles, three corners each, in
@@ -1169,8 +1246,9 @@ impl Space {
             // `read_volumes_fluids.md` 2.1).
             let carried = hull.carried.iter().map(|(at, newtons)| ([0, 1, 2].map(|i| f64::from(at[i]) - hull.centre[i]), f64::from(*newtons))).collect();
             let wets = hull.waters.iter().zip(bodies).map(|(water, (mass, gravity))| Wet::of(water, *mass, *gravity)).collect();
-            self.floating.insert(handle, Floating { centre: hull.centre, gravity: weight.gravity, flying: AIR_FOR_EVERY_BODY, carried, bodies: wets });
+            self.floating.insert(handle, Floating { centre: hull.centre, gravity: weight.gravity, flying: AIR_FOR_EVERY_BODY, carried, last: Vector::ZERO, wetted: false, bodies: wets });
         }
+        self.holds.insert(handle, Hold { centre: hull.centre, bodies: hull.waters.iter().map(Cargo::of).collect() });
         BodyId(handle)
     }
 
@@ -1191,6 +1269,7 @@ impl Space {
             self.bullet_remove(body.0);
         }
         self.floating.remove(&body.0);
+        self.holds.remove(&body.0);
         self.sets.remove(&body.0);
         if let Some(removed) = self.world.remove_body(body.0) {
             if let Some(place) = (removed.user_data as usize).checked_sub(1) {
@@ -1349,10 +1428,24 @@ impl Space {
     }
 
     /// Whether the last step found the body carried in a closed
-    /// compartment of another (`body+5224`, [`Space::step`]): every body of
+    /// compartment of another (`body+5216`, [`Space::step`]): every body of
     /// the original it is made of. Such a body has no wind.
     pub fn carried(&self, body: BodyId) -> bool {
-        self.floating.get(&body.0).is_some_and(|f| !f.bodies.is_empty() && f.bodies.iter().all(|wet| wet.carried))
+        self.holds.get(&body.0).is_some_and(|hold| !hold.bodies.is_empty() && hold.bodies.iter().all(|b| b.within.is_some()))
+    }
+
+    /// The water that stands around the body by its own water's task
+    /// (`B+1984`, `sub_1403EFF20`): none of its own for a fixed one and one
+    /// the water does not act on (`B+2384` 0).
+    pub fn waters(&self, body: BodyId) -> crate::drive::Waters {
+        use crate::drive::Waters;
+        if !self.floating.get(&body.0).is_some_and(|f| f.bodies.iter().any(|wet| wet.active)) {
+            return Waters::Sea;
+        }
+        match self.holds.get(&body.0).and_then(|hold| hold.bodies.first()?.within) {
+            Some(level) if self.carried(body) => Waters::Level(level.height),
+            _ => Waters::Patch,
+        }
     }
 
     /// Turns the original's forces on the hulls' faces on or off for this
@@ -1809,6 +1902,13 @@ impl Space {
     /// landed, the first touch of the space waits for it
     /// ([`Space::step_finish`] waits on purpose and notes the times).
     pub fn step_launch(&mut self) {
+        self.step_launch_in(&|_, _, _, frame| frame.centre[1] as f32 - 1000.0);
+    }
+
+    /// [`Space::step_launch`] in a world whose vehicles' compartments have
+    /// water in them: `levels` says how high, for a body that is carried in
+    /// one.
+    pub fn step_launch_in(&mut self, levels: &Levels) {
         let started = std::time::Instant::now();
         let timed = crate::prof::zone(crate::prof::Zone::Water);
         // What was pushed may rouse a body at rest: before the water is
@@ -1829,24 +1929,29 @@ impl Space {
                 }
             }
         }
-        self.find_carried();
+        self.steps = self.steps.wrapping_add(1);
         // The water and the air on each body that moves, worked out side
         // by side (`sub_14039C300` is a thread task per body in the
         // original too, `physics_overview.md` 4.1), each body's forces
         // then given to it in the order they were found, as one thread
-        // gives them: the same sums, the same bits.
+        // gives them: the same sums, the same bits. The original does it for
+        // the bodies at rest too, and one wakes when its water's forces are
+        // no longer what they were ([`WAKE_CHANGE`], `sub_1403F0200`): here
+        // those are looked at now and then.
         {
             let cx = WaterCx { sea: self.sea.as_ref(), skin_forces: self.skin_forces, wind: self.wind, storms: self.storms.as_ref(), weather: self.weather.as_ref() };
             let bodies = &self.world.bodies;
+            let (holds, steps) = (&self.holds, self.steps);
+            let looked = |handle: RigidBodyHandle, floating: &Floating| steps.wrapping_add(handle.into_raw_parts().0) % if floating.wetted { REST_LOOK_WET } else { REST_LOOK_DRY } == 0;
             let mut work: Vec<(RigidBodyHandle, &mut Floating, Vec<Op>)> = self
                 .floating
                 .iter_mut()
-                .filter(|(handle, _)| bodies.get(**handle).is_some_and(|rigid| !rigid.is_sleeping()))
+                .filter(|(handle, floating)| bodies.get(**handle).is_some_and(|rigid| !rigid.is_sleeping() || looked(**handle, floating)))
                 .map(|(handle, floating)| (*handle, floating, Vec::new()))
                 .collect();
             let plan = |_: usize, (handle, floating, ops): &mut (RigidBodyHandle, &mut Floating, Vec<Op>)| {
                 if let Some(rigid) = bodies.get(*handle) {
-                    water_on(rigid, floating, &cx, ops);
+                    water_on(rigid, floating, holds.get(handle), &cx, ops);
                 }
             };
             if work.len() >= WATER_THREADS_FROM {
@@ -1854,8 +1959,16 @@ impl Space {
             } else {
                 work.iter_mut().enumerate().for_each(|(i, item)| plan(i, item));
             }
-            for (handle, _, ops) in work {
+            for (handle, floating, ops) in work {
                 let Some(rigid) = self.world.bodies.get_mut(handle) else { continue };
+                let sum = ops.iter().fold(Vector::ZERO, |sum, op| if let Op::ForceAt(force, _) | Op::Force(force) = op { sum + *force } else { sum });
+                if rigid.is_sleeping() {
+                    if ((sum - floating.last) / rigid.mass().max(f64::MIN_POSITIVE)).length_squared() <= WAKE_CHANGE {
+                        continue;
+                    }
+                    rigid.wake_up(true);
+                }
+                floating.last = sum;
                 rigid.reset_forces(false);
                 rigid.reset_torques(false);
                 for op in ops {
@@ -1872,6 +1985,9 @@ impl Space {
                 }
             }
         }
+        // For the next step's water, as the original's search comes after the
+        // bodies' water of a tick (`sub_1404AC420`).
+        self.find_carried(levels);
         let water = started.elapsed();
         drop(timed);
         let timed = crate::prof::zone(crate::prof::Zone::Pushes);
@@ -1939,52 +2055,71 @@ impl Space {
         self.bullet_running()
     }
 
-    /// Which bodies are carried (`sub_140458460`, `read_water.md` 7.5):
-    /// every tick, a body whose centre of mass lies in a closed compartment
-    /// of another body - of the smallest such that holds more cells than it
-    /// [I: the original's order field `+1024` was not read] - is carried; it
-    /// is not the first tick it is not.
-    fn find_carried(&mut self) {
-        // Where each body's centre is, and how each body with compartments
-        // lies.
-        struct Holder {
+    /// Which bodies are carried (`sub_1404AC420`, `read_water.md` 7.5): every
+    /// tick, a body whose centre of mass lies in a closed compartment of
+    /// another body - of the one with the fewest components of those that have
+    /// more than it - stands in that compartment's water, which moves as the
+    /// other body does; it is not the first tick it is not.
+    fn find_carried(&mut self, levels: &Levels) {
+        struct Holder<'a> {
             handle: RigidBodyHandle,
-            body: usize,
+            index: usize,
+            body: &'a Cargo,
+            centre: [f64; 3],
             place: Vector,
             turn: Rotation,
-            centre: [f64; 3],
-            amount: f64,
-            compartments: std::sync::Arc<Vec<[i32; 3]>>,
+            middle: Vector,
         }
-        let mut holders = Vec::new();
-        let mut points = Vec::new();
-        for (handle, floating) in &self.floating {
-            let Some(rigid) = self.world.bodies.get(*handle) else { continue };
-            let (place, turn) = (rigid.translation(), *rigid.rotation());
-            for (index, wet) in floating.bodies.iter().enumerate() {
-                let d = [0, 1, 2].map(|i| wet.centre[i] - floating.centre[i]);
-                points.push((*handle, index, place + turn * Vector::new(d[0], d[1], d[2]), wet.cells.amount()));
-                if !wet.compartments.is_empty() {
-                    holders.push(Holder { handle: *handle, body: index, place, turn, centre: floating.centre, amount: wet.cells.amount(), compartments: std::sync::Arc::clone(&wet.compartments) });
+        let bodies = &self.world.bodies;
+        // A place of the grid in the world.
+        let put = |place: Vector, turn: Rotation, centre: &[f64; 3], at: &[f64; 3]| place + turn * Vector::new(at[0] - centre[0], at[1] - centre[1], at[2] - centre[2]);
+        let mut holders: Vec<Holder> = Vec::new();
+        for (handle, hold) in &self.holds {
+            let Some(rigid) = bodies.get(*handle) else { continue };
+            for (index, body) in hold.bodies.iter().enumerate() {
+                let Some((middle, _)) = &body.reach else { continue };
+                let (place, turn) = (rigid.translation(), *rigid.rotation());
+                holders.push(Holder { handle: *handle, index, body, centre: hold.centre, place, turn, middle: put(place, turn, &hold.centre, middle) });
+            }
+        }
+        holders.sort_unstable_by_key(|h| (h.body.components, h.handle.into_raw_parts(), h.index));
+        let mut found = Vec::new();
+        for (handle, hold) in &self.holds {
+            let Some(rigid) = bodies.get(*handle) else { continue };
+            for (index, body) in hold.bodies.iter().enumerate() {
+                let at = put(rigid.translation(), *rigid.rotation(), &hold.centre, &body.centre);
+                let carrier = holders.iter().filter(|h| h.body.components > body.components && (h.handle, h.index) != (*handle, index)).find_map(|h| {
+                    let (_, reach) = h.body.reach?;
+                    if (at - h.middle).length_squared() > reach {
+                        return None;
+                    }
+                    // The point in the holder's grid, as a cell.
+                    let local = h.turn.inverse() * (at - h.place);
+                    let local = [local.x, local.y, local.z];
+                    let cell = [0, 1, 2].map(|i| ((local[i] + h.centre[i]) / f64::from(VOXEL) + 0.5).floor() as i32);
+                    Some((h, crate::state::compartment_at(&h.body.compartments, cell)?))
+                });
+                let within = carrier.and_then(|(h, room)| {
+                    let origin = put(h.place, h.turn, &h.centre, &[0.0; 3]);
+                    let frame = crate::drive::BodyFrame::new([origin.x, origin.y, origin.z], [h.turn.x, h.turn.y, h.turn.z, h.turn.w].map(|v| v as f32), [0.0; 3], [0.0; 3], 0.0);
+                    let height = levels(BodyId(h.handle), h.index, room, &frame);
+                    // Its motion at the place, but with the arm the other way
+                    // round (0x1404AC420: from the body to the holder).
+                    let holder = bodies.get(h.handle)?;
+                    let (v, w) = (holder.linvel(), holder.angvel());
+                    let com = put(h.place, h.turn, &h.centre, &h.body.centre);
+                    let v = v + w.cross(com - h.place);
+                    let turning = w.cross(com - at);
+                    Some(Level { height, velocity: [(turning.x + v.x) as f32, (turning.y + v.y) as f32, (turning.z + v.z) as f32] })
+                });
+                if within.is_some() || body.within.is_some() {
+                    found.push((*handle, index, within));
                 }
             }
         }
-        for (handle, index, point, amount) in points {
-            let mut carrier: Option<f64> = None;
-            for holder in &holders {
-                if (holder.handle, holder.body) == (handle, index) || holder.amount <= amount || carrier.is_some_and(|best| best <= holder.amount) {
-                    continue;
-                }
-                // The point in the holder's grid, as a cell.
-                let local = holder.turn.inverse() * (point - holder.place);
-                let local = [local.x, local.y, local.z];
-                let cell = [0, 1, 2].map(|i| ((local[i] + holder.centre[i]) / f64::from(VOXEL)).round() as i32);
-                if crate::state::in_compartment(&holder.compartments, cell) {
-                    carrier = Some(holder.amount);
-                }
-            }
-            if let Some(wet) = self.floating.get_mut(&handle).and_then(|f| f.bodies.get_mut(index)) {
-                wet.carried = carrier.is_some();
+        for (handle, index, within) in found {
+            if let Some(body) = self.holds.get_mut(&handle).and_then(|hold| hold.bodies.get_mut(index)) {
+                body.within = within;
             }
         }
     }
@@ -2266,7 +2401,7 @@ enum Op {
 /// `sub_14039C300` per original body, `sub_14039BEC0`): what it does to the
 /// body, in order, into `ops` (its forces are cleared before them); its
 /// water objects' fields kept from tick to tick updated.
-fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &mut Vec<Op>) {
+fn water_on(rigid: &RigidBody, floating: &mut Floating, hold: Option<&Hold>, cx: &WaterCx<'_>, ops: &mut Vec<Op>) {
     let cell = f64::from(VOXEL);
         let (at, turn) = (rigid.translation(), *rigid.rotation());
         let axes = [turn * Vector::X, turn * Vector::Y, turn * Vector::Z];
@@ -2288,7 +2423,10 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &
         // into the one rigid body's.
         let (mut under_all, mut amount_all) = (0.0, 0.0);
         let (mut linear_sum, mut angular_sum, mut mass_sum) = (0.0, 0.0, 0.0);
-        for wet in &mut floating.bodies {
+        floating.wetted = false;
+        for (index, wet) in floating.bodies.iter_mut().enumerate() {
+            // The water of the compartment it is carried in.
+            let within = hold.and_then(|hold| hold.bodies.get(index)?.within);
             let amount = wet.cells.amount();
             amount_all += amount;
             // Its own centre of mass, and how it moves (`B+2696`).
@@ -2296,11 +2434,10 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &
             let r = [com[0] - at.x, com[1] - at.y, com[2] - at.z];
             let velocity = [v.x + w.y * r[2] - w.z * r[1], v.y + w.z * r[0] - w.x * r[2], v.z + w.x * r[1] - w.y * r[0]];
             let speed = (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt();
-            if !wet.active || wet.carried {
-                // Inactive (`B+2384` 0; a carried body too, whose water
-                // is a flat level in the compartment it does not
-                // reach): no buoyancy and no forces on the faces, and
-                // `D` 0.4, which it keeps (`sub_14039C300` 0x14039ca0b).
+            if !wet.active {
+                // Inactive (`B+2384` 0): no buoyancy and no forces on the
+                // faces, and `D` 0.4, which it keeps (`sub_14039C300`
+                // 0x14039ca0b).
                 wet.d = air::DRAG_WITHOUT_HULL;
             } else {
                 // Its box in the world (`body+1368`): its solid
@@ -2319,9 +2456,12 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &
                 // the highest any water can stand asks nothing of the
                 // sea.
                 let patch = match (&cx.sea, bounds) {
+                    _ if within.is_some() => None,
                     (Some(sea), Some((low, high))) if low[1] <= sea.highest() => Some(sea.patch(low, high)),
                     _ => None,
                 };
+                let level = within.unwrap_or(Level { height: 0.0, velocity: [0.0; 3] });
+                floating.wetted |= patch.is_some() || within.is_some();
                 // The largest side of its box: how deep the walks go
                 // (2.2). The box is `body+1368`, the union of the
                 // body's render chunks' boxes (`sub_1403828C0` on
@@ -2334,7 +2474,7 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &
                 let limit = crate::buoyancy::depth_limit(largest);
                 let found = match &patch {
                     Some(patch) => wet.cells.under_limited(centre, place, rows, patch, limit),
-                    None => wet.cells.under_limited(centre, place, rows, &Flat(0.0), limit),
+                    None => wet.cells.under_limited(centre, place, rows, &level, limit),
                 };
                 let under = found.cells;
                 under_all += under;
@@ -2356,8 +2496,10 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &
                         mass: wet.mass,
                         // The weather's wind at the body (`body+5248`),
                         // thinned with height, less the shelter; none
-                        // while carried (the body is then inactive).
-                        wind: if let Some(weather) = &cx.weather {
+                        // while carried.
+                        wind: if within.is_some() {
+                            [0.0; 3]
+                        } else if let Some(weather) = &cx.weather {
                             body_wind(weather, world([0.0; 3]))
                         } else {
                             let thick = air::air(frame_y) as f32 * (1.0 - SHELTER);
@@ -2374,7 +2516,7 @@ fn water_on(rigid: &RigidBody, floating: &mut Floating, cx: &WaterCx<'_>, ops: &
                     };
                     let felt = match &patch {
                         Some(patch) => wet.skin.forces(&moving, patch, skin::depths(largest)),
-                        None => wet.skin.forces(&moving, &Flat(0.0), skin::depths(largest)),
+                        None => wet.skin.forces(&moving, &level, skin::depths(largest)),
                     };
                     wet.felt = [felt.force, felt.torque];
                     if felt.force.iter().chain(&felt.torque).all(|f| f.is_finite()) {

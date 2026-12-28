@@ -22,6 +22,8 @@ mod player_files;
 #[cfg(test)]
 mod aircraft_files;
 #[cfg(test)]
+mod flood_tests;
+#[cfg(test)]
 mod fluid_tests;
 pub mod generate;
 pub mod handshake;

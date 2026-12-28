@@ -15,6 +15,7 @@
 //! contents is [`tank_weight`] (`sub_140200040`) and [`compartment_force`]
 //! (`sub_14039C300`). How the parts of a vehicle use them is [`net`].
 
+pub mod flood;
 pub mod net;
 
 /// How many fluids there are (fluids.md 1.4): 0 fresh water, 1 diesel,
@@ -301,8 +302,9 @@ fn carry(from: &mut Volume, to: &mut Volume, part: f32, mask: u32, moved: &mut V
 /// `sub_140202270(a, x, y, mask)`: the two volumes trade the share `a`
 /// (at most what either holds of `mask`) of their compositions, half each
 /// way; temperatures and radiations draw together by `a / cap`. The
-/// totals are kept as they were.
-pub fn mix(a: f32, x: &mut Volume, y: &mut Volume, mask: u32) {
+/// totals are kept as they were. Returns the most that either has more or
+/// less of a fluid than before.
+pub fn mix(a: f32, x: &mut Volume, y: &mut Volume, mask: u32) -> f32 {
     let (mut sx, mut sy) = (0.0f32, 0.0f32);
     for i in 0..FLUIDS {
         if mask >> i & 1 != 0 {
@@ -311,8 +313,9 @@ pub fn mix(a: f32, x: &mut Volume, y: &mut Volume, mask: u32) {
         }
     }
     if !(sx > 0.0001 && sy > 0.0001) {
-        return;
+        return 0.0;
     }
+    let mut most = 0.0f32;
     let m = a.min(sx.min(sy));
     for i in 0..FLUIDS {
         if mask >> i & 1 != 0 {
@@ -323,6 +326,7 @@ pub fn mix(a: f32, x: &mut Volume, y: &mut Volume, mask: u32) {
             let even = (dy + dx) * 0.5;
             x.vol[i] = even + x.vol[i];
             y.vol[i] = even + y.vol[i];
+            most = most.max((dy - dx).abs() * 0.5);
         }
     }
     let kx = m / x.cap;
@@ -331,6 +335,7 @@ pub fn mix(a: f32, x: &mut Volume, y: &mut Volume, mask: u32) {
     let ky = m / y.cap;
     y.temp = (x.temp - y.temp) * ky + y.temp;
     y.rad = (x.rad - y.rad) * ky + y.rad;
+    most
 }
 
 /// `sub_1402015F0(slot, W, head, opening, no_back, no_fwd, mask, rec)`:
@@ -834,90 +839,6 @@ pub fn spawn_fuel_into(v: &mut Volume, fluid: u32, fill: f32) {
         v.vol[fluid as usize] += amount;
         v.total += amount;
     }
-}
-
-/// One side of an opening between compartments, or of the outside
-/// (fluids.md 4.2): its volume, how many openings it has, how high its
-/// water stands across the opening (0..1) and its pressure (`h` of a
-/// compartment; the sea's or the air's at the opening for the outside).
-pub struct Side<'a> {
-    pub v: &'a mut Volume,
-    pub openings: f32,
-    pub level: f32,
-    pub pressure: f32,
-}
-
-/// The exchange through one open door for a tick (`sub_14039C300`,
-/// 0x14039CE79..0x14039E58A; fluids.md 4.2), `area` being
-/// `side_dist * up_dist * 15.625 / 60`. Flow by pressure from the higher
-/// side (water by the share of the door under its water, gas by the
-/// rest), then the levels evening out when the pressures are close.
-/// Returns what moved by pressure, positive from `a` to `b`. The
-/// composition mixing at the end (`sub_140202270`) is left out.
-pub fn through_door(a: Side, b: Side, area: f32) -> f32 {
-    let (h_a, h_b) = (a.pressure, b.pressure);
-    let mut dp = (h_a - h_b).clamp(-1.0, 1.0);
-    let (hi, lo, sign) = if dp < 0.0 { (b, a, -1.0) } else { (a, b, 1.0) };
-    dp = dp.abs();
-    let q = 0.5 * dp * area;
-    let mut moved = 0.0;
-    if q > 0.0 {
-        let room = |v: &Volume| ((v.cap - ROOM) - v.liquid()) / q;
-        let l_a = (dp / TOP * hi.v.cap).min(room(&*hi.v).clamp(0.001, 1.0) * q) / hi.openings.max(1.0);
-        let l_b = (dp / TOP * lo.v.cap).min(room(&*lo.v).clamp(0.001, 1.0) * q);
-        let x = l_a.min(l_b / lo.openings.max(1.0)).min(lo.v.cap - lo.v.total).min(hi.v.gas() + hi.v.liquid()).min(q);
-        if hi.v.total > 0.0 && x > 0.0 {
-            let (liquid, gas) = (hi.v.liquid(), hi.v.gas());
-            let mut taken = [0.0; FLUIDS];
-            for i in 0..FLUIDS {
-                let share = if LIQUID[i] {
-                    if liquid > 0.0 { x * hi.level * hi.v.vol[i] / liquid } else { 0.0 }
-                } else if gas > 0.0 {
-                    x * (1.0 - hi.level) * hi.v.vol[i] / gas
-                } else {
-                    0.0
-                };
-                taken[i] = share.clamp(0.0, hi.v.vol[i]);
-                hi.v.vol[i] -= taken[i];
-                lo.v.vol[i] += taken[i];
-            }
-            let m: f32 = taken.iter().sum();
-            if lo.v.cap > 0.0 {
-                lo.v.temp += (hi.v.temp - lo.v.temp) * m / lo.v.cap;
-                lo.v.rad += (hi.v.rad - lo.v.rad) * m / lo.v.cap;
-            }
-            hi.v.recount();
-            lo.v.recount();
-            moved = sign * m;
-        }
-    }
-    // Levels even out when the pressures are close.
-    let e = (1.0 - 10.0 * dp).clamp(0.0, 1.0);
-    if e > 0.0 {
-        let (src, dst) = if hi.level >= lo.level { (hi, lo) } else { (lo, hi) };
-        let amount = (dst.level - src.level).abs() * area * e;
-        let free_s = (src.v.cap - ROOM) - src.v.total;
-        let free_d = (dst.v.cap - ROOM) - dst.v.total;
-        let liquid = src.v.liquid();
-        let y = (free_s * 0.04 / TOP)
-            .min((free_s * 0.125).clamp(0.0, 1.0) * liquid)
-            .min((free_d * 0.04 / TOP).min((free_d * 0.125).clamp(0.0, 1.0) * free_d))
-            .min(amount)
-            .min(liquid)
-            .min(free_d)
-            .max(0.0);
-        if y > 0.0 && src.v.total > 0.0 {
-            let total = src.v.total;
-            for i in (0..FLUIDS).filter(|i| LIQUID[*i]) {
-                let m = (y * src.v.vol[i] / total).clamp(0.0, src.v.vol[i]);
-                src.v.vol[i] -= m;
-                dst.v.vol[i] += m;
-            }
-            src.v.recount();
-            dst.v.recount();
-        }
-    }
-    moved
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ impl Bench {
 
 /// A frame at rest: the grid's origin at `at`, unturned.
 fn still(at: [f64; 3]) -> BodyFrame {
-    BodyFrame { centre: at, axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0; 3], spin: [0.0; 3], mass: 1000.0, body_mass: 1000.0, gravity: 10.0, carried: false, mass_centre: [0.0; 3] }
+    BodyFrame { centre: at, axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0; 3], spin: [0.0; 3], mass: 1000.0, body_mass: 1000.0, gravity: 10.0, carried: false, waters: crate::drive::Waters::Patch, mass_centre: [0.0; 3] }
 }
 
 fn slots(base: u32) -> [u32; 6] {

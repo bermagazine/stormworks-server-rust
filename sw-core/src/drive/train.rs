@@ -1446,7 +1446,7 @@ fn thrusting(push: Push) -> Push {
 /// A body for a part of a vehicle that is in no world: at rest, weighing
 /// nothing, so that nothing pushes.
 const NOWHERE: BodyFrame =
-    BodyFrame { centre: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0; 3], spin: [0.0; 3], mass: 0.0, body_mass: 0.0, gravity: 10.0, carried: false, mass_centre: [0.0; 3] };
+    BodyFrame { centre: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0; 3], spin: [0.0; 3], mass: 0.0, body_mass: 0.0, gravity: 10.0, carried: false, waters: crate::drive::Waters::Patch, mass_centre: [0.0; 3] };
 
 /// A torque slot as a vehicle's state has it after its first four bytes:
 /// `mass`, `demand`, `flow`, `factor`, `ratio`.

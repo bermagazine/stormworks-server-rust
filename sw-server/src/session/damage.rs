@@ -76,10 +76,11 @@ impl Sessions {
         // Not the original's (`SW_SATURATED_CONTACTS=1` tells them all): a
         // contact that changed the damage of nothing on the server's copy -
         // every component in its sphere at its most, or the amount dampened
-        // away - changes nothing on a client's either, and is not told.
+        // away - and made no hole changes nothing on a client's either, and
+        // is not told.
         static TELL_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let tell_all = *TELL_ALL.get_or_init(|| std::env::var("SW_SATURATED_CONTACTS").is_ok_and(|v| v == "1"));
-        let mut known = false;
+        let (mut known, mut holed) = (false, false);
         if let Some((logic, centre)) = self.vehicle_damage_of(event.vehicle_id, event.body) {
             known = true;
             let at = grid(event.position, centre);
@@ -93,9 +94,9 @@ impl Sessions {
             // record's flag `+36`, which the body's tick would ignite by
             // (`sub_1403AF550`, 0x1403AFD1A), as 0 - the original's own
             // way, kept.
-            logic.damage_mut().contact(event.body, at, event.amount, event.radius, &mut changed);
+            holed = logic.damage_mut().contact(event.body, at, event.amount, event.radius, &mut changed);
         }
-        if tell_all || !known || !changed.is_empty() {
+        if tell_all || !known || holed || !changed.is_empty() {
             self.tell_everyone_item(&event.to_item());
         }
         self.vehicle_damaged(event.vehicle_id, changed);

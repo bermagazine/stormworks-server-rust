@@ -127,7 +127,7 @@ mod tests {
     use super::*;
 
     fn falling(speed: f32) -> BodyFrame {
-        BodyFrame { centre: [0.0, 100.0, 0.0], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0, -speed, 0.0], spin: [0.0; 3], mass: 1000.0, body_mass: 1000.0, gravity: 10.0, carried: false, mass_centre: [0.0; 3] }
+        BodyFrame { centre: [0.0, 100.0, 0.0], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], velocity: [0.0, -speed, 0.0], spin: [0.0; 3], mass: 1000.0, body_mass: 1000.0, gravity: 10.0, carried: false, waters: crate::drive::Waters::Patch, mass_centre: [0.0; 3] }
     }
 
     /// Armed, it opens only once the air meets it faster than 20 m/s,

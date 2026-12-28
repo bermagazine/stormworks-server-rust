@@ -510,7 +510,7 @@ pub(super) mod tests {
                 let mut full = Volume::empty(100.0);
                 full.vol[DIESEL as usize] += 10.0;
                 full.total += 10.0;
-                logic.drive_mut().fluids.compartments.push(Compartment { body: 0, v: full, around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], state: usize::MAX });
+                logic.drive_mut().fluids.compartments.push(Compartment { body: 0, v: full, around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], walls: [[0; 3]; 2], state: usize::MAX });
                 v.logic = Some(logic);
             }
             let mut tiles = crate::tiles::Tiles::default();

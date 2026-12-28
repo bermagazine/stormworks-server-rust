@@ -120,6 +120,7 @@ fn first_spawn_limits_fuel_spawners_and_tanks_to_tile_stock() {
         centre: [0.0; 3],
         low: [0; 3],
         high: [0; 3],
+        walls: [[0; 3]; 2],
         state: usize::MAX,
     });
     fluids.parts.push(make_part(Kind::Spawner { fluid: DIESEL as u32, fill: 1.0 }, 0));
@@ -256,7 +257,7 @@ fn the_first_spawn_fills_a_spawners_compartment_with_fuel() {
         let plan = Blueprint::parse(&format!(r#"<vehicle><bodies><body><components><c d="spawner"><o r="1,0,0,0,1,0,0,0,1"{attributes}><vp/></o></c></components></body></bodies></vehicle>"#)).unwrap();
         let electric = Wiring::of(&plan, &mut catalog);
         let mut fluids = net::Fluids::of(&plan, &mut catalog, &electric);
-        fluids.compartments.push(net::Compartment { body: 0, v: Volume::empty(281.25), around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], state: 0 });
+        fluids.compartments.push(net::Compartment { body: 0, v: Volume::empty(281.25), around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], walls: [[0; 3]; 2], state: 0 });
         fluids.parts[0].compartment = 0;
         let mut block = vec![0u8; 64];
         fluids.initialize_air(Some(&mut block), None);
@@ -440,29 +441,126 @@ fn a_valve_closed_holds_and_open_evens_out() {
     assert_eq!(a.total + islands[0].total, 0.0);
 }
 
-/// fluids.md 7.3, test 1: a door of one cell, wholly 2 m under water,
-/// into a room that is empty: in the first tick 0.1302 units of sea
-/// water.
-#[test]
-fn a_door_under_water_lets_the_sea_into_an_empty_room() {
-    let area = 1.0 * 1.0 * 15.625 / 60.0;
-    let p = sea_pressure(2.0);
-    // The sea at a door wholly under water (4.2): 2000 units of sea
-    // water, its capacity that of its pressure.
-    let mut sea_side = Volume::empty(0.0);
-    sea_side.add(SEA_WATER, 2000.0);
-    sea_side.cap = (sea_side.total * 60.0 / p).max(20.0);
-    let mut room = Volume::empty(1562.5);
-    let moved = through_door(
-        Side { v: &mut sea_side, openings: 1.0, level: 1.0, pressure: p },
-        Side { v: &mut room, openings: 1.0, level: 0.0, pressure: 0.0 },
-        area,
-    );
-    eprintln!("physics: door 2 m under water into an empty room: {moved:.4} units the first tick (note: 0.1302)");
-    assert!(near(moved, 0.1302, 1e-3) && near(room.vol[SEA_WATER], 0.1302, 1e-3));
-    // A closed door is not asked: nothing here moves without a call.
+/// The rooms of a scene of openings: capacity, lowest and highest height,
+/// temperature, and what is in it beside its air (units of it).
+type Room = (f32, [f32; 2], f32, f32, &'static [(usize, f32)]);
+
+/// Openings worked for some ticks as the logic works them: every room's
+/// pressure, then each opening (its two rooms, `None` the outside; from
+/// what height to what; the two areas).
+fn worked(rooms: &[Room], openings: &[(Option<usize>, Option<usize>, [f32; 2], [f32; 2])], water: f32, ticks: u32) -> Vec<(flood::Pressure, Volume)> {
+    use flood::{exchange, End, Outside, Pressure};
+    let mut held: Vec<(Pressure, Volume)> = rooms
+        .iter()
+        .map(|&(cap, _, temp, air, more)| {
+            let mut v = Volume::empty(cap);
+            let x = f64::from(air) / 60.0;
+            for (fluid, share) in [(CO2, 0.0004), (OXYGEN, 0.21), (NITROGEN, 0.7896)] {
+                v.vol[fluid] = (x * share) as f32;
+            }
+            for &(fluid, amount) in more {
+                v.vol[fluid] = amount;
+            }
+            v.temp = temp;
+            v.recount();
+            (Pressure::default(), v)
+        })
+        .collect();
+    for _ in 0..ticks {
+        for (kept, v) in &mut held {
+            kept.settle(v);
+        }
+        for &(a, b, [low, high], [area, mixing]) in openings {
+            // The air at 15 degrees, the sea at 8.
+            let mut out = Outside::at([0.0; 3], low, high, water, [0.0; 5], 0.0, 0.0);
+            out.v.temp = if water > low { 8.0 } else { 15.0 };
+            let take = |i: Option<usize>, held: &Vec<(Pressure, Volume)>| i.map(|i| held[i]);
+            let (mut ra, mut rb) = (take(a, &held), take(b, &held));
+            let height = |i: Option<usize>| i.map_or((0.0, 0.0), |i| (rooms[i].1[0], rooms[i].1[1]));
+            let mut out_b = out;
+            let mut ea = match &mut ra {
+                Some((kept, v)) => End::room(v, kept, height(a)),
+                None => out.end(),
+            };
+            let mut eb = match &mut rb {
+                Some((kept, v)) => End::room(v, kept, height(b)),
+                None => out_b.end(),
+            };
+            exchange(&mut ea, &mut eb, low, high, area, mixing);
+            for (i, r) in [(a, ra), (b, rb)] {
+                if let (Some(i), Some(r)) = (i, r) {
+                    held[i] = r;
+                }
+            }
+        }
+    }
+    held
 }
 
+/// The exchange through openings against the decompiled code transcribed
+/// on its own, line by line, and run on the same scenes: each room's
+/// pressure (`Cv+48`, `Cv+52`), total, liquid, temperature, fresh water,
+/// sea water, oxygen and nitrogen.
+#[test]
+fn the_exchange_through_openings_gives_the_originals_numbers() {
+    const AIR_ALONE: &[(usize, f32)] = &[];
+    let areas = |cells: f64| [(0.0078125 * cells) as f32, (15.625 * cells / 60.0) as f32];
+    let cases: [(&str, Vec<(flood::Pressure, Volume)>, &[[u32; 9]]); 5] = [
+        (
+            "a door under water, one tick",
+            worked(&[(500.0, [-2.0, 0.0], 20.0, 500.0, AIR_ALONE)], &[(Some(0), None, [-1.6, -0.6], areas(9.0))], 0.0, 1),
+            &[[0x3f7fffff, 0, 0x4121eaa2, 0x3fe4aa65, 0x419fa831, 0, 0x3fe4aa65, 0x3fe00000, 0x40d28f5c]],
+        ),
+        (
+            "a door under water, five seconds",
+            worked(&[(500.0, [-2.0, 0.0], 20.0, 500.0, AIR_ALONE)], &[(Some(0), None, [-1.6, -0.6], areas(9.0))], 0.0, 300),
+            &[[0x3f8383c2, 0, 0x433b3c19, 0x4335c91e, 0x41775420, 0, 0x4335c91e, 0x3f92791a, 0x4089af49]],
+        ),
+        (
+            "a door at the waterline",
+            worked(&[(500.0, [-1.0, 1.0], 20.0, 500.0, AIR_ALONE)], &[(None, Some(0), [-0.6, 0.6], areas(9.0))], 0.0, 300),
+            &[[0x3f802416, 0, 0x43054520, 0x42fe1837, 0x4148a18e, 0, 0x42fe1837, 0x3fa74454, 0x409d3b1a]],
+        ),
+        (
+            "two rooms",
+            worked(
+                &[(500.0, [0.0, 2.0], 30.0, 200.0, &[(WATER, 300.0)]), (700.0, [0.5, 2.5], 10.0, 900.0, AIR_ALONE)],
+                &[(Some(0), Some(1), [0.6, 1.6], areas(6.0))],
+                -50.0,
+                120,
+            ),
+            &[
+                [0x3f9c49c6, 0, 0x438a16bf, 0x4387c39f, 0x41d86e46, 0x4387c39f, 0, 0x3f79f3ee, 0x406af4a8],
+                [0x3f9c7f61, 0, 0x42289f5c, 0x41e3c610, 0x414c1ea8, 0x41e3c610, 0, 0x4037e96c, 0x412ce08a],
+            ],
+        ),
+        (
+            "a full room under one with air, a hole in the full one",
+            worked(
+                &[(200.0, [-9.0, -8.0], 8.0, 1.0, &[(SEA_WATER, 199.0)]), (300.0, [-8.0, -7.0], 8.0, 300.0, &[(SEA_WATER, 20.0)])],
+                &[(Some(0), Some(1), [-8.4, -7.6], areas(4.0)), (Some(0), None, [-9.1, -8.0], [0.00225, 0.1])],
+                0.0,
+                60,
+            ),
+            &[
+                [0x3f890bb1, 0x3f81115b, 0x43480000, 0x4347fd60, 0x41000000, 0, 0x4347fd60, 0x3b0d2318, 0x3c04ab38],
+                [0x3f88d5a7, 0, 0x41c02f3b, 0x41982218, 0x41000000, 0, 0x41982218, 0x3f86928a, 0x407cfeff],
+            ],
+        ),
+    ];
+    for (name, held, expected) in cases {
+        for ((kept, v), expected) in held.iter().zip(expected) {
+            let got = [kept.now, kept.over, v.total, v.liquid(), v.temp, v.vol[WATER], v.vol[SEA_WATER], v.vol[OXYGEN], v.vol[NITROGEN]];
+            for (got, bits) in got.iter().zip(expected) {
+                let want = f32::from_bits(*bits);
+                // To the bit where `powf` is that of the original's run-time
+                // library, else as near as another's makes it.
+                let same = if cfg!(windows) { got.to_bits() == *bits } else { (got - want).abs() <= want.abs() * 1e-4 + 1e-5 };
+                assert!(same, "{name}: {got} instead of {want}");
+            }
+        }
+    }
+}
 
 /// `c_math_blend_value<float>` with plain easing (`sub_1406EB6F0`,
 /// `sub_1406EB740`): a new target more than 0.1 away starts the count;
@@ -579,7 +677,7 @@ fn a_measure_tells_each_fluid_of_its_compartment_on_its_composite() {
         v.vol[WATER] = 2.0;
         v.vol[SEA_WATER] = 1.0;
         v.add(AIR, 0.5);
-        f.compartments.push(Compartment { body: 0, v, around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], state: usize::MAX });
+        f.compartments.push(Compartment { body: 0, v, around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], walls: [[0; 3]; 2], state: usize::MAX });
         f.parts.push(Part {
             torque_slot: NONE,
             body: 0,
@@ -1047,6 +1145,7 @@ fn the_barometer_uses_compartment_or_world_air_pressure_and_damage_zero() {
         centre: [0.0; 3],
         low: [0; 3],
         high: [0; 3],
+        walls: [[0; 3]; 2],
         state: usize::MAX,
     });
     fluids.parts[0].compartment = 0;
@@ -1206,7 +1305,7 @@ fn a_fluid_trade_takes_the_first_largest_compartment_and_its_one_fluid() {
     let mut fluids = Fluids::default();
     assert_eq!(fluids.largest_compartment(), None);
     for (body, cap) in [(0, 50.0), (0, 100.0), (1, 80.0), (1, 100.0)] {
-        fluids.compartments.push(Compartment { body, v: Volume::empty(cap), around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], state: usize::MAX });
+        fluids.compartments.push(Compartment { body, v: Volume::empty(cap), around: Blend::COMPARTMENT, centre: [0.0; 3], low: [0; 3], high: [0; 3], walls: [[0; 3]; 2], state: usize::MAX });
     }
     let held = fluids.compartments[1].v.total;
     assert_eq!(fluids.largest_compartment(), Some((0, 1, 100.0, held)));

@@ -36,23 +36,25 @@
 //!   `((c_a x axis_a) . axis_b) * sx <= 0`, else -pi/2), but only for two
 //!   square door objects - otherwise the partners are taken back and
 //!   nothing is joined (event 48 was sent all the same).
+//! * Two docked doors that are both open let water and gas through from
+//!   the one hull into the other (`(+752)+112`, the hulls' door records
+//!   paired by 0x140342200, v1.15.33): `sw_core::logic::flooding`.
 //! * Each tick of a docked one, `sub_1402ECDD0`: "Connected", and the
 //!   partner's received slots from its sent ones (`pass`), and the two
 //!   electric slots linked (`+464` <-> `+416`): one network, as a closed
 //!   relay (`connection::Connections::docks`).
 //!
-//! Not ported: the hull's door records paired across the docks
-//! (`(+752)+112`, the water's way through two docked doors); the dock's
-//! sound (`+600..+644`, the state machine `+608`, records in `a16+888`),
-//! which reaches no client from the server.
+//! Not ported: the dock's sound (`+600..+644`, the state machine `+608`,
+//! records in `a16+888`), which reaches no client from the server.
 
+use sw_core::logic::flooding::flood_docks;
 use sw_core::logic::moving::{Dock, DockSent};
 use sw_core::space::{BodyId, BondSpec, Space, Wake};
 use sw_proto::Event;
 
 use super::connection::{logic_mut, logic_of, Link};
 use super::welds::Placing;
-use super::Physics;
+use super::{Around, Looking, Physics};
 use crate::vehicle::{rotate, Vehicle};
 
 /// The corners the scan records (0x1409AED60, 0x1409AF120, 0x1409AE800)
@@ -342,7 +344,35 @@ impl Physics {
             if let (Some(logic), Some(sent)) = (logic_mut(vehicles, link.a.0), from_b) {
                 logic.dock_receive(link.a.1, Some(&sent));
             }
+            self.flood_docked(vehicles, link.a, link.b);
         }
+    }
+
+    /// The water and gas through two docked doors, when both are open.
+    fn flood_docked(&mut self, vehicles: &mut [Vehicle], a: (u32, u32), b: (u32, u32)) {
+        let open = |end: (u32, u32)| logic_of(vehicles, end.0).and_then(|logic| logic.moving().doors.get(end.1 as usize)).is_some_and(|door| door.open_to_water());
+        if !open(a) || !open(b) {
+            return;
+        }
+        let (Some(frames_a), Some(frames_b)) = (self.frames_of(a.0), self.frames_of(b.0)) else { return };
+        let place = |id: u32| vehicles.iter().position(|v| v.id == id);
+        let (Some(i), Some(j)) = (place(a.0), place(b.0)) else { return };
+        let looking = Looking { space: &self.space, board: &self.board, own: &[], vehicle: a.0, fresh: false, wind_seen: Default::default(), out: Default::default() };
+        let around = Around { space: &self.space, own: &[], bodies: &self.bodies, rigid: &self.rigid, parts: &self.part_bodies, looking };
+        if i == j {
+            if let Some(logic) = vehicles[i].logic.as_mut() {
+                flood_docks((logic, a.1, &frames_a), (None, b.1, &frames_b), &around);
+            }
+            self.board.take_in(around.looking.out);
+            return;
+        }
+        let (low, high) = vehicles.split_at_mut(i.max(j));
+        let (one, two) = (&mut low[i.min(j)], &mut high[0]);
+        let (one, two) = if i < j { (one, two) } else { (two, one) };
+        if let (Some(one), Some(two)) = (one.logic.as_mut(), two.logic.as_mut()) {
+            flood_docks((one, a.1, &frames_a), (Some(two), b.1, &frames_b), &around);
+        }
+        self.board.take_in(around.looking.out);
     }
 }
 

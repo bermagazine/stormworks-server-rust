@@ -304,6 +304,15 @@ pub trait Sensing {
     fn radiation(&self, _at: [f64; 3]) -> f32 {
         0.0
     }
+    /// Radiation put at a place (`sub_140277AD0`, v1.15.33).
+    fn contaminate(&self, _at: [f64; 3], _amount: f32) {}
+    /// The oil on the sea at a place (`sub_1402788F0`, v1.15.33).
+    fn oil_spill(&self, _at: [f64; 3]) -> f32 {
+        0.0
+    }
+    /// The vehicle lets oil out onto the sea there, or takes it in when
+    /// `amount` is below 0 (`sub_140278B00`, v1.15.33).
+    fn spill_oil(&self, _at: [f64; 3], _amount: f32) {}
     /// The bodies a radar can see, collected this tick.
     fn targets(&self) -> &[Target] {
         &[]

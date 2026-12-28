@@ -101,7 +101,7 @@ use crate::item;
 use crate::xml;
 
 mod volumes;
-pub use volumes::{DoorObject, PanelMount, Source};
+pub use volumes::{DoorObject, Inside, PanelMount, Portal, Source};
 pub(crate) use volumes::{fold as fold_cell, spread_rows};
 
 /// The classes that write their damage and nothing else: blocks and
@@ -219,6 +219,9 @@ pub struct Compartment {
     /// The lowest and highest of its cells.
     pub low: [i32; 3],
     pub high: [i32; 3],
+    /// The lowest and highest of the cells its faces are on, its walls:
+    /// the box `Cv+0..20` its water stands in.
+    pub walls: [[i32; 3]; 2],
 }
 
 impl Compartment {
@@ -274,6 +277,12 @@ pub struct Layout {
     /// (the mounts as the pairing left them).
     pub door_objects: Vec<Vec<DoorObject>>,
     pub panel_mounts: Vec<Vec<PanelMount>>,
+    /// Each body's doors as its hull has them between its compartments and
+    /// the outside, with the compartments counted within the body.
+    pub portals: Vec<Vec<Portal>>,
+    /// Each body's cells inside its hull, with their compartments; none for
+    /// a body without compartments.
+    pub inside: Vec<Arc<Inside>>,
     /// What each body's fire goes by ([`crate::fire::Geometry`]).
     pub fire: Vec<std::sync::Arc<crate::fire::Geometry>>,
     fields: Vec<Field>,
@@ -381,6 +390,8 @@ impl Layout {
             let timed = crate::prof::zone(crate::prof::Zone::ReadInside);
             let run = HullRuns::run(runs.as_deref(), body.components, &body.plates, || volumes::run(body.components, &body.kinds, &body.plates, &body.grid))?;
             let (found, inside, fire) = volumes::with_inside_of(&run)?;
+            let objects = volumes::door_objects(body.components, &body.kinds, &body.grid)?;
+            let (portals, cells) = volumes::portals(&run, &objects)?;
             drop(timed);
             let _z = crate::prof::zone(crate::prof::Zone::ReadNetworks);
             let mouths = volumes::mouths(body.components, &body.kinds, &inside);
@@ -390,7 +401,7 @@ impl Layout {
             let fluid = body.grid.networks(body.components, &body.kinds, 2, 3)?;
             let torque = body.grid.networks(body.components, &body.kinds, 1, 2)?;
             let coupled = body.grid.engines(body.components, &body.kinds)?;
-            Ok((found, std::sync::Arc::new(fire), mouths, heaters, reactors, temperature_probes, (fluid, torque, coupled)))
+            Ok((found, std::sync::Arc::new(fire), mouths, heaters, reactors, temperature_probes, (fluid, torque, coupled), (objects, portals, cells)))
         });
         let mut networks: Vec<(usize, usize, Coupled)> = Vec::with_capacity(bodies.len());
         let mut spaces: Vec<Vec<volumes::Found>> = Vec::with_capacity(bodies.len());
@@ -399,8 +410,14 @@ impl Layout {
         let mut reactors: Vec<Vec<(u32, u32)>> = Vec::with_capacity(bodies.len());
         let mut temperature_probes: Vec<Vec<(u32, u32)>> = Vec::with_capacity(bodies.len());
         let mut fires = Vec::with_capacity(bodies.len());
+        let mut objects = Vec::with_capacity(bodies.len());
+        let mut portals = Vec::with_capacity(bodies.len());
+        let mut inside = Vec::with_capacity(bodies.len());
         for body in each {
-            let (found, fire, m, h, r, t, n) = body?;
+            let (found, fire, m, h, r, t, n, (o, p, c)) = body?;
+            objects.push(o);
+            portals.push(p);
+            inside.push(c);
             spaces.push(found);
             fires.push(fire);
             mouths.push(m);
@@ -409,21 +426,16 @@ impl Layout {
             temperature_probes.push(t);
             networks.push(n);
         }
-        // The hull's door objects and panel mounts (`sub_1403C5CF0`, per
+        // The hull's panel mounts (`sub_1403C5CF0` with the door objects, per
         // body in `sub_1403B90E0`), then the panels paired across bodies
         // (`sub_1403D3950`, after every body's hull).
         let each = crate::par::map(bodies.len(), order, |index| -> Result<_, String> {
             let body = &bodies[index];
-            let objects = volumes::door_objects(body.components, &body.kinds, &body.grid)?;
-            let mounts = volumes::panel_mounts(body.components, &body.kinds, &body.grid)?;
-            Ok((objects, mounts))
+            volumes::panel_mounts(body.components, &body.kinds, &body.grid)
         });
-        let mut objects = Vec::with_capacity(bodies.len());
         let mut mounts = Vec::with_capacity(bodies.len());
         for body in each {
-            let (o, m) = body?;
-            objects.push(o);
-            mounts.push(m);
+            mounts.push(body?);
         }
         let panels = crate::custom_door::pair(&objects, &mut mounts);
         let mut door_seals = Vec::new();
@@ -435,7 +447,7 @@ impl Layout {
         }
 
         // Each kind of network for all bodies, body after body.
-        let mut layout = Layout { door_seals, door_objects: objects, panel_mounts: mounts, fire: fires, ..Layout::default() };
+        let mut layout = Layout { door_seals, door_objects: objects, panel_mounts: mounts, portals, inside, fire: fires, ..Layout::default() };
         let block = &mut layout.block;
         let mut island = |block: &mut Vec<u8>, kind: Network, len: usize| {
             let at = block.len();
@@ -524,6 +536,7 @@ impl Layout {
                     centre: [middle(0), middle(1), middle(2)],
                     low: shape.low,
                     high: shape.high,
+                    walls: shape.walls,
                 });
             }
             layout.starts.push(layout.components.len() as u32);
@@ -1100,8 +1113,11 @@ pub struct Water {
     /// at 0x140395b99 [D]).
     pub entries: usize,
     /// The cells of the body's closed compartments ([`compartments`]),
-    /// sorted: a body whose centre lies in one is carried (7.5).
-    pub compartments: Vec<[i32; 3]>,
+    /// sorted, with which of them it is: a body whose centre lies in one is
+    /// carried (7.5).
+    pub compartments: Vec<([i32; 3], u32)>,
+    /// How many components the body has (`body+936`, v1.15.33).
+    pub components: usize,
     /// Whole cells of volumes marked by class-24 type-19 physics_flooder;
     /// collision only, with no added mass or water displacement.
     pub collision: Vec<[i32; 3]>,
@@ -1128,6 +1144,7 @@ pub fn water_shared(runs: Option<&HullRuns>, components: &[ComponentPlan], kinds
         down: generated.down,
         entries: entries(components, kinds),
         compartments: generated.compartments,
+        components: components.len(),
         collision: generated.collision,
     })
 }
@@ -1227,6 +1244,11 @@ impl HullRuns {
         };
         cell.get_or_init(|| make().map(Arc::new)).clone()
     }
+}
+
+/// Which of a body's compartments a cell is in ([`Water::compartments`]).
+pub fn compartment_at(compartments: &[([i32; 3], u32)], cell: [i32; 3]) -> Option<u32> {
+    volumes::volume_at(compartments, cell)
 }
 
 /// Whether a cell of a body is in one of its [`compartments`]: what a

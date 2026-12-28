@@ -35,16 +35,22 @@
 //! body-space position plus the body's offset `body+1824..+1832`, which is
 //! where its centre of mass is in its grid; the caller adds that.
 //!
-//! Not here: the hole faces each sphere records for flooding (`body+544`,
-//! no reader of them was traced), the rebuild of the body's shape inside
-//! the touched box (`sub_1403B35C0`, `sub_1403B3AF0`), repair particles,
-//! and the rotor's separate physics-body rebuild (`comp+836`) after a
-//! blade mask change. The floor `comp+12` a repair stops at is 0 from the
-//! component's constructor (`sub_140370470`, 0x1403704CB); no writer of it
-//! was looked for.
+//! A sphere that reaches a compartment also records the hole it makes
+//! ([`Breach`]), which water and gas go through from then on
+//! ([`crate::logic::flooding`]).
+//!
+//! Not here: the rebuild of the body's shape inside the touched box
+//! (`sub_1403B35C0`, `sub_1403B3AF0`), repair particles, and the rotor's
+//! separate physics-body rebuild (`comp+836`) after a blade mask change.
+//! The floor `comp+12` a repair stops at is 0 from the component's
+//! constructor (`sub_140370470`, 0x1403704CB); no writer of it was looked
+//! for.
+
+use std::sync::Arc;
 
 use crate::blueprint::Blueprint;
 use crate::definition::Catalog;
+use crate::state::Inside;
 
 /// The most damage a component holds: the setter's bound.
 pub const MAX_DAMAGE: u32 = 50;
@@ -232,7 +238,85 @@ struct Body {
     /// Each component's mass (its vt+664) and its definition's voxel
     /// count (`def+184`): what an armour-piercing round loses in it.
     mass: Vec<(f32, u32)>,
+    /// Whether each component is a plain block (class 0, `def+684`): only
+    /// those let water through when damaged.
+    plain: Vec<bool>,
+    /// The cells inside the hull (`body+3904`), and the boxes of the
+    /// body's compartments.
+    inside: Arc<Inside>,
+    rooms: Vec<([i32; 3], [i32; 3])>,
+    /// The holes made in it (`body+456`).
+    breaches: Vec<Breach>,
+    /// Some component's damage went to 0 since the holes were last gone
+    /// over.
+    mended: bool,
 }
+
+/// A hole that damage made (a record of `body+456`, 0x40 bytes, pushed by
+/// `sub_140404210` for each sphere of damage): the box of the voxels with
+/// a component in the sphere, and what the damaged blocks in it lie
+/// between, in the order the sphere met them. Every two sides exchange
+/// water and gas.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Breach {
+    pub low: [i32; 3],
+    pub high: [i32; 3],
+    pub sides: Vec<Shore>,
+    /// How many of the original's records it stands for ([`Body::keep`]).
+    pub times: u32,
+}
+
+/// One side of a [`Breach`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shore {
+    /// The compartment, counted within the body, or -1 for the outside. A
+    /// cell of the hull's own blocks is of no compartment, so that it
+    /// counts as the outside too: a hit on an inner wall lets the outside
+    /// in as well, the original's way.
+    pub room: i32,
+    /// How many damaged voxels of blocks its cells touch.
+    pub count: u32,
+    /// The same by component, in order.
+    faces: Vec<(u32, u32)>,
+}
+
+impl Shore {
+    fn add(&mut self, component: u32, count: u32) {
+        self.count = self.count.saturating_add(count);
+        match self.faces.binary_search_by_key(&component, |(c, _)| *c) {
+            Ok(i) => self.faces[i].1 = self.faces[i].1.saturating_add(count),
+            Err(i) => self.faces.insert(i, (component, count)),
+        }
+    }
+}
+
+/// Not the original's: of holes between the same rooms a body keeps this
+/// many apart. The original works through one for every sphere of damage
+/// ever made, and a hull that grinds on a rock makes one a contact without
+/// end; here those past this many make the nearest larger.
+pub const HOLES_KEPT: usize = 64;
+
+/// Room for the work of [`Damage::record`]: what each cell of the
+/// sphere's box is of (a compartment, [`OUTSIDE`] or [`SOLID`]), the voxels
+/// in it that let water through with their components, and the rooms those
+/// touch. It makes no difference to what a damage is.
+#[derive(Debug, Clone, Default)]
+struct Sphere {
+    cells: Vec<i32>,
+    blocks: Vec<([i32; 3], u32)>,
+    faces: Vec<(i32, u32)>,
+}
+
+impl PartialEq for Sphere {
+    fn eq(&self, _: &Sphere) -> bool {
+        true
+    }
+}
+
+/// What a cell of a [`Sphere`] is of when it is of no compartment: the
+/// outside, or a component's own.
+const OUTSIDE: i32 = -1;
+const SOLID: i32 = i32::MIN;
 
 impl Body {
     fn at(&self, voxel: [i32; 3]) -> Option<u32> {
@@ -246,7 +330,36 @@ impl Body {
         self.flags[c] = self.setters[c].flags(old, new, self.heat[c], self.flags[c]);
         let now = new.min(MAX_DAMAGE);
         self.damage[c] = now;
+        self.mended |= now == 0 && old != 0;
         now != old
+    }
+
+    /// A new hole. One with the box and the rooms of an older one makes that
+    /// larger, and so does one past [`HOLES_KEPT`] the nearest between the
+    /// same rooms: what goes through is by the area.
+    fn keep(&mut self, hole: Breach) {
+        let mut alike = 0;
+        let mut nearest: Option<(i32, usize)> = None;
+        for (i, old) in self.breaches.iter().enumerate() {
+            if old.sides.len() == hole.sides.len() && hole.sides.iter().all(|side| old.sides.iter().any(|o| o.room == side.room)) {
+                alike += 1;
+                let apart = (0..3).map(|i| (old.low[i] - hole.low[i]).abs() + (old.high[i] - hole.high[i]).abs()).sum();
+                if nearest.map_or(true, |(least, _)| apart < least) {
+                    nearest = Some((apart, i));
+                }
+            }
+        }
+        let Some((_, i)) = nearest.filter(|(apart, _)| *apart == 0 || alike >= HOLES_KEPT) else {
+            self.breaches.push(hole);
+            return;
+        };
+        let old = &mut self.breaches[i];
+        old.times = old.times.saturating_add(hole.times);
+        for side in hole.sides {
+            if let Some(old) = old.sides.iter_mut().find(|o| o.room == side.room) {
+                side.faces.iter().for_each(|&(c, n)| old.add(c, n));
+            }
+        }
     }
 }
 
@@ -260,6 +373,9 @@ pub struct Damage {
     /// with the square of the distance of the nearest voxel of each.
     met: Vec<(u32, i32)>,
     seen: Seen,
+    sphere: Sphere,
+    /// The last sphere made a hole.
+    holed: bool,
 }
 
 /// Room for [`Damage::gather`]: for each component of a body, its place in
@@ -297,9 +413,11 @@ impl Damage {
                     b.mass.push((0.0, 0));
                     b.dampen.push(0.0);
                     b.setters.push(Setter::Plain);
+                    b.plain.push(false);
                     continue;
                 };
                 b.dampen.push(definition.collision_dampen);
+                b.plain.push(definition.class == 0);
                 b.mass.push((definition.mass, definition.voxels.len() as u32));
                 b.setters.push(Setter::of(&definition));
                 mine.clear();
@@ -315,6 +433,38 @@ impl Damage {
             damage.bodies.push(b);
         }
         damage
+    }
+
+    /// What the state's layout knows of the bodies' hulls, for the holes.
+    pub(crate) fn fit(&mut self, layout: &crate::state::Layout) {
+        for (index, (body, inside)) in self.bodies.iter_mut().zip(&layout.inside).enumerate() {
+            body.inside = inside.clone();
+            body.rooms = layout.compartments.iter().filter(|c| c.body == index as u32).map(|c| (c.low, c.high)).collect();
+        }
+    }
+
+    /// The holes in a body, those whose damage is mended gone
+    /// (`sub_140402010`: a voxel whose component has no damage goes, a side
+    /// without voxels, a hole with one side).
+    pub fn breaches(&mut self, body: u32) -> &[Breach] {
+        let Some(b) = self.bodies.get_mut(body as usize) else { return &[] };
+        if std::mem::take(&mut b.mended) {
+            let damage = &b.damage;
+            for breach in &mut b.breaches {
+                for side in &mut breach.sides {
+                    side.faces.retain(|(c, _)| damage[*c as usize] != 0);
+                    side.count = side.faces.iter().map(|(_, n)| n).sum();
+                }
+                breach.sides.retain(|side| side.count > 0);
+            }
+            b.breaches.retain(|breach| breach.sides.len() > 1);
+        }
+        &b.breaches
+    }
+
+    /// Whether some body has a hole.
+    pub fn is_breached(&self) -> bool {
+        self.bodies.iter().any(|b| !b.breaches.is_empty())
     }
 
     /// A component's mass and its definition's voxel count.
@@ -461,7 +611,8 @@ impl Damage {
     /// component met gets `increment(depth(amount), d2)`; those it changed
     /// are added to `out`. Whether any component was met.
     pub fn apply(&mut self, body: u32, at: [f32; 3], amount: f32, radius: f32, out: &mut Vec<Changed>) -> bool {
-        self.gather(body, voxel(at), radius_voxels(radius));
+        let (centre, r) = (voxel(at), radius_voxels(radius));
+        self.gather(body, centre, r);
         let depth = depth(amount);
         let met = std::mem::take(&mut self.met);
         let Some(b) = self.bodies.get_mut(body as usize) else { return false };
@@ -481,7 +632,115 @@ impl Damage {
         }
         let any = !met.is_empty();
         self.met = met;
+        self.holed = self.record(body, centre, r);
         any
+    }
+
+    /// The hole a sphere of damage makes (the end of `sub_140404210`, the
+    /// damage given): every cell of the sphere that is of a compartment, or
+    /// of none, or empty, with the damaged blocks' voxels in the sphere on
+    /// its six sides, each voxel once for a side of the hole. Whether there
+    /// is one: the original makes one of every sphere, also of one that
+    /// changed no damage.
+    fn record(&mut self, body: u32, centre: [i32; 3], r: i32) -> bool {
+        let Some(b) = self.bodies.get_mut(body as usize) else { return false };
+        const SAFE: i32 = 1 << 19;
+        // Without a cell of a compartment in the sphere it has one side.
+        let near = |(low, high): &([i32; 3], [i32; 3])| (0..3).all(|i| centre[i] - r <= high[i] && low[i] < centre[i] + r);
+        let leaks = |c: u32| b.plain[c as usize] && b.damage[c as usize] != 0;
+        if r < 2 || b.inside.is_empty() || !self.met.iter().any(|(c, _)| leaks(*c)) || centre.iter().any(|v| !(-SAFE..SAFE).contains(v)) || !b.rooms.iter().any(near) {
+            return false;
+        }
+        let wide = 2 * r;
+        let place = |[x, y, z]: [i32; 3]| (((x + r) * wide + (y + r)) * wide + (z + r)) as usize;
+        let within_sphere = |[x, y, z]: [i32; 3]| x * x + y * y + z * z < r * r;
+        let Sphere { cells, blocks, faces } = &mut self.sphere;
+        cells.clear();
+        cells.resize((wide * wide * wide) as usize, OUTSIDE);
+        blocks.clear();
+        faces.clear();
+        let mut bounds: Option<([i32; 3], [i32; 3])> = None;
+        for dx in -r..r {
+            for dy in (-r..r).filter(|dy| dx * dx + dy * dy < r * r) {
+                let row = key([centre[0] + dx, centre[1] + dy, centre[2] - r]);
+                let from = b.voxels.partition_point(|(k, _)| *k < row);
+                for &(k, c) in b.voxels[from..].iter().take_while(|(k, _)| *k < row + wide as u64) {
+                    let d = [dx, dy, (k - row) as i32 - r];
+                    if within_sphere(d) {
+                        cells[place(d)] = SOLID;
+                        if leaks(c) {
+                            blocks.push((d, c));
+                        }
+                        let (low, high) = bounds.get_or_insert((d, d));
+                        for i in 0..3 {
+                            low[i] = low[i].min(d[i]);
+                            high[i] = high[i].max(d[i]);
+                        }
+                    }
+                }
+            }
+        }
+        let Some((low, high)) = bounds else { return false };
+        // The rooms, each with its first cell: the sides go by those.
+        let mut rooms: Vec<(usize, i32)> = Vec::new();
+        let on_map = centre.iter().all(|v| *v - r >= -256 && *v + r <= 256);
+        for dy in -r..r {
+            for dz in (-r..r).filter(|dz| dy * dy + dz * dz < r * r) {
+                let mut fill = |dx: i32, room: i32| {
+                    if within_sphere([dx, dy, dz]) {
+                        let at = place([dx, dy, dz]);
+                        cells[at] = room;
+                        match rooms.iter_mut().find(|(_, known)| *known == room) {
+                            Some((first, _)) => *first = (*first).min(at),
+                            None => rooms.push((at, room)),
+                        }
+                    }
+                };
+                if on_map {
+                    b.inside.row([centre[0] - r, centre[1] + dy, centre[2] + dz], wide as u32).for_each(|(along, room)| fill(along as i32 - r, room));
+                } else {
+                    (-r..r).for_each(|dx| if let Some(room) = b.inside.at([centre[0] + dx, centre[1] + dy, centre[2] + dz]) { fill(dx, room) });
+                }
+            }
+        }
+        let within = |at: usize| within_sphere([at as i32 / (wide * wide) - r, at as i32 / wide % wide - r, at as i32 % wide - r]);
+        if let Some(first) = (0..cells.len()).find(|&at| cells[at] == OUTSIDE && within(at)) {
+            rooms.retain(|(_, room)| *room != OUTSIDE);
+            rooms.push((first, OUTSIDE));
+        }
+        if rooms.len() < 2 {
+            return false;
+        }
+        rooms.sort_unstable();
+        for &(d, c) in blocks.iter() {
+            let mut known = [SOLID; 6];
+            for (i, [x, y, z]) in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].into_iter().enumerate() {
+                let next = [d[0] + x, d[1] + y, d[2] + z];
+                if within_sphere(next) {
+                    let room = cells[place(next)];
+                    if room != SOLID && !known.contains(&room) {
+                        known[i] = room;
+                        faces.push((room, c));
+                    }
+                }
+            }
+        }
+        faces.sort_unstable();
+        let mut sides: Vec<Shore> = rooms.into_iter().map(|(_, room)| Shore { room, ..Shore::default() }).collect();
+        for side in &mut sides {
+            let room = side.room;
+            let from = faces.partition_point(|(of, _)| *of < room);
+            for &(_, c) in faces[from..].iter().take_while(|(of, _)| *of == room) {
+                side.add(c, 1);
+            }
+        }
+        sides.retain(|side| side.count > 0);
+        if sides.len() < 2 {
+            return false;
+        }
+        let at = |d: [i32; 3]| [0, 1, 2].map(|i| centre[i] + d[i]);
+        b.keep(Breach { low: at(low), high: at(high), sides, times: 1 });
+        true
     }
 
     /// A contact of any kind but 1 turned into damage by the body's tick
@@ -490,12 +749,11 @@ impl Damage {
     /// when that leaves nothing, else the sphere of [`Damage::apply`].
     /// The test is `comiss amount, 0; jbe` (0x1403B0072), which jumps for
     /// no number too: a contact of no number does nothing.
-    pub fn contact(&mut self, body: u32, at: [f32; 3], amount: f32, radius: f32, out: &mut Vec<Changed>) {
+    /// Whether it made a hole, which it also does when it changes no damage.
+    pub fn contact(&mut self, body: u32, at: [f32; 3], amount: f32, radius: f32, out: &mut Vec<Changed>) -> bool {
         let dampen = self.bodies.get(body as usize).and_then(|b| Some(b.dampen[b.at(voxel(at))? as usize])).unwrap_or(0.0);
         let amount = amount - dampen;
-        if amount > 0.0 {
-            self.apply(body, at, amount, radius, out);
-        }
+        amount > 0.0 && self.apply(body, at, amount, radius, out) && self.holed
     }
 
     /// Components met by a repair sphere, in the original's x/y/z walk
@@ -541,6 +799,34 @@ impl Damage {
 mod tests {
     use super::*;
     use crate::definition::{ComponentDefinition, Voxel};
+
+    impl Damage {
+        /// The sides of the hole of a sphere, cell by cell as
+        /// `sub_140404210` finds them.
+        pub(crate) fn sides_by_cells(&self, body: u32, centre: [i32; 3], r: i32) -> Vec<(i32, u32)> {
+            let b = &self.bodies[body as usize];
+            let within = |d: [i32; 3]| d.iter().all(|v| (-r..r).contains(v)) && d.iter().map(|v| v * v).sum::<i32>() < r * r;
+            let cell = |d: [i32; 3]| [0, 1, 2].map(|i| centre[i] + d[i]);
+            let mut sides: Vec<(i32, std::collections::BTreeSet<[i32; 3]>)> = Vec::new();
+            for at in 0..8 * r * r * r {
+                let d = [at / (4 * r * r) - r, at / (2 * r) % (2 * r) - r, at % (2 * r) - r];
+                let room = b.inside.at(cell(d)).or_else(|| b.at(cell(d)).is_none().then_some(-1));
+                let Some(room) = room.filter(|_| within(d)) else { continue };
+                let side = sides.iter().position(|side| side.0 == room).unwrap_or_else(|| {
+                    sides.push((room, Default::default()));
+                    sides.len() - 1
+                });
+                for (i, by) in [(0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)] {
+                    let mut next = d;
+                    next[i] += by;
+                    if within(next) && b.at(cell(next)).is_some_and(|c| b.damage[c as usize] != 0 && b.plain[c as usize]) {
+                        sides[side].1.insert(next);
+                    }
+                }
+            }
+            sides.into_iter().map(|(room, voxels)| (room, voxels.len() as u32)).filter(|side| side.1 > 0).collect()
+        }
+    }
 
     /// A plate of blocks `n` by 1 by `n` voxels from the origin, one block
     /// a voxel; the block at the origin `soft` (a dampen of 2000) when

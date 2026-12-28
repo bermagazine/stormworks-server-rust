@@ -1559,6 +1559,7 @@ impl Sessions {
         let nowhere = None::<(&sw_core::drive::BodyFrame, &sw_core::drive::Nowhere)>;
         if let Some(physics) = self.physics.as_mut() {
             std::mem::swap(&mut physics.oil, &mut self.oil);
+            physics.board_mut().spill = std::mem::take(&mut self.oil_spill);
         }
         let changes: Vec<(Vec<u16>, Event)> = match (&mut self.physics, &mut self.world) {
             (Some(physics), Some(world)) => physics.tick_logic(world.spawned_mut(), tick),
@@ -1631,6 +1632,7 @@ impl Sessions {
         }
         if let Some(physics) = self.physics.as_mut() {
             std::mem::swap(&mut physics.oil, &mut self.oil);
+            self.oil_spill = physics.board_mut().give_back_spill();
         }
         self.stepping = Some(Stepping { tick, changes });
     }
@@ -8671,6 +8673,37 @@ mod tests {
             assert!((0..3).all(|k| (copy[k] - at_base[k]).abs() < 1e-6), "{copy:?}");
             assert!(told.iter().any(|e| matches!(e, Event::AddTile { x: 0, y: 0, .. })));
         });
+    }
+
+    /// The oil that runs out of a hull with a hole is on the world's sea, with
+    /// what was there before.
+    #[test]
+    fn the_oil_of_a_holed_hull_goes_onto_the_worlds_sea() {
+        let Some(rom) = std::env::var("SW_GAME_ROM").ok().map(std::path::PathBuf::from) else {
+            eprintln!("SW_GAME_ROM is not set: nothing checked");
+            return;
+        };
+        let (mut s, cfg) = two_in_the_world();
+        s.physics = Some(crate::physics::Physics::new(None, Vec::new()));
+        s.oil_spill_mut().set([20_000.0, 0.0, 20_000.0], 50.0);
+        let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+        let definition = crate::vehicle::Definition::parse(&crate::flood_tests::full_of_oil(), Some(&mut catalog)).unwrap();
+        // The oil in it stands higher than the sea.
+        s.spawn_vehicle("oil", definition, Transform { pos: [500.0, -0.5, 500.0], ..Transform::default() }).unwrap();
+        // Loaded by the streamer's next pass.
+        for _ in 0..61 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        let there = |s: &Sessions| [500.0, 20_000.0].map(|at| s.oil_spill().at([at, 0.0, at]));
+        assert_eq!(there(&s), [0.0, 50.0]);
+        let logic = s.world.as_mut().unwrap().spawned_mut()[0].logic.as_mut().unwrap();
+        logic.damage_mut().contact(0, [2.0, 0.5, 0.0], 80000.0, 0.25, &mut Vec::new());
+        assert!(logic.damage().is_breached());
+        for _ in 0..60 {
+            tick(&mut s, &cfg, 2, 43, &[]);
+        }
+        let [spilt, before] = there(&s);
+        assert!(spilt > 0.0 && before == 50.0, "{spilt} {before}");
     }
 
     #[test]

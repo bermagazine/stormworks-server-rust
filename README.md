@@ -39,6 +39,9 @@ builds.
   wheels, tracks, skis, engines (modular ones included), propellers, rotors,
   wings, rocket and jet engines, pistons, hinges, doors, winches, ropes, nets,
   sails, connectors, trains, steam, reactors, fluids and gases, electricity.
+- **Flooding:** water, air and gas pass through open doors, hatches, docked doors
+  and breaches; a hull gets heavier, settles and sinks, and a boat floats in a
+  flooded hold.
 - **Logic:** logic gates, microcontrollers and their Lua, sensors, radars,
   cameras.
 - **Weapons:** guns, missiles, warheads, damage, fire, EMP.
@@ -156,8 +159,6 @@ ships and towing are the weakest for now.
 
 ## Not implemented yet
 
-- **Flooding.** Water does not enter through doors and breaches, and breaches do
-  not appear in the hull.
 - **NPCs and animals.** They stand still: no AI, pathfinding or AI vehicles, and
   fish do not swim.
 - **The stock missions and fuel trade.** Money, islands, paying for and refunding

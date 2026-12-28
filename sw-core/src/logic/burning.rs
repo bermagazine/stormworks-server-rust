@@ -18,8 +18,23 @@ enum Door {
     Seal(u32),
     /// A door that is one component: its tick's (`[comp+752]+122`).
     Component(u32),
-    /// A turret ring's: nothing sets it, it stays shut.
+    /// A turret ring's, made open (`sub_140419C00`, v1.15.33: `D+122` 1);
+    /// nothing shuts it.
+    Ring,
+    /// None of these: it stays shut.
     Shut,
+}
+
+impl Door {
+    /// Whether fire goes through it (`D+122`, `sub_1403F6320`).
+    fn is_open(self, body: u32, seals: &[crate::custom_door::Seal], doors: &[super::moving::Door]) -> bool {
+        match self {
+            Door::Ring => true,
+            Door::Seal(s) => seals.get(s as usize).is_some_and(|s| s.open),
+            Door::Component(c) => doors.iter().any(|d| d.body == body && d.component == c && d.open_to_water()),
+            Door::Shut => false,
+        }
+    }
 }
 
 /// The fires of a vehicle.
@@ -51,6 +66,11 @@ impl Fires {
         }
     }
 
+    /// The other half of a joint half, by body and component.
+    pub(super) fn partner(&self, body: u32, component: u32) -> Option<(u32, u32)> {
+        self.partners.get(&(body, component)).copied()
+    }
+
     /// What the layout knows of the bodies' hulls and doors.
     pub(super) fn fit(&mut self, layout: &crate::state::Layout) {
         self.geometry = layout.fire.clone();
@@ -70,6 +90,7 @@ impl Fires {
                             .iter()
                             .position(|s| s.body == b as u32 && s.index == d as u32)
                             .map_or(Door::Shut, |s| Door::Seal(s as u32)),
+                        None if object.ring.is_some() => Door::Ring,
                         None => Door::Shut,
                     })
                     .collect()
@@ -146,11 +167,7 @@ impl Logic {
             let geometry = self.fires.geometry[b].clone();
             let doors = self.fires.doors.get(b).cloned().unwrap_or_default();
             let (seals, moving, damage, partners) = (&self.misc.seals, &self.moving, &self.damage, &self.fires.partners);
-            let open = |object: u32| match doors.get(object as usize) {
-                Some(Door::Seal(s)) => seals.get(*s as usize).is_some_and(|s| s.open),
-                Some(Door::Component(c)) => moving.doors.iter().any(|d| d.body == body && d.component == *c && d.open_to_water()),
-                _ => false,
-            };
+            let open = |object: u32| doors.get(object as usize).is_some_and(|door| door.is_open(body, seals, &moving.doors));
             let component_at = |cell: [i32; 3]| damage.component_at(body, cell);
             let partner = |component: u32| partners.get(&(body, component)).copied();
             let centre = centres.get(b).copied().unwrap_or_default().map(f64::from);
@@ -193,5 +210,27 @@ impl Logic {
             }
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::logic::flooding::tests::{built, open};
+    use crate::logic::Logic;
+
+    /// A door lets fire through while it is open, a turret ring always
+    /// (`D+122` is made 1 by `sub_140419C00` and nothing sets it).
+    #[test]
+    fn fire_goes_through_an_open_door_and_a_turret_ring() {
+        let (mut logic, mut layout) = built(7, &[], Some(3));
+        let passes = |logic: &Logic| logic.fires.doors[0][0].is_open(0, &logic.misc.seals, &logic.moving.doors);
+        open(&mut logic, true);
+        assert!(passes(&logic));
+        open(&mut logic, false);
+        assert!(!passes(&logic));
+        let object = &mut layout.door_objects[0][0];
+        (object.door, object.ring) = (None, Some(0));
+        logic.fires.fit(&layout);
+        assert!(passes(&logic));
     }
 }
