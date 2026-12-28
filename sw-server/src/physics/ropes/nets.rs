@@ -32,10 +32,13 @@
 //! 190 `net_capture` / 191 `net_release`, the fish it lets go by its
 //! hooks' input `+4776` as request 39): the world's creatures are not
 //! ported (NPCs last); the counts it writes into its hooks (`+756` fish,
-//! `+760` spread) are no state and no output. Events 187 / 188 are not
-//! sent.
+//! `+760` spread) are no state and no output. The clients have the net from
+//! event 187 `create_net` and its sides' lengths from 188 `sync_net`
+//! ([`super::told`]).
 
 use sw_core::space::{RopeId, Space, Wake};
+use sw_proto::ropes::NetRecord;
+use sw_proto::Event;
 
 use super::sails::{self, Corner, Graph};
 use super::{logic_of, End};
@@ -43,6 +46,8 @@ use crate::vehicle::Vehicle;
 
 /// A net's spread: its start, the step a tick, and its bounds.
 pub const SPREAD: f32 = 1.0;
+/// How many fish it holds at most (`+360`).
+pub const CAPACITY: u32 = 512;
 pub const SPREAD_STEP: f32 = 0.002_499_999_9;
 pub const SPREAD_LEAST: f32 = 0.25;
 pub const SPREAD_MOST: f32 = 4.0;
@@ -58,8 +63,11 @@ pub const OPEN_DEPTH: f32 = 0.2;
 /// A net (the original's 0x1498-byte record).
 #[derive(Debug, Clone, PartialEq)]
 struct Net {
-    group: u32,
     corners: [Corner; 4],
+    /// The corners as the clients were told them.
+    told: [sw_proto::ropes::Corner; 4],
+    /// Its sides are to be as long as its corners are apart (`+324`).
+    fresh: bool,
     ends: Option<[End; 4]>,
     ropes: [Option<RopeId>; 4],
     /// The sides' lengths (`+304..+316`) and the spread (`+320`).
@@ -80,37 +88,65 @@ impl Nets {
         sails::link(&mut self.graphs, group, a, b);
     }
 
-    /// The rings of four of every graph that changed, as nets
+    /// The new rings of four of every graph that changed
     /// (`sub_140460E20` with `sub_14042C350`).
-    pub(super) fn gather(&mut self) {
-        let mut taken: Vec<(u32, [Corner; 4])> = self.nets.iter().map(|n| (n.group, n.corners)).collect();
-        for (group, corners) in sails::rings(&mut self.graphs, &mut taken) {
-            self.nets.push(Net { group, corners, ends: None, ropes: [None; 4], lengths: [0.0; 4], spread: SPREAD });
-        }
+    pub(super) fn gather(&mut self) -> Vec<[Corner; 4]> {
+        sails::gather(&mut self.graphs, self.nets.iter().map(|n| n.corners))
+    }
+
+    /// A net's record, not made yet, and event 187 `create_net` (v1.15.33
+    /// `sub_1404B4E10`).
+    pub(super) fn record(&mut self, corners: [Corner; 4], told: [sw_proto::ropes::Corner; 4]) -> Event {
+        self.nets.push(Net { corners, told, fresh: true, ends: None, ropes: [None; 4], lengths: [0.0; 4], spread: SPREAD });
+        Event::CreateNet { corners: told }
+    }
+
+    /// Event 188 `sync_net` for each made net with a corner on the vehicle.
+    pub(super) fn sync(&self, vehicle: u32) -> impl Iterator<Item = Event> + '_ {
+        let made = self.nets.iter().filter(move |n| n.ends.is_some() && n.corners.iter().any(|c| c.vehicle == vehicle));
+        made.map(|n| Event::SyncNet { corners: n.told, lengths: n.lengths })
+    }
+
+    /// The records for who joins, the made ones second.
+    pub(super) fn records(&self) -> [Vec<NetRecord>; 2] {
+        [false, true].map(|made| {
+            let of = self.nets.iter().filter(|n| n.ends.is_some() == made);
+            of.map(|n| NetRecord { corners: n.told, lengths: n.lengths, spread: n.spread, capacity: CAPACITY, set_length: n.fresh }).collect()
+        })
     }
 
     /// The nets whose corners are all in the world now get their ropes
     /// (`sub_14042CF50` -> `sub_140432970`, `sub_140429D90`).
-    pub(super) fn make(&mut self, space: &mut Space, find: impl Fn(u32, [i32; 3]) -> Option<End>) {
+    pub(super) fn make(&mut self, space: &mut Space, find: impl Fn(u32, [i32; 3]) -> Option<End>, fresh: Option<u32>) {
         for n in self.nets.iter_mut().filter(|n| n.ends.is_none()) {
-            if let Some((ends, ropes, lengths)) = sails::corner_ropes(space, &n.corners, &find, Some(DAMPING)) {
-                (n.ends, n.ropes, n.lengths) = (Some(ends), ropes, lengths);
+            n.fresh |= n.corners.iter().any(|c| Some(c.vehicle) == fresh);
+            let kept = (!n.fresh).then_some(n.lengths);
+            if let Some((ends, ropes, lengths)) = sails::corner_ropes(space, &n.corners, &find, Some(DAMPING), kept) {
+                (n.ends, n.ropes, n.lengths, n.fresh) = (Some(ends), ropes, lengths, false);
             }
         }
     }
 
-    /// A vehicle left: the nets with a corner on it go.
+    /// How many corners of made nets are on a body.
+    pub(super) fn corners_on(&self, piece: sw_core::space::BodyId) -> usize {
+        self.nets.iter().filter_map(|n| n.ends.as_ref()).flatten().filter(|e| e.piece == piece).count()
+    }
+
+    /// A vehicle left: the ropes of the nets with a corner on it go, and
+    /// the nets wait for it.
     pub(super) fn remove(&mut self, vehicle: u32, space: &mut Space) {
-        self.nets.retain(|n| {
-            let gone = n.corners.iter().any(|c| c.vehicle == vehicle);
-            if gone {
-                for r in n.ropes.iter().flatten() {
-                    space.remove_soft_rope(*r);
-                }
+        for n in self.nets.iter_mut().filter(|n| n.ends.is_some() && n.corners.iter().any(|c| c.vehicle == vehicle)) {
+            for r in n.ropes.iter_mut().filter_map(Option::take) {
+                space.remove_soft_rope(r);
             }
-            !gone
-        });
+            n.ends = None;
+        }
         sails::forget(&mut self.graphs, vehicle);
+    }
+
+    /// The vehicle is gone for good.
+    pub(super) fn forget(&mut self, vehicle: u32) {
+        self.nets.retain(|n| n.corners.iter().all(|c| c.vehicle != vehicle));
     }
 
     /// The nets' tick (`sub_14043B900`), its physics.

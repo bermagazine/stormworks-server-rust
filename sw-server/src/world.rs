@@ -436,6 +436,11 @@ impl World {
         Object::decode(&data)
     }
 
+    /// Whether the recorded world has an object.
+    pub fn has_object(&self, object_id: u32) -> bool {
+        self.contents.events.iter().any(|i| i.type_id == 77 && i.body.get(..4) == Some(&object_id.to_le_bytes()[..]))
+    }
+
     /// Takes an object of the recorded world out of it, for good - a
     /// player picked it up - with the physics recorded for it; those who
     /// come later are not given it. `None` when the world has no such

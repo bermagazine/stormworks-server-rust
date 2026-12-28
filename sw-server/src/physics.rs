@@ -40,9 +40,11 @@ use sw_proto::Event;
 
 use crate::sensing::{Board, Looking};
 
+mod carrying;
 mod characters;
 mod movables;
 pub(crate) use characters::Place as CharacterPlace;
+pub(crate) use movables::{has_movable, read_movable_blob};
 pub(crate) use characters::Live as CharacterLive;
 pub(crate) use characters::SeatAt;
 pub(crate) use characters::seat_at_of;
@@ -60,6 +62,7 @@ mod ropes;
 pub(crate) use ropes::UseHook;
 pub use rails::state_events as rail_state_events;
 mod tools;
+mod trees;
 mod vacuum;
 pub mod oil_rig;
 pub(crate) use damage::{pair_contacts, Met, VehicleHit};
@@ -244,6 +247,10 @@ pub struct Physics {
     characters: characters::Characters,
     /// The host's loose objects' bodies (`movables`).
     movables: movables::Movables,
+    /// The tiles' trees (`trees`).
+    trees: trees::Trees,
+    /// What the characters' hands hold (`carrying`).
+    carrying: carrying::Carrying,
     /// A step launched and not yet finished: its tick and what was to be
     /// told before it ([`Physics::step_launch`]).
     launched: Option<(u32, Vec<Event>)>,
@@ -528,6 +535,8 @@ impl Physics {
             ropes: ropes::Ropes::default(),
             characters: characters::Characters::default(),
             movables: movables::Movables::default(),
+            trees: trees::Trees::default(),
+            carrying: carrying::Carrying::default(),
             launched: None,
         }
     }
@@ -548,7 +557,7 @@ impl Physics {
         let order = self.tile_order.clone();
         self.prepared = std::thread::Builder::new()
             .name("tiles".into())
-            .spawn(move || Prepared { islands: read_islands(&rom, &tiles, &order), rails: read_rails(&rom, &tiles, &order) })
+            .spawn(move || Prepared { islands: read_islands(&rom, &tiles, &order), rails: read_rails(&rom, &tiles, &order), forest: read_forest(&rom, &tiles, &order) })
             .ok();
     }
 
@@ -561,6 +570,7 @@ impl Physics {
                 self.notes.push((false, prepared.islands.1));
             }
             self.rails_ready = Some(prepared.rails);
+            self.trees.set_forest(prepared.forest);
         }
     }
 
@@ -809,6 +819,7 @@ impl Physics {
         // Message 18 is told from where it is put until the world has
         // stepped it.
         vehicle.last_poses = None;
+        self.board.drop_beacons(vehicle.id);
         let Some(hull) = vehicle.definition.hull.clone() else { return false };
         {
             let _z = sw_core::prof::zone(sw_core::prof::Zone::AddGround);
@@ -940,6 +951,7 @@ impl Physics {
         self.place_magalls(self.bodies.len() - 1, vehicle);
         drop(timed);
         let timed = sw_core::prof::zone(sw_core::prof::Zone::AddFirst);
+        let first_spawn = vehicle.first_spawn;
         // sub_1403C8E40 samples sub_1402251E0 at each body's origin
         // only for the original record's one-time is_first_spawn flag.
         if vehicle.first_spawn {
@@ -974,7 +986,7 @@ impl Physics {
         self.index_rigid();
         self.connections.add(vehicle);
         if let Some(body) = self.bodies.last() {
-            self.ropes.add(vehicle, body, &mut self.space);
+            self.ropes.add(vehicle, body, first_spawn, &mut self.space);
         }
         true
     }
@@ -1014,11 +1026,13 @@ impl Physics {
         body.ids().filter_map(|id| self.space.frame(id)).map(|f| f.asleep).collect()
     }
 
-    /// A vehicle gone for good, not only let go by the streamer: the ropes
-    /// scripts hung that wait for it go too, its number is not used again.
+    /// A vehicle gone for good, not only let go by the streamer: its rope
+    /// records, those of scripts too, and its transponders go with it, its
+    /// number is not used again.
     pub fn forget(&mut self, vehicle_id: u32) {
         self.remove(vehicle_id);
-        self.ropes.forget_scripted(vehicle_id);
+        self.ropes.forget(vehicle_id);
+        self.board.drop_beacons(vehicle_id);
     }
 
     pub fn remove(&mut self, vehicle_id: u32) {
@@ -1026,6 +1040,7 @@ impl Physics {
         // Its oil rig parts let go of their rods (`sub_1404521B0`'s side).
         self.rigs_forget(vehicle_id);
         self.ropes.remove(vehicle_id, &mut self.space);
+        self.board.keep_beacons(vehicle_id);
         if let Some(at) = self.bodies.iter().position(|body| body.vehicle == vehicle_id) {
             self.drop_magalls(at);
             for weld in self.bodies[at].welds.drain(..).flatten() {
@@ -1727,6 +1742,7 @@ impl Physics {
             for place in &places {
                 self.want_ground(*place);
             }
+            self.ground_for_movables();
             // The ground they will want soon, read ahead: near the edges,
             // and where they are going.
             if self.rom.is_some() {
@@ -1749,6 +1765,7 @@ impl Physics {
         // take in what is (`sub_1405E7B70`, after the vehicles' ticks).
         self.tool_pass(vehicles);
         told.extend(self.vacuum_pass(vehicles, tick));
+        self.trees_before_step();
         drop(before);
         {
             let _timed = sw_core::prof::zone(sw_core::prof::Zone::Space);
@@ -1785,6 +1802,7 @@ impl Physics {
             let _timed = sw_core::prof::zone(sw_core::prof::Zone::Space);
             self.space.step_finish();
         }
+        told.extend(self.fell_trees());
         let _after = sw_core::prof::zone(sw_core::prof::Zone::StepAfter);
         self.update_rods();
         let due = tick % MOTION_PERIOD_TICKS == 0;
@@ -2086,6 +2104,17 @@ impl Physics {
         self.ropes.tell_spawn(vehicles)
     }
 
+    /// Every rope, net and sail, for who joins (event 65).
+    pub(crate) fn ropes_blob(&self, peer_of: impl Fn(u32) -> Option<u16>) -> sw_proto::ropes::RopesBlob {
+        self.ropes.blob(&self.space, peer_of)
+    }
+
+    /// Event 186 for the ropes of vehicles that are put somewhere else
+    /// ([`ropes::Ropes::part`]).
+    pub(crate) fn part_ropes(&mut self, group: &[u32], moved: &[u32], inside: bool) -> Vec<Event> {
+        self.ropes.part(group, moved, inside, &mut self.space)
+    }
+
     /// Event 185 for each rope with an end on a vehicle the event-46
     /// scheduler just picked (`sub_14042EC20`, [`ropes::Ropes::sync`]).
     pub(crate) fn sync_ropes(&self, vehicle: u32) -> Vec<Event> {
@@ -2254,6 +2283,25 @@ impl Physics {
         }
     }
 
+    /// Whether the ground around `place` is in the space, put there now
+    /// when it is made; else asked for, first in line.
+    fn ground_ready(&mut self, place: [f64; 3]) -> bool {
+        let tiles: Vec<(i32, i32)> = tiles_near(place[0], TILE_MARGIN).into_iter().flat_map(|x| tiles_near(place[2], TILE_MARGIN).into_iter().map(move |y| (x, y))).collect();
+        if tiles.iter().all(|t| self.wanted.contains(t)) {
+            return true;
+        }
+        let known = self.rom.is_some();
+        let missing: Vec<(i32, i32)> = tiles.into_iter().filter(|t| known && !self.wanted.contains(t) && self.tiles.contains_key(t)).collect();
+        if missing.iter().all(|t| self.ahead.as_ref().is_some_and(|a| a.has(*t))) {
+            self.want_ground(place);
+            return true;
+        }
+        for (x, y) in missing {
+            self.tile_ahead(x, y, true);
+        }
+        false
+    }
+
     /// How the ground is made for this space ([`ground_ahead::Way`]).
     fn ground_way(&self) -> ground_ahead::Way {
         ground_ahead::Way { bullet: self.space.is_bullet(), per_file: std::env::var_os("SW_GROUND_PER_FILE").is_some() }
@@ -2315,10 +2363,10 @@ fn tiles_near(v: f64, margin: f64) -> Vec<i32> {
     let from_middle = v - tile * TILE;
     let mut tiles = vec![tile as i32];
     if from_middle > TILE / 2.0 - margin {
-        tiles.push(tile as i32 + 1);
+        tiles.push((tile as i32).saturating_add(1));
     }
     if from_middle < -TILE / 2.0 + margin {
-        tiles.push(tile as i32 - 1);
+        tiles.push((tile as i32).saturating_sub(1));
     }
     tiles
 }
@@ -2327,6 +2375,7 @@ fn tiles_near(v: f64, margin: f64) -> Vec<i32> {
 struct Prepared {
     islands: (Vec<ground::sea_floor::Island>, String),
     rails: (sw_core::rail::Rails, usize),
+    forest: sw_core::forest::Forest,
 }
 
 /// The islands that shape the floor of the sea, looked up in the tiles'
@@ -2356,6 +2405,11 @@ fn read_islands(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, orde
         started.elapsed().as_millis()
     );
     (islands, note)
+}
+
+/// The trees of the world's tiles, in the world's order (`trees`).
+fn read_forest(rom: &std::path::Path, tiles: &HashMap<(i32, i32), String>, order: &[(i32, i32)]) -> sw_core::forest::Forest {
+    sw_core::forest::Forest::read(rom, order.iter().filter_map(|&(x, y)| Some((x, y, tiles.get(&(x, y))?.as_str()))))
 }
 
 /// The world's rails from its tiles' files, in the world's order, and how

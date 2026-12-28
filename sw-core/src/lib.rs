@@ -27,6 +27,7 @@
 pub mod binary;
 pub mod blueprint;
 pub mod buoyancy;
+pub mod carry;
 pub mod chip;
 pub mod classes;
 pub mod clouds;
@@ -41,6 +42,7 @@ pub mod drive;
 pub mod fish;
 pub mod flight;
 pub mod fluid;
+pub mod forest;
 pub mod ground;
 pub mod hash;
 pub mod hull;

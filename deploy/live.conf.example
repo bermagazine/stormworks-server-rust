@@ -5,8 +5,8 @@
 
 # The server's arguments (`sw-server --help` explains each).
 SW_ARGS=(
-    --world /opt/stormworks-rs/replay/original-20261116c.jsonl  # without it the server makes the world itself; see "The world is kept" in README.md first
-    --spawn-at -8120,15,11127
+    # --world FILE.jsonl    # the world of an original server instead of one made from the seed
+    # --spawn-at x,y,z      # another place for players to appear at
     # Not the original's, each for a reason:
     --fast-contacts 0.25    # fast missiles meet instead of passing through each other
     --live-video            # far vehicles and their camera pictures do not lag

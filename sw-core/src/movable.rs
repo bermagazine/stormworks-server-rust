@@ -3,10 +3,12 @@
 //! `reference/notes/read_characters_objects.md` 3).
 //!
 //! Made by `sub_140441C80` -> `sub_1404010D0` for the object types that
-//! have one (`sub_140446830`): a casing (64) of the type its ammunition
-//! and whether it is spent give ([`of_casing`]), a dropped item (65, not
-//! item 28) of its item's type ([`of_item`]), a bomb (66, type 99), a
-//! grenade (67, type 110), and others not ported here. Its size is the
+//! have one (`sub_140446830`, v1.15.33 `sub_14049A440`): a casing (64) of
+//! the type its ammunition and whether it is spent give ([`of_casing`]), a
+//! dropped item (65) of its item's type ([`of_item`]), a piece of coal or
+//! ore (69, or item 28) of its kind's ([`of_piece`]), a bomb (66, type 99),
+//! a grenade (67, type 110), a loot crate ([`of_loot`]), the props
+//! ([`of_prop`]), and the flares, not ported here. Its size is the
 //! type's ([`size`]) times the object's `movable_scale` (1 for an item),
 //! its mass the type's density ([`density`]) times the scale cubed
 //! (`sub_140408130`). The body (`sub_1404012F0`) is a box of those
@@ -60,6 +62,52 @@ pub const GRENADE: u32 = 110;
 /// A flare launcher's chaff (`sub_140446830` case 68), as its flares are
 /// (case 63).
 pub const CHAFF: u32 = 53;
+
+/// A glowstick (object 71, 0x14049A440: at scale 1).
+pub const GLOWSTICK: u32 = 146;
+/// A drill rod (object 73): its body is `space::rods`'.
+pub const ROD: u32 = 163;
+
+/// The movable type of a piece of coal or ore (`sub_140496840`): object 69,
+/// or a dropped item 28, by the item's `uses` (`+200`).
+pub fn of_piece(uses: u32) -> u32 {
+    match uses {
+        0 => 98,
+        1..=11 => 151 + uses,
+        12 => 166,
+        80 => 176,
+        _ => 0,
+    }
+}
+
+/// The movable type of an object without a block of its own (the last
+/// switch of `sub_14049A440`): the crates, barrels, pallets and other
+/// props. The types that are made otherwise are not looked at here.
+pub fn of_prop(object_type: u32) -> u32 {
+    match object_type {
+        3 | 7 | 8 | 12 => 1,
+        4 => 2,
+        5 => 3,
+        6 | 25 => 19,
+        9..=11 => object_type - 5,
+        13..=23 => object_type - 6,
+        26..=56 => object_type - 6,
+        70 => 145,
+        74 => 167,
+        75 => 169,
+        _ => 0,
+    }
+}
+
+/// The movable type of a loot crate (object 24) by its `loot_type`
+/// (`+188`).
+pub fn of_loot(loot_type: u32) -> u32 {
+    if loot_type == 1 {
+        55
+    } else {
+        18
+    }
+}
 
 /// The collision group and mask of a movable (`sub_1404012F0`, the host).
 pub fn groups(kind: u32) -> (i32, i32) {
@@ -393,6 +441,11 @@ mod tests {
         assert_eq!(of_item(1, 0), 68);
         assert_eq!(size(9999), [0.95, 0.95, 0.95]);
         assert_eq!(groups(167), (33, -289));
+        // The props: a crate, a barrel, the last of the run, one the switch
+        // does not name; coal and the ores.
+        assert_eq!([3, 4, 9, 11, 13, 23, 25, 26, 28, 56, 70, 2].map(of_prop), [1, 2, 4, 6, 7, 17, 19, 20, 22, 50, 145, 0]);
+        assert_eq!([0, 1, 11, 12, 13, 80].map(of_piece), [98, 152, 162, 166, 0, 176]);
+        assert_eq!((of_loot(0), of_loot(1)), (18, 55));
     }
 
     /// Half under water and sinking at 1 m/s through still water: the

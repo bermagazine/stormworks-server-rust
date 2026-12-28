@@ -156,8 +156,7 @@ impl Sessions {
     /// objects that carry item 28 (the original's list of coal objects;
     /// UNVERIFIED that an item 28 a player dropped is in it as a thrown
     /// piece is). A piece taken leaves the world (event 79); the hopper's
-    /// new count goes to everybody (event 29). The objects here do not
-    /// fall: one is taken where it was put.
+    /// new count goes to everybody (event 29).
     pub(super) fn hopper_intake(&mut self) {
         let (Some(physics), Some(world)) = (self.physics.as_mut(), self.world.as_mut()) else { return };
         let pieces: Vec<crate::physics::LoosePiece> = self

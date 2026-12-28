@@ -3,7 +3,8 @@
 //! [`server`] ties the connections (`sw-net`), the fixed-rate loop
 //! ([`tick`]) and the players' sessions ([`session`]) together; [`world`]
 //! holds what stands in the world, [`physics`] moves it. The world itself
-//! comes from a recording of the original server ([`replay`]).
+//! is made from the seed ([`generate`]) or taken from a recording of the
+//! original server ([`replay`]).
 
 pub mod character;
 #[cfg(test)]

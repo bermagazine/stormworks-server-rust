@@ -205,6 +205,11 @@ impl Ahead {
         None
     }
 
+    /// Whether tile `at` is made and not taken.
+    pub(super) fn has(&self, at: (i32, i32)) -> bool {
+        self.shared.lock().made.iter().any(|(t, _)| *t == at)
+    }
+
     /// Tile `at` is no longer wanted ahead: out of line, and what was made
     /// of it let go (freed on the thread).
     pub(super) fn forget(&mut self, at: (i32, i32)) {

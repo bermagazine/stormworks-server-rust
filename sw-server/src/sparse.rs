@@ -100,9 +100,9 @@ fn nearest(at: [f64; 3], watchers: &[Watcher]) -> Option<f32> {
 /// Whether an object is one the original scores (0x1404E92D9..0x1404E92F6):
 /// not a player's character (type 1 with `char_type` 0) - a character
 /// kept without its player or an NPC (`char_type` 1 or 2) is - and not
-/// types 72 to 75. UNVERIFIED: the original also passes over an object
-/// whose physics entity (`H[3]`) has its byte `+889` set (0x1404E92C3);
-/// what that byte is was not found.
+/// types 72 to 75. The original also passes over an object whose movable
+/// has its byte `+889` set (0x1404E92C3): one a hand holds, which the
+/// session leaves out (`physics::carrying`).
 pub fn scored(kind: u32, char_type: u32) -> bool {
     !(kind == 1 && char_type == 0) && !(72..=75).contains(&kind)
 }

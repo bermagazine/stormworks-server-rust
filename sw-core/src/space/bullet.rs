@@ -32,6 +32,9 @@
 //! * a rope ([`super::Space::add_soft_rope`]): the soft body of the
 //!   original (`sw_bullet::World::add_rope`), anchored to its two bodies.
 
+mod trees;
+pub use trees::TreeBody;
+
 use crate::hash::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -225,7 +228,8 @@ impl Side {
 impl Side {
     /// The object of the ground a Bullet user value is, if it is one.
     fn ground_object(&self, user: u64) -> Option<super::GroundObject> {
-        if user == GROUND {
+        // A tree stands still, at its own place in the world.
+        if user == GROUND || trees::is_tree(user) {
             return Some(super::GroundObject::PLAIN);
         }
         if !is_ground(user) {
@@ -1063,6 +1067,7 @@ impl Space {
                 impulse: h.impulse,
                 local: h.local,
                 inverse_mass: h.inverse_mass,
+                trees: h.users.map(trees::number),
             })
             .collect()
     }

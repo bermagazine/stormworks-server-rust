@@ -585,6 +585,8 @@ pub fn profile_reset() {
 pub struct World {
     raw: *mut ffi::SwWorld,
     bodies: Vec<*mut ffi::SwBody>,
+    /// Places in `bodies` to be given again ([`World::remove_only`]).
+    unused: Vec<u32>,
     joints: Vec<(*mut ffi::SwJoint, Body, Body)>,
     ghosts: Vec<*mut ffi::SwGhost>,
     ropes: Vec<*mut ffi::SwRope>,
@@ -633,7 +635,7 @@ impl World {
     /// [`RATES`]; anything else is taken as 180).
     pub fn new(rate: u32) -> World {
         let rate = if RATES.contains(&rate) { rate } else { 180 };
-        World { raw: unsafe { ffi::swb_world_new(rate as c_int) }, bodies: Vec::new(), joints: Vec::new(), ghosts: Vec::new(), ropes: Vec::new(), rate }
+        World { raw: unsafe { ffi::swb_world_new(rate as c_int) }, bodies: Vec::new(), unused: Vec::new(), joints: Vec::new(), ghosts: Vec::new(), ropes: Vec::new(), rate }
     }
 
     pub fn rate(&self) -> u32 {
@@ -696,6 +698,10 @@ impl World {
     }
 
     fn keep(&mut self, raw: *mut ffi::SwBody) -> Body {
+        if let Some(place) = self.unused.pop() {
+            self.bodies[place as usize] = raw;
+            return Body(place);
+        }
         self.bodies.push(raw);
         Body(self.bodies.len() as u32 - 1)
     }
@@ -875,6 +881,15 @@ impl World {
         unsafe { ffi::swb_body_free(self.raw, raw) };
         self.bodies[body.0 as usize] = std::ptr::null_mut();
         attached
+    }
+
+    /// Takes a body out that no constraint is on and that nobody else holds:
+    /// its handle goes to a body made later.
+    pub fn remove_only(&mut self, body: Body) {
+        let Some(raw) = self.body(body) else { return };
+        unsafe { ffi::swb_body_free(self.raw, raw) };
+        self.bodies[body.0 as usize] = std::ptr::null_mut();
+        self.unused.push(body.0);
     }
 
     pub fn contains(&self, body: Body) -> bool {

@@ -90,6 +90,8 @@ pub(crate) struct SeatAt {
     pub front: [f32; 3],
     pub up: [f32; 3],
     pub render: [f32; 3],
+    /// Its `seat_pose`; 4 is the harness.
+    pub pose: u32,
 }
 
 /// The seat at a voxel of a body of a vehicle as `sub_140449740` reads
@@ -114,6 +116,7 @@ pub(crate) fn seat_at_of(vehicle: &Vehicle, body: u32, voxel: [i32; 3], catalog:
         front: def.seat_front,
         up: def.seat_up,
         render: def.seat_render,
+        pose: def.seat_pose,
     })
 }
 
@@ -199,6 +202,16 @@ pub(crate) struct Keys {
     pub buttons: u64,
     pub stick: [f32; 2],
     pub analog: bool,
+}
+
+/// What the hands ask of their character: the first word of its buttons,
+/// whether it sits, and whether it crouches (`+609`; UNVERIFIED: taken as
+/// its client says, event 12, where the host works it out of the key).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct HandsOf {
+    pub buttons: u64,
+    pub seated: bool,
+    pub crouched: bool,
 }
 
 /// The facing `sub_140441680` gives a player's character after its bodies
@@ -975,6 +988,14 @@ impl Physics {
         self.ropes.character_gone(id, &mut self.space);
     }
 
+    /// A character as its hands know it (`physics::carrying`), and what
+    /// of its state they ask for.
+    pub(super) fn hands_of(&self, id: u32) -> Option<(sw_core::carry::Hands, HandsOf)> {
+        let e = self.characters.list.iter().find(|e| e.id == id)?;
+        let hands = sw_core::carry::Hands { position: e.position, velocity: e.velocity, yaw: e.look[0], pitch: e.look[1] };
+        Some((hands, HandsOf { buttons: e.keys.buttons, seated: e.seated, crouched: e.animator.crouched }))
+    }
+
     /// The standing body of a character's entity (`entity+1144`), what a
     /// rope it holds hangs from.
     pub(crate) fn character_standing(&self, id: u32) -> Option<BodyId> {
@@ -1377,6 +1398,7 @@ mod tests {
                 front: [0.0, 0.0, 1.0],
                 up: [0.0, 1.0, 0.0],
                 render: [0.0, -0.85, -0.22],
+                pose: 0,
             };
             physics.seat_character(&vehicles, 3, &seat);
             let sat = physics.character_position(3).unwrap();

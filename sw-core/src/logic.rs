@@ -414,6 +414,9 @@ pub struct Logic {
     lamps: Vec<signal::Lamp>,
     /// The electric slot of each gate, in the order of [`Logic::gates`].
     gate_electric: Vec<u32>,
+    /// The transponder locators that pulsed this tick: body and component
+    /// ([`Logic::take_locator_pulses`]).
+    locator_pulses: Vec<(u32, u32)>,
     /// Whether any part draws for lamps, buttons and the like while the
     /// drive may sit still, from a vehicle with batteries: its
     /// electricity then runs every tick ([`Logic::tick_bodies`]).
@@ -2079,6 +2082,13 @@ impl Logic {
         std::mem::take(&mut self.misc.catches)
     }
 
+    /// The transponder locators that pulsed this tick, by body and own
+    /// cell: each is an event 134 to the players, whose copies pulse on
+    /// nothing else (`sub_14032B9B0` case 0x37, `sub_140330A60`).
+    pub fn take_locator_pulses(&mut self) -> Vec<(u32, [i32; 3])> {
+        std::mem::take(&mut self.locator_pulses).into_iter().filter_map(|(body, c)| Some((body, self.damage.place(body, c)?))).collect()
+    }
+
     /// Takes the lobster pots' counts and ticks from the state the vehicle
     /// came with, once (`sub_14036B130` reads them as it writes them).
     pub fn seed_misc(&mut self, places: &[(usize, usize)], block: &[u8]) {
@@ -2205,6 +2215,11 @@ impl Logic {
         self.drive.fluids.fit(layout);
         self.fires.fit(layout);
         self.fit_flooding(layout);
+        for &(body, component, colour) in &layout.sail_colours {
+            if let Some(hook) = self.hooks.iter_mut().find(|h| (h.body, h.component) == (body, component)) {
+                hook.sail_colour = colour;
+            }
+        }
         for &(body, component, volume) in &layout.temperature_probes {
             if let Some(index) = self.parts.iter().find_map(|part| {
                 if part.body == body && part.component == component {
@@ -2525,9 +2540,11 @@ impl Logic {
         true
     }
 
-    /// Whether a hand can take something at a cell of a body.
-    pub fn has_handle(&self, body: u32, voxel: [i32; 3]) -> bool {
-        self.misc.held_at(body, voxel).is_some()
+    /// The own cell of what a hand can take at a cell of a body.
+    pub fn handle_place(&self, body: u32, voxel: [i32; 3]) -> Option<[i32; 3]> {
+        self.misc.held_at(body, voxel)?;
+        let own = self.damage.component_at(body, voxel).and_then(|c| self.damage.place(body, c));
+        Some(own.unwrap_or(voxel))
     }
 
     /// A character's hand (`Some(first)`) or both (`None`) let go of the
@@ -3042,6 +3059,9 @@ impl Logic {
                         }
                         let world = place.map_or(&sensor::Quiet as &dyn sensor::Sensing, |(_, world)| world.sensing());
                         changed |= g.tick_in(bools, numbers, composites, programs, place.map(|(frame, _)| frame), world);
+                        if g.gate_type == sensor::types::LOCATOR && g.output_bool_val && place.is_some() {
+                            self.locator_pulses.push((part.body, part.component));
+                        }
                     }
                 }
                 Kind::Seat { seat } => drive.seat(*seat, bools, numbers, composites),

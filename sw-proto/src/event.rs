@@ -13,6 +13,7 @@
 use crate::buffer::{EncodeError, Reader, Writer};
 use crate::message::WireString;
 use crate::pool::PoolItem;
+use crate::ropes::Corner;
 use crate::world::{
     read_list, write_list, AddVehicle, BodyMotion, CreativeMenuSettings, InventoryItem, IslandPosition, MapTile,
     NetStats, Reward, RogueWave,
@@ -286,6 +287,35 @@ pub enum Event {
     /// vehicles, both bodies and both cells and, when its length differs by
     /// more than 0.1, takes this one and sets its soft body's rest length.
     SyncRope { vehicle_a: u32, body_a: u32, voxel_a: [i32; 3], vehicle_b: u32, body_b: u32, voxel_b: [i32; 3], length: f32 },
+    /// 186, `destroy_rope` (41 bytes; v1.15.33 `sub_140657B70`): the rope
+    /// between these two ends goes from the client's world, or with
+    /// `destroy` off is put back among those that wait for their vehicles.
+    DestroyRope { ends: [Corner; 2], destroy: bool },
+    /// 187, `create_net`, and 191, `create_sail` (v1.15.33 `sub_1404B4E10`):
+    /// four net or sail hooks of a spawn close a ring; the sail in the
+    /// colour of its first corner's hook.
+    CreateNet { corners: [Corner; 4] },
+    CreateSail { corners: [Corner; 4], color: [u8; 4] },
+    /// 188, `sync_net`, and 192, `sync_sail` (v1.15.33 `sub_1404829B0`),
+    /// after the ropes of a vehicle (185): the corners, each with the length
+    /// of the side that starts there.
+    SyncNet { corners: [Corner; 4], lengths: [f32; 4] },
+    SyncSail { corners: [Corner; 4], lengths: [f32; 4] },
+    /// 134, `update_transponder_locator` (v1.15.33 `sub_1401A0500`): the
+    /// locator at this cell of this body pulses. A client's copy pulses on
+    /// this and nothing else.
+    UpdateTransponderLocator { voxel: [i32; 3], vehicle_id: u32, body_id: u32 },
+    /// 37, `transponder_locator_pulse` (v1.15.33 `sub_1401A08A0`): the
+    /// locator in this player's hands pulses.
+    TransponderLocatorPulse { peer_id: u16 },
+    /// 63, `update_tree` (v1.15.33 `sub_1401A2FB0`): a tree of the tiles,
+    /// by its cell and its number in it (`sw_core::forest`). `kind` 0: it
+    /// falls, `value` the running number of the fallen tree; 1 to 3 how it
+    /// burns, with its flags.
+    UpdateTree { kind: u32, cell: [i32; 2], tree: u32, value: u32, flags: u16 },
+    /// 173, `sync_tree_velocity` (v1.15.33 `sub_1401A8760`): how fast a
+    /// fallen tree goes, the answer to request 104.
+    SyncTreeVelocity { number: u32, velocity: [f32; 3] },
     /// 110, `spawn_rogue_wave`.
     SpawnRogueWave(RogueWave),
     /// 122, `set_unlocked_research`. Only the empty form was recorded.
@@ -422,6 +452,15 @@ impl Event {
             Event::GenerateFish { .. } => 194,
             Event::CreateRope { .. } => 184,
             Event::SyncRope { .. } => 185,
+            Event::DestroyRope { .. } => 186,
+            Event::CreateNet { .. } => 187,
+            Event::SyncNet { .. } => 188,
+            Event::CreateSail { .. } => 191,
+            Event::SyncSail { .. } => 192,
+            Event::UpdateTransponderLocator { .. } => 134,
+            Event::TransponderLocatorPulse { .. } => 37,
+            Event::UpdateTree { .. } => 63,
+            Event::SyncTreeVelocity { .. } => 173,
             Event::SpawnRogueWave(_) => 110,
             Event::SetUnlockedResearch { .. } => 122,
             Event::AddHudNotification { .. } => 123,
@@ -460,6 +499,7 @@ impl Event {
             12 => "set_animation_state",
             29 => "set_vehicle_hopper_level",
             43 => "add_vehicle",
+            37 => "transponder_locator_pulse",
             44 => "remove_vehicle",
             45 => "set_initial_vehicle_state",
             46 => "delta_update_vehicle_state",
@@ -472,6 +512,7 @@ impl Event {
             56 => "remove_map_vehicle",
             57 => "update_map_vehicle",
             62 => "load_tree_states",
+            63 => "update_tree",
             65 => "load_env_state",
             66 => "load_oil_spill_states",
             67 => "initialise_island_positions",
@@ -511,17 +552,24 @@ impl Event {
             131 => "set_wildlife_motion_state",
             132 => "update_door_seal_state",
             133 => "update_magall_state",
+            134 => "update_transponder_locator",
             135 => "sync_creative_menu_settings",
             138 => "set_ocean_wave_params",
             149 => "set_vehicle_tooltip",
             164 => "set_wildlife_enabled",
             169 => "update_workbench_inventory",
             172 => "sync_mineral_deposit",
+            173 => "sync_tree_velocity",
             175 => "update_drill_rod_constraints",
             176 => "component_drill_rod_constraint",
             177 => "remove_drill_rod_data",
             184 => "create_rope",
             185 => "sync_rope",
+            186 => "destroy_rope",
+            187 => "create_net",
+            188 => "sync_net",
+            191 => "create_sail",
+            192 => "sync_sail",
             194 => "generate_fish",
             _ => return None,
         })
@@ -689,6 +737,38 @@ impl Event {
                 w.u32(*body_b);
                 voxel_b.iter().for_each(|v| w.i32(*v));
                 w.f32(*length);
+            }
+            Event::DestroyRope { ends, destroy } => {
+                ends.iter().for_each(|c| c.write(w));
+                w.bool(*destroy);
+            }
+            Event::CreateNet { corners } => corners.iter().for_each(|c| c.write(w)),
+            Event::CreateSail { corners, color } => {
+                corners.iter().for_each(|c| c.write(w));
+                w.raw(color);
+            }
+            Event::SyncNet { corners, lengths } | Event::SyncSail { corners, lengths } => {
+                for (corner, length) in corners.iter().zip(lengths) {
+                    corner.write(w);
+                    w.f32(*length);
+                }
+            }
+            Event::UpdateTransponderLocator { voxel, vehicle_id, body_id } => {
+                voxel.iter().for_each(|v| w.i32(*v));
+                w.u32(*vehicle_id);
+                w.u32(*body_id);
+            }
+            Event::TransponderLocatorPulse { peer_id } => w.u16(*peer_id),
+            Event::UpdateTree { kind, cell, tree, value, flags } => {
+                w.u32(*kind);
+                cell.iter().for_each(|v| w.i32(*v));
+                w.u32(*tree);
+                w.u32(*value);
+                w.u16(*flags);
+            }
+            Event::SyncTreeVelocity { number, velocity } => {
+                w.u32(*number);
+                velocity.iter().for_each(|v| w.f32(*v));
             }
             Event::CreateConnection { vehicle_a, voxel_a, vehicle_b, voxel_b } => {
                 w.u32(*vehicle_a);
@@ -1045,6 +1125,37 @@ impl Event {
                 voxel_b: std::array::from_fn(|_| r.i32().unwrap_or(0)),
                 length: r.f32().unwrap_or(0.0),
             },
+            134 => Event::UpdateTransponderLocator {
+                voxel: std::array::from_fn(|_| r.i32().unwrap_or(0)),
+                vehicle_id: r.u32().unwrap_or(0),
+                body_id: r.u32().unwrap_or(0),
+            },
+            37 => Event::TransponderLocatorPulse { peer_id: r.u16().unwrap_or(0) },
+            63 => Event::UpdateTree {
+                kind: r.u32().unwrap_or(0),
+                cell: std::array::from_fn(|_| r.i32().unwrap_or(0)),
+                tree: r.u32().unwrap_or(0),
+                value: r.u32().unwrap_or(0),
+                flags: r.u16().unwrap_or(0),
+            },
+            173 => Event::SyncTreeVelocity { number: r.u32().unwrap_or(0), velocity: std::array::from_fn(|_| r.f32().unwrap_or(0.0)) },
+            186 => Event::DestroyRope {
+                ends: std::array::from_fn(|_| Corner::read(r).unwrap_or_default()),
+                destroy: r.bool().unwrap_or(false),
+            },
+            187 => Event::CreateNet { corners: Corner::four(r) },
+            191 => Event::CreateSail { corners: Corner::four(r), color: r.bytes().unwrap_or([0xFF; 4]) },
+            188 | 192 => {
+                let (mut corners, mut lengths) = ([Corner::default(); 4], [0.0; 4]);
+                for (corner, length) in corners.iter_mut().zip(&mut lengths) {
+                    (*corner, *length) = (Corner::read(r).unwrap_or_default(), r.f32().unwrap_or(0.0));
+                }
+                if type_id == 188 {
+                    Event::SyncNet { corners, lengths }
+                } else {
+                    Event::SyncSail { corners, lengths }
+                }
+            }
             194 => Event::GenerateFish {
                 peer_id: r.u16().unwrap_or(0),
                 vehicle_id: r.u32().unwrap_or(0),
@@ -1301,6 +1412,21 @@ mod tests {
             )),
             Event::SyncRope { vehicle_a: 135, body_a: 3386, voxel_a: [23, 2, 4], vehicle_b: 137, body_b: 3381, voxel_b: [17, 2, 6], length: 1.5 },
         );
+        // Not recorded: the words in the order of the serializers.
+        let corner = |k: u32| Corner { vehicle: 135, body: k, voxel: [k as i32, 2, -1] };
+        let corners = [corner(1), corner(2), corner(3), corner(4)];
+        let one = |k: u32| format!("87000000{k:02x}000000{k:02x}00000002000000ffffffff");
+        let four: String = (1..=4).map(one).collect();
+        let four_and_lengths: String = (1..=4).map(|k| one(k) + "0000c03f").collect();
+        check(186, &hex(&(one(1) + &one(2) + "01")), Event::DestroyRope { ends: [corner(1), corner(2)], destroy: true });
+        check(187, &hex(&four), Event::CreateNet { corners });
+        check(188, &hex(&four_and_lengths), Event::SyncNet { corners, lengths: [1.5; 4] });
+        check(191, &hex(&(four.clone() + "a04000ff")), Event::CreateSail { corners, color: [0xA0, 0x40, 0, 0xFF] });
+        check(192, &hex(&four_and_lengths), Event::SyncSail { corners, lengths: [1.5; 4] });
+        check(134, &hex("fdffffff02000000040000008700000003000000"), Event::UpdateTransponderLocator { voxel: [-3, 2, 4], vehicle_id: 135, body_id: 3 });
+        check(37, &hex("0200"), Event::TransponderLocatorPulse { peer_id: 2 });
+        check(63, &hex("00000000daffffff0400000007000000020000000000"), Event::UpdateTree { kind: 0, cell: [-38, 4], tree: 7, value: 2, flags: 0 });
+        check(173, &hex("020000000000803f00000000000000bf"), Event::SyncTreeVelocity { number: 2, velocity: [1.0, 0.0, -0.5] });
         // A vehicle nothing has happened to, as recorded: one run of 446
         // unchanged bytes. First in answer to get_vehicle_state, later as
         // the periodic update.
@@ -1607,7 +1733,7 @@ mod tests {
         let decodable: Vec<u32> =
             (0..256).filter(|t| Event::decode_body(*t, &mut Reader::new(&[])).is_some()).collect();
         assert_eq!(named, decodable);
-        assert_eq!(named.len(), 74);
+        assert_eq!(named.len(), 83);
         for t in named {
             let event = Event::decode_body(t, &mut Reader::new(&[])).unwrap();
             assert_eq!(event.type_id(), t);

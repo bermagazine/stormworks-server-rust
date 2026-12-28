@@ -49,6 +49,17 @@ impl Sessions {
                 }
                 false
             }
+            // on_use_inventory_equipment: event 40 for the others, whose
+            // apply puts the item as its user has it now, switched on or
+            // off, into the slot (`sub_14063BB90` -> `sub_14049CF90`).
+            81 => {
+                if let (Some(slot), Some(item)) = (word(body, 0), body.get(4..).and_then(ch::read_item)) {
+                    if let Some(character) = self.own_character(index) {
+                        ch::set_slot(character, slot, item);
+                    }
+                }
+                false
+            }
             // set_active_inventory_slot: event 39 for the others.
             80 => {
                 if let (Some(slot), Some(character)) = (word(body, 0), self.own_character(index)) {
@@ -247,6 +258,9 @@ impl Sessions {
         let Some(character) = self.own_character(index) else { return };
         ch::kill(character);
         let object_id = character.id as u32;
+        // The dead hold nothing and leave their seat (event 100's apply,
+        // v1.15.33 `sub_14064D070`).
+        self.let_go_of_all(object_id);
         // Event 100 on the host's own copy too (`sub_1405F8100`): its
         // character falls as a ragdoll.
         if let Some(physics) = self.physics.as_mut() {
@@ -490,6 +504,18 @@ mod tests {
         let (bob, _) = as_carol_sees_it(&mut s, &cfg, 3134);
         let Body::Character { character, .. } = bob.body else { panic!() };
         assert_eq!((character.inventory.items[3], character.inventory.active_item_index), (pistol, 4));
+    }
+
+    /// Switching an item on in the hand (request 81) reaches the server's
+    /// own copy, which runs the transponder locator.
+    #[test]
+    fn an_item_switched_on_is_on_here_too() {
+        let (mut s, cfg) = two_in_the_world();
+        let locator = Item { item: 20, oxygen: 100.0, ..Item::EMPTY };
+        tick(&mut s, &cfg, 2, 43, &[other(2, 76, sync_item_slot(3134, 4, locator))]);
+        let on = Item { is_active: true, ..locator };
+        tick(&mut s, &cfg, 2, 43, &[other(2, 81, [&4u32.to_le_bytes()[..], &item_bytes(on), &[0; 12]].concat())]);
+        assert_eq!(ch::slot(s.peer(2).unwrap().character().unwrap(), 4), Some(on));
     }
 
     #[test]

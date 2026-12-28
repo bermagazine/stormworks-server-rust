@@ -32,9 +32,13 @@
 //!   waking).
 //!
 //! The cloth's mesh (`+384`), its normals and the event that draws it are
-//! the client's and not made here; nor are events 191 / 192 sent.
+//! the client's and not made here. The clients have the sail from event 191
+//! `create_sail` and its sides' lengths from 192 `sync_sail`
+//! ([`super::told`]).
 
 use sw_core::space::{RopeId, Space, Wake};
+use sw_proto::ropes::SailRecord;
+use sw_proto::Event;
 
 use super::{logic_of, End};
 use crate::vehicle::Vehicle;
@@ -89,8 +93,13 @@ pub(super) struct Corner {
 /// A sail (the original's 0x1498-byte record).
 #[derive(Debug, Clone, PartialEq)]
 struct Sail {
-    group: u32,
     corners: [Corner; 4],
+    /// The corners as the clients were told them, and its colour
+    /// (`+5248`).
+    told: [sw_proto::ropes::Corner; 4],
+    colour: [u8; 4],
+    /// Its sides are to be as long as its corners are apart (`+320`).
+    fresh: bool,
     /// The corners' anchors once made (`+104` .. `+272`).
     ends: Option<[End; 4]>,
     ropes: [Option<RopeId>; 4],
@@ -121,51 +130,82 @@ impl Sails {
         link(&mut self.graphs, group, a, b);
     }
 
-    /// The rings of four of every graph that changed, as sails
+    /// The new rings of four of every graph that changed
     /// (`sub_140460E20` with `sub_14042C6A0`): from each node in turn.
-    pub(super) fn gather(&mut self) {
-        let mut taken: Vec<(u32, [Corner; 4])> = self.sails.iter().map(|s| (s.group, s.corners)).collect();
-        for (group, corners) in rings(&mut self.graphs, &mut taken) {
-            self.sails.push(Sail {
-                group,
-                corners,
-                ends: None,
-                ropes: [None; 4],
-                lengths: [0.0; 4],
-                lift: [0.0; 3],
-                wind: [0.0; 3],
-                normal: [0.0; 3],
-                area: 0.0,
-                fill: 0.0,
-                velocity: [0.0; 3],
-                grid: vec![[0.0; 3]; GRID * GRID],
-            });
-        }
+    pub(super) fn gather(&mut self) -> Vec<[Corner; 4]> {
+        gather(&mut self.graphs, self.sails.iter().map(|s| s.corners))
+    }
+
+    /// A sail's record, not made yet, and event 191 `create_sail`
+    /// (v1.15.33 `sub_1404B4E10`).
+    pub(super) fn record(&mut self, corners: [Corner; 4], told: [sw_proto::ropes::Corner; 4], colour: [u8; 4]) -> Event {
+        self.sails.push(Sail {
+            corners,
+            told,
+            colour,
+            fresh: true,
+            ends: None,
+            ropes: [None; 4],
+            lengths: [0.0; 4],
+            lift: [0.0; 3],
+            wind: [0.0; 3],
+            normal: [0.0; 3],
+            area: 0.0,
+            fill: 0.0,
+            velocity: [0.0; 3],
+            grid: vec![[0.0; 3]; GRID * GRID],
+        });
+        Event::CreateSail { corners: told, color: colour }
+    }
+
+    /// Event 192 `sync_sail` for each made sail with a corner on the
+    /// vehicle.
+    pub(super) fn sync(&self, vehicle: u32) -> impl Iterator<Item = Event> + '_ {
+        let made = self.sails.iter().filter(move |s| s.ends.is_some() && s.corners.iter().any(|c| c.vehicle == vehicle));
+        made.map(|s| Event::SyncSail { corners: s.told, lengths: s.lengths })
+    }
+
+    /// The records for who joins, the made ones second.
+    pub(super) fn records(&self) -> [Vec<SailRecord>; 2] {
+        [false, true].map(|made| {
+            let of = self.sails.iter().filter(|s| s.ends.is_some() == made);
+            of.map(|s| SailRecord { corners: s.told, lengths: s.lengths, color: s.colour, set_length: s.fresh }).collect()
+        })
     }
 
     /// The sails whose corners are all in the world now get their ropes
     /// (`sub_14042CF50` -> `sub_140433040`, `sub_14042B030`). `find` gives
     /// a corner's end by its vehicle and rope node's cell.
-    pub(super) fn make(&mut self, space: &mut Space, find: impl Fn(u32, [i32; 3]) -> Option<End>) {
+    pub(super) fn make(&mut self, space: &mut Space, find: impl Fn(u32, [i32; 3]) -> Option<End>, fresh: Option<u32>) {
         for s in self.sails.iter_mut().filter(|s| s.ends.is_none()) {
-            if let Some((ends, ropes, lengths)) = corner_ropes(space, &s.corners, &find, None) {
-                (s.ends, s.ropes, s.lengths) = (Some(ends), ropes, lengths);
+            s.fresh |= s.corners.iter().any(|c| Some(c.vehicle) == fresh);
+            let kept = (!s.fresh).then_some(s.lengths);
+            if let Some((ends, ropes, lengths)) = corner_ropes(space, &s.corners, &find, None, kept) {
+                (s.ends, s.ropes, s.lengths, s.fresh) = (Some(ends), ropes, lengths, false);
             }
         }
     }
 
-    /// A vehicle left: the sails with a corner on it go.
+    /// How many corners of made sails are on a body.
+    pub(super) fn corners_on(&self, piece: sw_core::space::BodyId) -> usize {
+        self.sails.iter().filter_map(|s| s.ends.as_ref()).flatten().filter(|e| e.piece == piece).count()
+    }
+
+    /// A vehicle left: the ropes of the sails with a corner on it go, and
+    /// the sails wait for it.
     pub(super) fn remove(&mut self, vehicle: u32, space: &mut Space) {
-        self.sails.retain(|s| {
-            let gone = s.corners.iter().any(|c| c.vehicle == vehicle);
-            if gone {
-                for r in s.ropes.iter().flatten() {
-                    space.remove_soft_rope(*r);
-                }
+        for s in self.sails.iter_mut().filter(|s| s.ends.is_some() && s.corners.iter().any(|c| c.vehicle == vehicle)) {
+            for r in s.ropes.iter_mut().filter_map(Option::take) {
+                space.remove_soft_rope(r);
             }
-            !gone
-        });
+            s.ends = None;
+        }
         forget(&mut self.graphs, vehicle);
+    }
+
+    /// The vehicle is gone for good.
+    pub(super) fn forget(&mut self, vehicle: u32) {
+        self.sails.retain(|s| s.corners.iter().all(|c| c.vehicle != vehicle));
     }
 
     /// The sails' tick (`sub_14043E880`).
@@ -365,7 +405,7 @@ pub(super) fn link(graphs: &mut Vec<Graph>, group: u32, a: (u32, u32, [i32; 3]),
 /// turn (`sub_140460E20`: `sub_14042C350` for nets, `sub_14042C6A0` for
 /// sails - the same search, each over its own records); each one found is
 /// taken at once, so that the next start passes over it.
-pub(super) fn rings(graphs: &mut [Graph], taken: &mut Vec<(u32, [Corner; 4])>) -> Vec<(u32, [Corner; 4])> {
+pub(super) fn rings(graphs: &mut [Graph], taken: &mut Vec<[Corner; 4]>) -> Vec<[Corner; 4]> {
     let mut out = Vec::new();
     for g in graphs.iter_mut().filter(|g| g.dirty) {
         g.dirty = false;
@@ -376,12 +416,21 @@ pub(super) fn rings(graphs: &mut [Graph], taken: &mut Vec<(u32, [Corner; 4])>) -
                     let n = &g.nodes[path[k]];
                     Corner { vehicle: n.vehicle, hook: n.hook, cell: n.cell }
                 });
-                taken.push((g.group, corners));
-                out.push((g.group, corners));
+                taken.push(corners);
+                out.push(corners);
             }
         }
     }
     out
+}
+
+/// The new rings of the graphs, those of the records `have` passed over.
+pub(super) fn gather(graphs: &mut [Graph], have: impl Iterator<Item = [Corner; 4]>) -> Vec<[Corner; 4]> {
+    if graphs.iter().all(|g| !g.dirty) {
+        return Vec::new();
+    }
+    let mut taken: Vec<[Corner; 4]> = have.collect();
+    rings(graphs, &mut taken)
 }
 
 /// The graphs with a node on a vehicle that left are forgotten.
@@ -403,16 +452,14 @@ pub(super) type CornerRopes = ([End; 4], [Option<RopeId>; 4], [f32; 4]);
 /// being fresh), corner `k` to `k + 1` (`sub_14042B030` / `sub_140429D90`:
 /// a soft body of resolution 8 and 20 kg each, its first and last nodes
 /// held to the corners); a net's ropes are given the damping `damping`
-/// (`sub_1400F7E90`), a sail's keep what they are made with.
-pub(super) fn corner_ropes(space: &mut Space, corners: &[Corner; 4], find: &impl Fn(u32, [i32; 3]) -> Option<End>, damping: Option<f64>) -> Option<CornerRopes> {
+/// (`sub_1400F7E90`), a sail's keep what they are made with. A record that
+/// was made before has its sides `kept`.
+pub(super) fn corner_ropes(space: &mut Space, corners: &[Corner; 4], find: &impl Fn(u32, [i32; 3]) -> Option<End>, damping: Option<f64>, kept: Option<[f32; 4]>) -> Option<CornerRopes> {
     let ends: Vec<End> = corners.iter().filter_map(|c| find(c.vehicle, c.cell)).collect();
     let ends = <[End; 4]>::try_from(ends).ok()?;
     let points: Vec<[f64; 3]> = ends.iter().filter_map(|e| space.world_point(e.piece, e.local)).collect();
     let points = <[[f64; 3]; 4]>::try_from(points).ok()?;
-    let mut lengths = [0.0f32; 4];
-    for k in 0..4 {
-        lengths[k] = (super::distance(points[k], points[(k + 1) % 4]) as f32) + SLACK;
-    }
+    let lengths = kept.unwrap_or_else(|| std::array::from_fn(|k| (super::distance(points[k], points[(k + 1) % 4]) as f32) + SLACK));
     let mut ropes = [None; 4];
     for k in 0..4 {
         let (a, b) = (ends[k], ends[(k + 1) % 4]);
@@ -427,7 +474,7 @@ pub(super) fn corner_ropes(space: &mut Space, corners: &[Corner; 4], find: &impl
 /// A ring of four from `at` (`sub_14042C6A0`, `sub_14042C350`): depth
 /// first; at four, the last must reach the first, and a ring every corner
 /// of which a record already has is passed over.
-fn ring(g: &Graph, at: usize, path: &mut Vec<usize>, taken: &[(u32, [Corner; 4])]) -> bool {
+fn ring(g: &Graph, at: usize, path: &mut Vec<usize>, taken: &[[Corner; 4]]) -> bool {
     path.push(at);
     let last = *path.last().expect("pushed");
     if path.len() < 4 {
@@ -444,7 +491,7 @@ fn ring(g: &Graph, at: usize, path: &mut Vec<usize>, taken: &[(u32, [Corner; 4])
         return false;
     }
     let same = |c: &Corner, n: &Node| c.vehicle == n.vehicle && c.hook == n.hook && c.cell == n.cell;
-    let is_taken = taken.iter().filter(|t| t.0 == g.group).any(|t| t.1.iter().all(|c| path.iter().any(|&p| same(c, &g.nodes[p]))));
+    let is_taken = taken.iter().any(|t| t.iter().all(|c| path.iter().any(|&p| same(c, &g.nodes[p]))));
     if is_taken {
         path.pop();
         return false;

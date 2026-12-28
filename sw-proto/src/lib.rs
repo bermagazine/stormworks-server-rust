@@ -16,6 +16,7 @@ pub mod pack;
 pub mod packet;
 pub mod pool;
 pub mod request;
+pub mod ropes;
 pub mod world;
 
 pub use buffer::{EncodeError, Reader, Writer};

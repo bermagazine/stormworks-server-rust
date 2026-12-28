@@ -1804,6 +1804,12 @@ impl Host for Game<'_> {
             // vehicle was, for `onVehicleTeleport(vehicle_id, peer_id, x,
             // y, z)` (`sub_1404DBA40`); a script's call has peer -1.
             self.s.addon_event("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(old[0]), Arg::Num(old[1]), Arg::Num(old[2])]);
+            // Its ropes to vehicles of other spawns go (`sub_1405FCC70` of
+            // v1.15.33, event 186), and those between its spawn's other
+            // vehicles; its own within the spawn stay: here the vehicle is
+            // moved without leaving the players' worlds.
+            let group = self.s.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
+            self.s.part_ropes(&group, &[vehicle_id], false);
             self.set_vehicle_transform(vehicle_id, m);
         }
         Some(m)
@@ -1991,6 +1997,10 @@ impl Host for Game<'_> {
         }
         let Some(object) = self.s.loose.iter_mut().find(|o| o.id as u32 == object_id) else { return self.object(object_id).is_some() };
         object.transform[12..15].copy_from_slice(&at);
+        // The host's own peer applies the event too: its body goes there.
+        if let Some(physics) = self.s.physics.as_mut() {
+            physics.place_movable(object_id, at);
+        }
         // A simulating object (`obj+0 == 4`, every one here) is told as
         // event 86 `teleport_dynamic_object` to the peers that are not
         // the host's: u32 id, the place, a false byte.
@@ -2045,8 +2055,9 @@ impl Host for Game<'_> {
         // as spawned, where it was. The original takes the place from its
         // first body less that body's centre-of-mass offset turned with it
         // (`body+1824`), which is where this server keeps a vehicle's
-        // place already. UNVERIFIED here: the ropes of its group are not
-        // destroyed (event 186); one not loaded keeps its state file.
+        // place already. Its ropes to vehicles of other spawns go (event
+        // 186), those within its spawn wait for it. UNVERIFIED here: one
+        // not loaded keeps its state file.
         let Some(world) = self.s.world.as_mut() else { return false };
         let loaded = world.spawned().iter().any(|v| v.id == vehicle_id);
         let Some(vehicle) = world.record_mut(vehicle_id) else { return false };
@@ -2059,6 +2070,8 @@ impl Host for Game<'_> {
             vehicle.streamed.fresh = true;
             self.s.empty_seats(vehicle_id);
         }
+        let group = self.s.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
+        self.s.part_ropes(&group, &[vehicle_id], true);
         self.s.addon_event("onVehicleTeleport", vec![Arg::Int(i64::from(vehicle_id)), Arg::Int(-1), Arg::Num(x), Arg::Num(y), Arg::Num(z)]);
         true
     }
@@ -2110,10 +2123,19 @@ impl Host for Game<'_> {
     }
 
     fn set_vehicle_transponder(&mut self, vehicle_id: u32, on: bool) -> bool {
-        // UNVERIFIED: the record is registered with the transponder
-        // manager (`sub_1402228A0`); locators here do not hear it.
-        let Some(vehicle) = self.s.world.as_mut().and_then(|w| w.record_mut(vehicle_id)) else { return false };
-        vehicle.record.transponder = Some(on);
+        // `sub_1405FFF10` (v1.15.33): the first call for a vehicle gives
+        // it a transponder where it is, which sends whatever `on` is (no
+        // locator reads the flag) until the vehicle is loaded; a later
+        // call only sets the flag. Not here: the one tick a loaded
+        // vehicle's is heard before the main loop drops it.
+        let Some(world) = self.s.world.as_mut() else { return false };
+        let loaded = world.spawned().iter().any(|v| v.id == vehicle_id);
+        let Some(vehicle) = world.record_mut(vehicle_id) else { return false };
+        let first = vehicle.record.transponder.replace(on).is_none();
+        let at = vehicle.transform.pos;
+        if let (true, false, Some(physics)) = (first, loaded, self.s.physics.as_mut()) {
+            physics.board_mut().put_beacon(vehicle_id, at);
+        }
         true
     }
 

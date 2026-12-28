@@ -213,6 +213,9 @@ impl Physics {
         let mut guard = STUCK.lock().unwrap_or_else(|e| e.into_inner());
         let stuck = guard.get_or_insert_with(Default::default);
         for (pair, c) in self.space.hard_contacts().into_iter().enumerate() {
+            if self.felled_a_tree(pair) {
+                continue;
+            }
             let pieces = c.bodies.map(|id| id.and_then(|id| self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)));
             if let [Some((a, pa)), Some((b, pb))] = pieces {
                 if a == b && self.bodies[a].links.iter().any(|l| *l == [pa, pb] || *l == [pb, pa]) {
@@ -276,7 +279,10 @@ impl Physics {
         }
         let contacts = self.space.hard_contacts();
         let mut out = Vec::new();
-        for contact in contacts {
+        for (pair, contact) in contacts.into_iter().enumerate() {
+            if self.felled_a_tree(pair) {
+                continue;
+            }
             // The source callback runs after the common >500 N s / >5 m/s
             // gate. Its blade amount uses a separate, direct 0.01*J scale.
             if collision_amounts(contact.impulse, contact.inverse_mass).is_none() {

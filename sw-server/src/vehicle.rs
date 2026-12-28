@@ -1861,6 +1861,10 @@ impl Vehicle {
             };
             told.push((Vec::new(), event));
         }
+        for (body, voxel) in logic.take_locator_pulses() {
+            let body_id = self.definition.body_ids.get(body as usize).copied().unwrap_or(body);
+            told.push((Vec::new(), Event::UpdateTransponderLocator { voxel, vehicle_id: self.id, body_id }));
+        }
         told
     }
 

@@ -272,6 +272,9 @@ pub struct Hook {
     pub net_input: bool,
     pub net_depth: f32,
     pub sail_input: bool,
+    /// A sail hook's base colour (`comp+96`): the sail's, when it is the
+    /// sail's first corner.
+    pub sail_colour: [u8; 4],
     /// The rope's tick set it reeling (`+2704`): it draws then.
     pub reeling: bool,
     /// The body of the vehicle's document it is on, and its place there.
@@ -321,6 +324,7 @@ impl Hook {
             net_input: false,
             net_depth: 0.0,
             sail_input: false,
+            sail_colour: [0xFF; 4],
             reeling: false,
             body: 0,
             component: 0,

@@ -48,6 +48,7 @@ pub const RAW_EVENTS: &[(u32, usize)] = &[
     // Built by hand (`sw_proto::damage`, `crate::addon`), not by `Event`:
     (52, 4),   // vehicle contact: kind, vehicle
     (53, 0),   // vehicle damage
+    (51, 0),   // handle_force
     (157, 63), // projectile impact: the vehicle it hit
     (165, 0),  // vehicle_weapon_detonate
     (28, 2),   // set_vehicle_tank_level (0xFFFF, vehicle, ...)
@@ -214,6 +215,11 @@ fn ids(event: &mut Event) -> Vec<&mut u32> {
         Event::CreateConnection { vehicle_a, vehicle_b, .. }
         | Event::CreateRope { vehicle_a, vehicle_b, .. }
         | Event::SyncRope { vehicle_a, vehicle_b, .. } => vec![vehicle_a, vehicle_b],
+        Event::UpdateTransponderLocator { vehicle_id, .. } => vec![vehicle_id],
+        Event::DestroyRope { ends, .. } => ends.iter_mut().map(|c| &mut c.vehicle).collect(),
+        Event::CreateNet { corners } | Event::CreateSail { corners, .. } | Event::SyncNet { corners, .. } | Event::SyncSail { corners, .. } => {
+            corners.iter_mut().map(|c| &mut c.vehicle).collect()
+        }
         Event::SetPeerTransform { parent_ids, .. } if parent_ids[0] != 0 => vec![&mut parent_ids[0]],
         _ => Vec::new(),
     }

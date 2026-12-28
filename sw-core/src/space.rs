@@ -50,10 +50,14 @@ pub use backend::{backend, joined_collide, set_backend, with_backend, with_bulle
 mod bullet;
 #[cfg(feature = "bullet")]
 use bullet::{mesh_made, Made, MeshMade, Side};
+#[cfg(feature = "bullet")]
+pub use bullet::TreeBody;
 #[cfg(not(feature = "bullet"))]
 mod no_bullet;
 #[cfg(not(feature = "bullet"))]
 use no_bullet::{mesh_made, Made, MeshMade, Side};
+#[cfg(not(feature = "bullet"))]
+pub use no_bullet::TreeBody;
 mod ground_made;
 pub use ground_made::GroundMade;
 
@@ -810,6 +814,8 @@ pub struct HardContact {
     pub local: [[f64; 3]; 2],
     /// Each side's inverse mass: 0 for what does not move.
     pub inverse_mass: [f64; 2],
+    /// The number of each side that is a standing tree ([`Space::add_tree`]).
+    pub trees: [Option<u32>; 2],
 }
 
 /// A body's place and motion about its centre of mass.

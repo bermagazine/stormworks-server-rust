@@ -369,10 +369,24 @@ impl Sessions {
         }
         let mut pushes = Vec::new();
         self.blasts.step(&bodies, &mut self.projectiles, &mut pushes);
+        self.shells_among_trees();
         if let Some(physics) = self.physics.as_mut() {
             for p in pushes {
                 physics.shake(p.key, p.force);
             }
+        }
+    }
+
+    /// The explosions' shells on the trees, while below 20 m a magnitude
+    /// (`sub_1404F2320` -> `sub_1404BD3B0`).
+    fn shells_among_trees(&mut self) {
+        let Some(physics) = self.physics.as_mut() else { return };
+        let mut fell = Vec::new();
+        for b in self.blasts.list.iter().filter(|b| b.magnitude * 20.0 > b.radius) {
+            fell.extend(physics.blast_trees(b.position, b.radius, b.magnitude));
+        }
+        for item in fell.iter().filter_map(|event| event.to_item().ok()) {
+            self.tell_everyone_item(&item);
         }
     }
 

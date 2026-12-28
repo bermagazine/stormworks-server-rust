@@ -275,6 +275,9 @@ const WORLD_EXT_V5_MAGIC: u32 = 0x5357_4635; // "SWF5", as SWF4 with the addons'
 /// research (122), active research (125), component inventory (128), and
 /// custom menu settings (135).
 pub const KEPT_EVENTS: [u32; 11] = [65, 87, 88, 89, 90, 93, 98, 122, 125, 128, 135];
+/// And event 62, which trees are down: only once any is
+/// (`Sessions::world_to_keep`; the original's `tree_state.bin`).
+const TREE_STATE_EVENT: u32 = 62;
 const MENU_EVENT: u32 = 135;
 /// The event of the oil on the sea (half a megabyte): kept only when a
 /// world has or had some.
@@ -724,7 +727,7 @@ impl WorldSave {
         // One that is done by now is not begun again.
         world.set_research(self.events.iter().find(|e| e.type_id == 125).cloned());
         for event in &self.events {
-            if !KEPT_EVENTS.contains(&event.type_id) && event.type_id != OIL_SPILL_EVENT || event.type_id == 125 {
+            if !KEPT_EVENTS.contains(&event.type_id) && ![OIL_SPILL_EVENT, TREE_STATE_EVENT].contains(&event.type_id) || event.type_id == 125 {
                 continue;
             }
             if event.type_id == MENU_EVENT && self.config_menu.as_deref() != menu_now {

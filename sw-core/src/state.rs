@@ -269,6 +269,9 @@ pub struct Layout {
     /// Class-16 type-53 temperature probes linked to a closed air volume
     /// by sub_1402D5EC0: body, component, global compartment index.
     pub temperature_probes: Vec<(u32, u32, u32)>,
+    /// The base colour of each sail hook (class 48, subtype 10): body,
+    /// component, `comp+96`.
+    pub sail_colours: Vec<(u32, u32, [u8; 4])>,
     /// The door objects of custom frames (class 30), body after body,
     /// with the panels of other bodies matched to them
     /// (`crate::custom_door`).
@@ -544,6 +547,9 @@ impl Layout {
                 let extra = &extras[body.first + index];
                 let (at, first) = (layout.block.len(), layout.fields.len());
                 let class = kind.class;
+                if class == crate::logic::hook::CLASS_ROPE_HOOK && kind.logic_gate_subtype == crate::logic::hook::subtypes::SAIL {
+                    layout.sail_colours.push((body_index as u32, index as u32, extra.colour));
+                }
                 // What a microprocessor is made of; none comes this far
                 // without.
                 let chip = if class == CLASS_MICROPROCESSOR { extra.chip.map(|chip| &plan.chips[chip]) } else { None };

@@ -33,7 +33,10 @@
 //!   length of its two ropes by their anchors' pull (`sub_1404376F0`), and
 //!   the hooks' number outputs are the length.
 //! * a vehicle leaves (`sub_14042F3B0`): its ropes to other vehicles go,
-//!   their far hooks let go; its own go with it.
+//!   their far hooks let go; its own go with it. When it is only unloaded
+//!   (`sub_14042E370`, v1.15.33 `sub_140482090`) a rope between two hooks
+//!   goes back to the pending records with its length, a character's is
+//!   gone; the nets and sails go back too.
 //!
 //! What step C of a hook hands its partner on the same vehicle is put
 //! there by the vehicle's own tick; across two vehicles it is handed here,
@@ -56,8 +59,8 @@
 //! rope a character's state brings back (`sub_1404301F0`, same caller),
 //! the ropes' drawn meshes (`sub_1404361A0`), the belts' and chutes' curves
 //! (`sub_14043AAD0`, `+1256` of a chute), the coal networks a chute's rope
-//! joins (`sub_1403D94E0`: not checked against `sw_core::steam`), event
-//! 187 `destroy_rope`, and the nets' and sails' 188 / 189 / 192 / 193.
+//! joins (`sub_1403D94E0`: not checked against `sw_core::steam`), and what a
+//! net catches (events 189 `net_capture`, 190 `net_release`).
 //! Event 185 `sync_rope` (both ends and the length) is told of each rope
 //! of a vehicle whenever the event-46 scheduler picked it (its `ctx+168`
 //! notification, `c_scene_ropes` slot 5 `sub_14042EC20`,
@@ -67,18 +70,22 @@
 //! otherwise) when its second end's vehicle comes in
 //! ([`Ropes::take_told`]). Only for ends something can hang from (the
 //! original also for a link whose ends are other components, a record
-//! that never becomes a rope).
+//! that never becomes a rope). The nets' and sails' events (187, 188, 191,
+//! 192) go the same way, and who joins gets every record there is
+//! ([`told`]).
 
 mod held;
 mod nets;
 mod sails;
 mod scripted;
+mod told;
 
 pub(crate) use held::UseHook;
 
 use sw_core::hash::HashSet;
 use sw_core::logic::hook::{self, Partner};
 use sw_core::space::{BodyId, RopeId, Space, Wake};
+use sw_proto::ropes::Corner;
 use sw_proto::Event;
 
 use super::Body;
@@ -109,6 +116,8 @@ pub const REEL_DEAD: f32 = 0.1;
 /// A free rope's length follows its span plus slack by this share a tick
 /// (`+136 += 0.6 (min(span + +132, 40) - +136)`).
 pub const FREE_FOLLOW: f32 = 0.600_000_02;
+/// `+132`, as every record is made (v1.15.33 `sub_140494C40`).
+pub const FREE_SLACK: f32 = 0.349_999_99;
 /// A pulley (`sub_1404376F0`): the two anchors' pull told apart at most
 /// by 100, turned into slip by 0.001, the slip carried over times 0.96 and
 /// held to 0.5 a tick; no rope is let shorter than 0.1.
@@ -157,6 +166,11 @@ struct End {
 }
 
 impl End {
+    /// What events name it by.
+    fn corner(&self) -> Corner {
+        Corner { vehicle: self.vehicle, body: self.body_id, voxel: self.node }
+    }
+
     fn hook(&self) -> Option<(u32, bool)> {
         match self.holder {
             Holder::Hook { hook, second, .. } => Some((hook, second)),
@@ -195,10 +209,8 @@ struct Rope {
     pulley: bool,
     hose: bool,
     cable: bool,
-    /// `+124`: a free rope, whose length follows its span (`+132` the
-    /// slack added).
+    /// `+124`: a free rope, whose length follows its span.
     free: bool,
-    slack: f32,
     /// `+136`.
     length: f32,
     /// The soft body's mass (`rope_obj+64`).
@@ -221,6 +233,32 @@ struct Pending {
     cells: [[i32; 3]; 2],
 }
 
+impl Rope {
+    /// Its ends as events name them; a character is no vehicle's node: its
+    /// end is left as the constructor has it (v1.15.33 `sub_140483930`).
+    fn corners(&self) -> [Corner; 2] {
+        self.ends.map(|e| if matches!(e.holder, Holder::Character { .. }) { Corner::default() } else { e.corner() })
+    }
+}
+
+/// A rope record whose ends are not both in the world (`+32`): of a spawn's
+/// link, of an addon ([`scripted`]), or a rope whose vehicle was unloaded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Waiting {
+    ends: [Corner; 2],
+    kind: u32,
+    /// `+125..+128`: a winch, pulley, hose pulley or cable pulley at an end.
+    flags: [bool; 4],
+    free: bool,
+    /// `+136`, and `+320`: it is to be as long as its ends are apart.
+    length: f32,
+    as_apart: bool,
+    variant: u32,
+    /// Parted while its vehicles stay ([`Ropes::part`]): not made before one
+    /// of them comes into the world again.
+    away: bool,
+}
+
 /// Something of a vehicle in the world a rope can hang from, by the cell
 /// of one of its rope nodes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,6 +273,8 @@ struct Known {
     vehicle: u32,
     group: u32,
     anchors: Vec<Anchor>,
+    /// The colour of each of its sail hooks.
+    sail_colours: Vec<(u32, [u8; 4])>,
 }
 
 /// The ropes of the world.
@@ -243,17 +283,22 @@ pub(super) struct Ropes {
     ropes: Vec<Rope>,
     /// Links whose second end was not found yet.
     pending: Vec<Pending>,
-    /// Pending links of two vehicles whose ropes are made at the next tick
-    /// (the far hook's logic is not at hand when a vehicle comes in).
-    due: Vec<(Pending, End, End)>,
+    /// The ropes that wait for their vehicles.
+    waiting: Vec<Waiting>,
+    /// A vehicle came in: the waiting ropes to other vehicles are looked at
+    /// in the next tick (the far hook's logic is not at hand before).
+    due: bool,
     known: Vec<Known>,
-    /// Ropes addons asked for whose vehicles are not both in the world
-    /// ([`scripted`]), and whether one came in since they were looked at.
-    scripted: Vec<scripted::Scripted>,
-    came: bool,
     /// Hooks whose rope went with a vehicle that left: their partner and
     /// output are cleared at the next tick (`sub_1402C7010`).
     orphans: Vec<(u32, u32, bool)>,
+    /// Ropes that wait since another vehicle of their spawn was put
+    /// elsewhere ([`Ropes::part`]): the players are told of those still
+    /// waiting at the next tick.
+    parted: Vec<[Corner; 2]>,
+    /// The vehicles put elsewhere since the last tick: the original's come
+    /// into the world again only after all of that.
+    put: Vec<u32>,
     /// Event 184 for each rope record a spawn's link made, to every player
     /// in the game (`sub_140460E20`): taken by [`Ropes::take_told`].
     told: Vec<Event>,
@@ -261,6 +306,9 @@ pub(super) struct Ropes {
     /// vehicle that comes back into the world (`sub_14042E370` put its
     /// ropes back to pending) is not told of them again.
     told_of: HashSet<[(u32, [i32; 3]); 2]>,
+    /// The vehicles whose links became records at the spawn
+    /// ([`Ropes::tell_spawn`]): they are not looked at again.
+    spawned: HashSet<u32>,
     /// The nets ([`nets`]) and the sails ([`sails`]).
     nets: nets::Nets,
     sails: sails::Sails,
@@ -430,22 +478,28 @@ impl Ropes {
     /// A vehicle came into the world (`sub_14042CF50`): what its ropes can
     /// hang from is noted, its links are looked at, and the ropes whose
     /// two ends are now both in the world are made - at once those on it
-    /// alone, at the next tick those to another vehicle.
-    pub(super) fn add(&mut self, vehicle: &mut Vehicle, body: &Body, space: &mut Space) {
+    /// alone, at the next tick those to another vehicle. With `fresh` (its
+    /// first load, `is_first_spawn`) they are as long as their ends are
+    /// apart, else as long as they were.
+    pub(super) fn add(&mut self, vehicle: &mut Vehicle, body: &Body, fresh: bool, space: &mut Space) {
         let anchors = anchors_of(vehicle, body);
         self.known.retain(|k| k.vehicle != vehicle.id);
-        self.known.push(Known { vehicle: vehicle.id, group: vehicle.group_id, anchors });
-        self.came = true;
-        for cells in vehicle.definition.rope_links.clone() {
-            self.pending.push(Pending { vehicle: vehicle.id, group: vehicle.group_id, cells });
+        let hooks = vehicle.logic.iter().flat_map(|l| l.hooks().iter().enumerate());
+        let sail_colours = hooks.filter(|(_, h)| h.subtype == hook::subtypes::SAIL).map(|(i, h)| (i as u32, h.sail_colour)).collect();
+        self.known.push(Known { vehicle: vehicle.id, group: vehicle.group_id, anchors, sail_colours });
+        if !self.spawned.contains(&vehicle.id) {
+            for cells in vehicle.definition.rope_links.clone() {
+                self.pending.push(Pending { vehicle: vehicle.id, group: vehicle.group_id, cells });
+            }
         }
-        self.resolve(Some(vehicle), space);
-        self.sails_settle(space);
+        self.resolve();
+        self.pair(vehicle, fresh, space);
+        self.sails_settle(fresh.then_some(vehicle.id), space);
     }
 
-    /// The pending links whose ends are found: those on `here` alone are
-    /// made into ropes now, the others queued for the tick.
-    fn resolve(&mut self, mut here: Option<&mut Vehicle>, space: &mut Space) {
+    /// The pending links whose ends are found become records: a rope that
+    /// waits, a side of a net or a sail.
+    fn resolve(&mut self) {
         let mut i = 0;
         while i < self.pending.len() {
             let p = self.pending[i];
@@ -462,11 +516,7 @@ impl Ropes {
                 continue;
             };
             self.pending.remove(i);
-            let made = made_of(first.subtype(), second.subtype());
-            if let Made::Rope(kind) = made {
-                self.tell(kind, &first, &second);
-            }
-            match made {
+            match made_of(first.subtype(), second.subtype()) {
                 Made::Nothing => {}
                 // The sides of sails and nets: their graphs.
                 Made::Sail => {
@@ -479,40 +529,64 @@ impl Ropes {
                         self.nets.link(p.group, (first.vehicle, a.0, p.cells[0]), (second.vehicle, b.0, p.cells[1]));
                     }
                 }
-                Made::Rope(kind) => match here.as_deref_mut() {
-                    Some(v) if first.vehicle == v.id && second.vehicle == v.id => {
-                        let id = v.id;
-                        if let Some(logic) = v.logic.as_mut() {
-                            self.make(kind, first, second, space, &mut [(id, logic)]);
-                        }
+                Made::Rope(kind) => {
+                    if let Some(event) = self.record(kind, (first.corner(), first.subtype()), (second.corner(), second.subtype())) {
+                        self.told.push(event);
                     }
-                    _ => self.due.push((p, first, second)),
-                },
+                }
             }
         }
     }
 
-    /// Event 184 for a rope record of a spawn's link (`sub_140460E20`, the
-    /// same address in 1.15.26 and 1.15.27, after the record's `+320 = 1`):
-    /// to every peer that is not the host (`peer+160`); both ends by
-    /// vehicle, body id and rope node cell, the type (`+120`), and
-    /// whether either end is a winch (subtype 3), a pulley (5), a hose
-    /// pulley (8) or a cable pulley (9). Once for each record.
-    fn tell(&mut self, kind: u32, a: &End, b: &End) {
-        if !self.told_of.insert([(a.vehicle, a.node), (b.vehicle, b.node)]) {
-            return;
+    /// The waiting ropes both of whose ends are on `here` are made; those
+    /// to other vehicles are left for the tick.
+    fn pair(&mut self, here: &mut Vehicle, fresh: bool, space: &mut Space) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let [a, b] = self.waiting[i].ends;
+            if a.vehicle != here.id && b.vehicle != here.id {
+                i += 1;
+                continue;
+            }
+            self.waiting[i].away = false;
+            if !self.is_known(a.vehicle) || !self.is_known(b.vehicle) {
+                i += 1;
+                continue;
+            }
+            self.waiting[i].as_apart |= fresh;
+            let w = self.waiting[i];
+            let made = if a.vehicle == b.vehicle {
+                let (id, ends) = (here.id, w.ends.map(|e| self.end_at(here, e.voxel)));
+                match (ends, here.logic.as_mut()) {
+                    ([Some(first), Some(second)], Some(logic)) => self.make(&w, first, second, space, &mut [(id, logic)]),
+                    _ => false,
+                }
+            } else {
+                self.due = true;
+                false
+            };
+            if made {
+                self.waiting.remove(i);
+            } else {
+                i += 1;
+            }
         }
-        let either = |subtype: u32| a.subtype() == Some(subtype) || b.subtype() == Some(subtype);
-        self.told.push(Event::CreateRope {
-            vehicle_a: a.vehicle,
-            body_a: a.body_id,
-            voxel_a: a.node,
-            vehicle_b: b.vehicle,
-            body_b: b.body_id,
-            voxel_b: b.node,
-            kind,
-            flags: [hook::subtypes::WINCH, hook::subtypes::PULLEY, hook::subtypes::HOSE_PULLEY, hook::subtypes::CABLE_PULLEY].map(either),
-        });
+    }
+
+    /// A rope record of a spawn's link (`sub_140460E20`, the same address in
+    /// 1.15.26 and 1.15.27, after the record's `+320 = 1`), which waits for
+    /// its vehicles, and event 184 for every peer that is not the host
+    /// (`peer+160`): both ends by vehicle, body id and rope node cell, the
+    /// type (`+120`), and whether either end is a winch (subtype 3), a
+    /// pulley (5), a hose pulley (8) or a cable pulley (9). Once for each.
+    fn record(&mut self, kind: u32, (a, of_a): (Corner, Option<u32>), (b, of_b): (Corner, Option<u32>)) -> Option<Event> {
+        if !self.told_of.insert([(a.vehicle, a.voxel), (b.vehicle, b.voxel)]) {
+            return None;
+        }
+        let either = |subtype: u32| of_a == Some(subtype) || of_b == Some(subtype);
+        let flags = [hook::subtypes::WINCH, hook::subtypes::PULLEY, hook::subtypes::HOSE_PULLEY, hook::subtypes::CABLE_PULLEY].map(either);
+        self.waiting.push(Waiting { ends: [a, b], kind, flags, free: false, length: 0.0, as_apart: true, variant: 0, away: false });
+        Some(Event::CreateRope { vehicle_a: a.vehicle, body_a: a.body, voxel_a: a.voxel, vehicle_b: b.vehicle, body_b: b.body, voxel_b: b.voxel, kind, flags })
     }
 
     /// Event 184 for the rope records of a spawn, at the spawn
@@ -523,44 +597,50 @@ impl Ropes {
     /// update, 14 ticks after the request). Each vehicle's links in turn,
     /// the first end in that vehicle, the second in the first of the
     /// spawn's vehicles that has something a rope hangs from there; the
-    /// records [`Ropes::tell`] would make when the vehicles come into the
-    /// world, which are then not told again.
+    /// records [`Ropes::resolve`] would make when the vehicles come into the
+    /// world, which are then not made again. The rings of net hooks and of
+    /// sail hooks after them (events 187 and 191).
     pub(super) fn tell_spawn(&mut self, vehicles: &[&Vehicle]) -> Vec<Event> {
         struct Spot {
-            vehicle: u32,
-            body_id: u32,
-            cell: [i32; 3],
+            at: Corner,
             subtype: Option<u32>,
+            hook: u32,
         }
         let spots = |v: &Vehicle| -> Vec<Spot> {
             let Some(logic) = v.logic.as_ref() else { return Vec::new() };
-            let body_id = |b: u32| v.definition.body_ids.get(b as usize).copied().unwrap_or(0);
-            let hooks = logic.hooks().iter().flat_map(|h| h.ropes.iter().map(move |n| (h.body, n.cell, Some(h.subtype))));
-            let parts = logic.rope_parts().iter().flat_map(|p| p.cells.iter().map(move |c| (p.body, *c, None)));
-            hooks.chain(parts).map(|(b, cell, subtype)| Spot { vehicle: v.id, body_id: body_id(b), cell, subtype }).collect()
+            let at = |b: u32, voxel: [i32; 3]| Corner { vehicle: v.id, body: v.definition.body_ids.get(b as usize).copied().unwrap_or(0), voxel };
+            let hooks = logic.hooks().iter().enumerate().flat_map(|(i, h)| h.ropes.iter().map(move |n| (h.body, n.cell, Some(h.subtype), i as u32)));
+            let parts = logic.rope_parts().iter().flat_map(|p| p.cells.iter().map(move |c| (p.body, *c, None, u32::MAX)));
+            hooks.chain(parts).map(|(b, cell, subtype, hook)| Spot { at: at(b, cell), subtype, hook }).collect()
         };
         let all: Vec<Vec<Spot>> = vehicles.iter().map(|v| spots(v)).collect();
         let mut out = Vec::new();
+        let (mut nets, mut sails) = (Vec::new(), Vec::new());
         for (k, v) in vehicles.iter().enumerate() {
+            self.spawned.insert(v.id);
             for cells in &v.definition.rope_links {
-                let Some(a) = all[k].iter().find(|s| s.cell == cells[0]) else { continue };
-                let Some(b) = all.iter().find_map(|spots| spots.iter().find(|s| s.cell == cells[1])) else { continue };
-                let Made::Rope(kind) = made_of(a.subtype, b.subtype) else { continue };
-                if !self.told_of.insert([(a.vehicle, a.cell), (b.vehicle, b.cell)]) {
-                    continue;
+                let Some(a) = all[k].iter().find(|s| s.at.voxel == cells[0]) else { continue };
+                let Some(b) = all.iter().find_map(|spots| spots.iter().find(|s| s.at.voxel == cells[1])) else { continue };
+                let node = |s: &Spot| (s.at.vehicle, s.hook, s.at.voxel);
+                match made_of(a.subtype, b.subtype) {
+                    Made::Nothing => {}
+                    Made::Net => sails::link(&mut nets, v.group_id, node(a), node(b)),
+                    Made::Sail => sails::link(&mut sails, v.group_id, node(a), node(b)),
+                    Made::Rope(kind) => out.extend(self.record(kind, (a.at, a.subtype), (b.at, b.subtype))),
                 }
-                let either = |subtype: u32| a.subtype == Some(subtype) || b.subtype == Some(subtype);
-                out.push(Event::CreateRope {
-                    vehicle_a: a.vehicle,
-                    body_a: a.body_id,
-                    voxel_a: a.cell,
-                    vehicle_b: b.vehicle,
-                    body_b: b.body_id,
-                    voxel_b: b.cell,
-                    kind,
-                    flags: [hook::subtypes::WINCH, hook::subtypes::PULLEY, hook::subtypes::HOSE_PULLEY, hook::subtypes::CABLE_PULLEY].map(either),
-                });
             }
+        }
+        let at = |c: sails::Corner| {
+            let spot = all.iter().flatten().find(|s| s.at.vehicle == c.vehicle && s.at.voxel == c.cell);
+            spot.map_or(Corner { vehicle: c.vehicle, body: 0, voxel: c.cell }, |s| s.at)
+        };
+        for corners in sails::rings(&mut nets, &mut Vec::new()) {
+            out.push(self.nets.record(corners, corners.map(at)));
+        }
+        for corners in sails::rings(&mut sails, &mut Vec::new()) {
+            let logic = vehicles.iter().find(|v| v.id == corners[0].vehicle).and_then(|v| v.logic.as_ref());
+            let colour = logic.and_then(|l| l.hooks().get(corners[0].hook as usize)).map_or([0xFF; 4], |h| h.sail_colour);
+            out.push(self.sails.record(corners, corners.map(at), colour));
         }
         out
     }
@@ -573,15 +653,13 @@ impl Ropes {
     /// length `+136`. A client paired its rope from event 184 with the
     /// length its own anchors had then (`+320`); this is what brings its
     /// rest length back to the server's (case 0xBA, more than 0.1 apart).
+    /// Then each net and each sail with a corner on it (events 188, 192).
     pub(super) fn sync(&self, vehicle: u32) -> Vec<Event> {
-        self.ropes
-            .iter()
-            .filter(|r| r.ends[0].vehicle == vehicle || r.ends[1].vehicle == vehicle)
-            .map(|r| {
-                let [a, b] = r.ends;
-                Event::SyncRope { vehicle_a: a.vehicle, body_a: a.body_id, voxel_a: a.node, vehicle_b: b.vehicle, body_b: b.body_id, voxel_b: b.node, length: r.length }
-            })
-            .collect()
+        let ropes = self.ropes.iter().filter(|r| r.ends[0].vehicle == vehicle || r.ends[1].vehicle == vehicle).map(|r| {
+            let [a, b] = r.ends;
+            Event::SyncRope { vehicle_a: a.vehicle, body_a: a.body_id, voxel_a: a.node, vehicle_b: b.vehicle, body_b: b.body_id, voxel_b: b.node, length: r.length }
+        });
+        ropes.chain(self.nets.sync(vehicle)).chain(self.sails.sync(vehicle)).collect()
     }
 
     /// What clients are to be told of the ropes made since the last call.
@@ -590,15 +668,33 @@ impl Ropes {
     }
 
     /// The nets and sails of the graphs that grew (the nets first, as the
-    /// spawn makes them), and those whose corners are all in the world now
-    /// (`sub_14042CF50`: the nets, then the sails).
-    fn sails_settle(&mut self, space: &mut Space) {
-        self.nets.gather();
-        self.sails.gather();
+    /// spawn makes them), told to the clients, and those whose corners are
+    /// all in the world now (`sub_14042CF50`: the nets, then the sails);
+    /// `fresh`: the vehicle that came in for the first time.
+    fn sails_settle(&mut self, fresh: Option<u32>, space: &mut Space) {
         let known = &self.known;
         let find = |vehicle: u32, cell: [i32; 3]| known.iter().find(|k| k.vehicle == vehicle)?.anchors.iter().find(|a| a.cell == cell).map(|a| a.end);
-        self.nets.make(space, find);
-        self.sails.make(space, find);
+        let at = |c: sails::Corner| find(c.vehicle, c.cell).map_or(Corner { vehicle: c.vehicle, body: 0, voxel: c.cell }, |e| e.corner());
+        for corners in self.nets.gather() {
+            self.told.push(self.nets.record(corners, corners.map(at)));
+        }
+        for corners in self.sails.gather() {
+            let colours = known.iter().find(|k| k.vehicle == corners[0].vehicle).map(|k| &k.sail_colours);
+            let colour = colours.and_then(|c| c.iter().find(|(hook, _)| *hook == corners[0].hook)).map_or([0xFF; 4], |c| c.1);
+            self.told.push(self.sails.record(corners, corners.map(at), colour));
+        }
+        self.nets.make(space, find, fresh);
+        self.sails.make(space, find, fresh);
+    }
+
+    /// Half the mass of every soft rope that hangs on a body (its wrapper's
+    /// list `+304`, each rope's `+64`): what a hand on the body's handle
+    /// feels of them (v1.15.33 `sub_14062F410`).
+    pub(super) fn weight_on(&self, piece: BodyId) -> f32 {
+        let ropes: f32 = self.ropes.iter().flat_map(|r| r.ends.iter().filter(|e| e.piece == piece).map(|_| r.mass * 0.5)).sum();
+        // A corner of a net or a sail has two of its ropes.
+        let corners = self.nets.corners_on(piece) + self.sails.corners_on(piece);
+        ropes + corners as f32 * sails::MASS as f32
     }
 
     fn find(&self, vehicle: u32, cell: [i32; 3]) -> Option<End> {
@@ -609,25 +705,24 @@ impl Ropes {
     /// (`sub_14042CF50`): two hooks paired (`sub_140431200`), two gun parts
     /// (`sub_140431B70`) or two steam parts (`sub_140432000`); anything
     /// else stays a record that never becomes a rope. `logic` gives the
-    /// logic of a vehicle by its id.
-    fn make(&mut self, kind: u32, a: End, b: End, space: &mut Space, logics: &mut [(u32, &mut sw_core::logic::Logic)]) {
+    /// logic of a vehicle by its id. Whether it was made.
+    fn make(&mut self, w: &Waiting, a: End, b: End, space: &mut Space, logics: &mut [(u32, &mut sw_core::logic::Logic)]) -> bool {
+        let kind = w.kind;
         fn logic<'x>(logics: &'x mut [(u32, &mut sw_core::logic::Logic)], id: u32) -> Option<&'x mut sw_core::logic::Logic> {
             logics.iter_mut().find(|(v, _)| *v == id).map(|(_, l)| &mut **l)
         }
         match (a.holder, b.holder) {
             (Holder::Hook { .. }, Holder::Hook { .. }) => {}
             (Holder::Part { class: x }, Holder::Part { class: y }) if x == y => {}
-            _ => return,
+            _ => return false,
         }
-        let (Some(wa), Some(wb)) = (space.world_point(a.piece, a.local), space.world_point(b.piece, b.local)) else { return };
+        let (Some(wa), Some(wb)) = (space.world_point(a.piece, a.local), space.world_point(b.piece, b.local)) else { return false };
         // `+320` of a spawn's record: the length is the anchors' distance.
-        let length = distance(wa, wb) as f32;
+        let length = if w.as_apart { distance(wa, wb) as f32 } else { w.length };
         let mass = if kind == 6 { TYPE6_MASS } else { MASS };
-        let Some(body) = space.add_soft_rope([a.piece, b.piece], [a.local, b.local], [wa, wb], RES, f64::from(mass), f64::from(length)) else { return };
+        let Some(body) = space.add_soft_rope([a.piece, b.piece], [a.local, b.local], [wa, wb], RES, f64::from(mass), f64::from(length)) else { return false };
         space.set_soft_rope_damping(body, if kind == hook::subtypes::NET { NET_DAMPING } else { DAMPING });
-        let either = |s: u32| a.subtype() == Some(s) || b.subtype() == Some(s);
-        let (winch, pulley, hose, cable) =
-            (either(hook::subtypes::WINCH), either(hook::subtypes::PULLEY), either(hook::subtypes::HOSE_PULLEY), either(hook::subtypes::CABLE_PULLEY));
+        let [winch, pulley, hose, cable] = w.flags;
         if let (Some(ha), Some(hb)) = (a.hook(), b.hook()) {
             // sub_140431200: each hook given the other on the node its end
             // is (`+2712`, or `+2720` for a pulley's "Rope 2"), the first
@@ -665,12 +760,14 @@ impl Ropes {
                 }
             }
         }
-        self.ropes.push(Rope { ends: [a, b], kind, winch, pulley, hose, cable, free: false, slack: 0.0, length, mass, body, character: None, variant: 0 });
+        self.ropes.push(Rope { ends: [a, b], kind, winch, pulley, hose, cable, free: w.free, length, mass, body, character: None, variant: w.variant });
+        true
     }
 
-    /// A vehicle left (`sub_14042F3B0`): its ropes to other vehicles go,
-    /// the hooks at their far ends let go at the next tick; its own go with
-    /// it, and its links that waited.
+    /// A vehicle left (`sub_14042E370`, v1.15.33 `sub_140482090`): its
+    /// ropes wait for it to come back, as long as they are now, those a
+    /// character holds are gone; the hooks at their far ends let go at the
+    /// next tick. [`Ropes::forget`] for one that does not come back.
     pub(super) fn remove(&mut self, vehicle: u32, space: &mut Space) {
         let mut i = 0;
         while i < self.ropes.len() {
@@ -682,16 +779,76 @@ impl Ropes {
                         self.orphans.push((e.vehicle, hook, second));
                     }
                 }
+                if r.character.is_none() {
+                    let flags = [r.winch, r.pulley, r.hose, r.cable];
+                    self.waiting.push(Waiting { ends: r.ends.map(|e| e.corner()), kind: r.kind, flags, free: r.free, length: r.length, as_apart: false, variant: r.variant, away: false });
+                }
                 self.ropes.remove(i);
             } else {
                 i += 1;
             }
         }
         self.pending.retain(|p| p.vehicle != vehicle);
-        self.due.retain(|(p, a, b)| p.vehicle != vehicle && a.vehicle != vehicle && b.vehicle != vehicle);
         self.known.retain(|k| k.vehicle != vehicle);
         self.nets.remove(vehicle, space);
         self.sails.remove(vehicle, space);
+    }
+
+    /// The vehicle is gone for good: so are the records with an end on it.
+    /// After [`Ropes::remove`].
+    pub(super) fn forget(&mut self, vehicle: u32) {
+        self.waiting.retain(|w| w.ends.iter().all(|e| e.vehicle != vehicle));
+        self.told_of.retain(|ends| ends.iter().all(|e| e.0 != vehicle));
+        self.spawned.remove(&vehicle);
+        self.nets.forget(vehicle);
+        self.sails.forget(vehicle);
+    }
+
+    /// Vehicles of a spawn, `moved`, are put somewhere else (v1.15.33
+    /// `sub_140657B70`, `sub_1405FB590`, `sub_1405FCC70`, `sub_1405FD7C0`):
+    /// each rope with an end on one of them and the other out of the spawn,
+    /// `group`, goes; every rope with both ends in the spawn waits for its
+    /// vehicles again, whichever they are, which only a vehicle that comes
+    /// into the world ends (`sub_140480C70`): one between vehicles that
+    /// stay where they are stays away. Event 186 `destroy_rope` for each.
+    /// With `inside` off, for a vehicle that is moved without being taken
+    /// out of the world, the spawn's ropes on it are left as they are.
+    /// (An addon's move by an offset, `sub_1405FC110`, parts no rope: those
+    /// of the vehicle are taken off and made again.)
+    pub(super) fn part(&mut self, group: &[u32], moved: &[u32], inside: bool, space: &mut Space) -> Vec<Event> {
+        if !inside {
+            self.put.extend(moved);
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.ropes.len() {
+            let r = self.ropes[i];
+            let own = r.ends.iter().all(|e| group.contains(&e.vehicle));
+            let on_it = r.ends.iter().any(|e| moved.contains(&e.vehicle));
+            if if own { on_it && !inside } else { !on_it } {
+                i += 1;
+                continue;
+            }
+            space.remove_soft_rope(r.body);
+            // The hooks of the spawn's ropes are not told (`+232`, `+288`
+            // are only cleared): those that stay keep their partners.
+            if on_it {
+                self.orphans.extend(r.ends.iter().filter_map(|e| e.hook().map(|(hook, second)| (e.vehicle, hook, second))));
+            }
+            self.ropes.remove(i);
+            let ends = r.corners();
+            if own {
+                self.waiting.push(Waiting { ends, kind: r.kind, flags: [r.winch, r.pulley, r.hose, r.cable], free: r.free, length: r.length, as_apart: false, variant: r.variant, away: true });
+            }
+            // Not told yet: its vehicle may have been put elsewhere too, or
+            // be so still in this tick (`setGroupPos`), which makes it again.
+            if own && !inside {
+                self.parted.push(ends);
+            } else {
+                out.push(Event::DestroyRope { ends, destroy: !own });
+            }
+        }
+        out
     }
 
     /// The rope tick (`sub_140433E50`), after every vehicle's logic, then
@@ -703,21 +860,33 @@ impl Ropes {
                 let_go(logic, hook, second, true);
             }
         }
-        if std::mem::take(&mut self.came) && !self.scripted.is_empty() {
-            self.resolve_scripted(vehicles, space);
+        for vehicle in std::mem::take(&mut self.put) {
+            for w in self.waiting.iter_mut().filter(|w| w.away && w.ends.iter().any(|e| e.vehicle == vehicle)) {
+                w.away = false;
+                self.due = true;
+            }
         }
         // The ropes to another vehicle whose two ends came into the world.
-        if !self.pending.is_empty() {
-            self.resolve(None, space);
-            self.sails_settle(space);
+        if std::mem::take(&mut self.due) {
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let w = self.waiting[i];
+                if w.away {
+                    i += 1;
+                    continue;
+                }
+                let ends = w.ends.map(|e| self.end_at(vehicles.iter().find(|v| v.id == e.vehicle)?, e.voxel));
+                if matches!(ends, [Some(a), Some(b)] if make_across(self, &w, a, b, space, vehicles)) {
+                    self.waiting.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
         }
-        for (p, a, b) in std::mem::take(&mut self.due) {
-            let kind = match made_of(a.subtype(), b.subtype()) {
-                Made::Rope(kind) => kind,
-                _ => continue,
-            };
-            let _ = p;
-            make_across(self, kind, a, b, space, vehicles);
+        for ends in std::mem::take(&mut self.parted) {
+            if self.waiting.iter().any(|w| w.ends == ends) {
+                self.told.push(Event::DestroyRope { ends, destroy: false });
+            }
         }
         if !self.ropes.is_empty() {
             self.hand_across(vehicles);
@@ -838,7 +1007,7 @@ impl Ropes {
         // A free rope (`+124`): its length follows its span plus slack.
         if r.free && nodes.len() >= 2 {
             let span = distance(nodes[0], nodes[nodes.len() - 1]) as f32;
-            let wanted = (span + r.slack).min(LONGEST);
+            let wanted = (span + FREE_SLACK).min(LONGEST);
             length = (wanted - length) * FREE_FOLLOW + length;
         }
         space.set_soft_rope_length(r.body, f64::from(length));
@@ -1029,19 +1198,16 @@ impl End {
 
 /// Makes a rope whose ends are on two vehicles, with both vehicles' logic
 /// at hand.
-fn make_across(ropes: &mut Ropes, kind: u32, a: End, b: End, space: &mut Space, vehicles: &mut [Vehicle]) {
-    let (Some(i), Some(j)) = (vehicles.iter().position(|v| v.id == a.vehicle), vehicles.iter().position(|v| v.id == b.vehicle)) else { return };
+fn make_across(ropes: &mut Ropes, w: &Waiting, a: End, b: End, space: &mut Space, vehicles: &mut [Vehicle]) -> bool {
+    let (Some(i), Some(j)) = (vehicles.iter().position(|v| v.id == a.vehicle), vehicles.iter().position(|v| v.id == b.vehicle)) else { return false };
     if i == j {
         let id = vehicles[i].id;
-        if let Some(logic) = vehicles[i].logic.as_mut() {
-            ropes.make(kind, a, b, space, &mut [(id, logic)]);
-        }
-        return;
+        return vehicles[i].logic.as_mut().is_some_and(|logic| ropes.make(w, a, b, space, &mut [(id, logic)]));
     }
     let (va, vb) = two_mut(vehicles, i, j);
     let (ida, idb) = (va.id, vb.id);
-    let (Some(la), Some(lb)) = (va.logic.as_mut(), vb.logic.as_mut()) else { return };
-    ropes.make(kind, a, b, space, &mut [(ida, la), (idb, lb)]);
+    let (Some(la), Some(lb)) = (va.logic.as_mut(), vb.logic.as_mut()) else { return false };
+    ropes.make(w, a, b, space, &mut [(ida, la), (idb, lb)])
 }
 
 fn two_mut(vehicles: &mut [Vehicle], i: usize, j: usize) -> (&mut Vehicle, &mut Vehicle) {
@@ -1103,6 +1269,7 @@ mod tests {
     use crate::vehicle::{Definition, Vehicle};
     use sw_core::definition::{Catalog, ComponentDefinition, LogicNode, Voxel};
     use sw_core::logic::hook::{self, Slot};
+    use sw_proto::ropes::Corner;
     use sw_proto::{Event, Transform};
 
     fn node(is_output: bool, kind: u32, position: [i32; 3]) -> LogicNode {
@@ -1335,7 +1502,7 @@ mod tests {
         assert!(physics.add(&mut vehicles[0]));
         assert!(physics.ropes.ropes.is_empty() && physics.ropes.pending.len() == 1);
         assert!(physics.add(&mut vehicles[1]));
-        assert!(physics.ropes.ropes.is_empty() && physics.ropes.due.len() == 1);
+        assert!(physics.ropes.ropes.is_empty() && physics.ropes.due && physics.ropes.waiting.len() == 1);
         ticks(&mut physics, &mut vehicles, 1, 1);
         assert_eq!(physics.ropes.ropes.len(), 1);
         let length = physics.ropes.ropes[0].length;
@@ -1451,9 +1618,13 @@ mod tests {
         }
         // Let go by the streamer: it may be loaded again.
         physics.remove(2);
-        assert_eq!(physics.ropes.scripted.len(), 4);
+        assert_eq!(physics.ropes.waiting.len(), 4);
         physics.forget(2);
-        assert_eq!(physics.ropes.scripted.len(), 1);
+        // Who joins is given it as it was made.
+        let [waiting, made] = physics.ropes_blob(|_| None).ropes;
+        let ends = [3, 4].map(|vehicle| Corner { vehicle, ..Corner::default() });
+        assert_eq!(waiting.iter().map(|r| (r.ends, r.length, r.set_length)).collect::<Vec<_>>(), [(ends, 5.0, true)]);
+        assert!(made.is_empty());
     }
 
     /// Two flexible belts' rope link is a rope of their own
@@ -1666,6 +1837,188 @@ mod tests {
             // The character leaves: its rope goes.
             physics.keep_characters(&[]);
             assert!(physics.ropes.held(7).is_empty());
+        });
+    }
+
+    /// A static square of four hooks of `kind`, their rope nodes linked
+    /// in a ring; the body's `unique_id` is 21.
+    fn ring(kind: &str) -> String {
+        let at = [(0, 0), (0, 8), (8, 8), (8, 0)];
+        let hooks: String = at.iter().map(|(x, z)| format!(r#"<c d="{kind}"><o r="1,0,0,0,1,0,0,0,1"><vp x="{x}" y="5" z="{z}"/></o></c>"#)).collect();
+        let links: String = (0..4)
+            .map(|i| {
+                let ((x0, z0), (x1, z1)) = (at[i], at[(i + 1) % 4]);
+                format!(r#"<logic_node_link type="8"><voxel_pos_0 x="{x0}" y="4" z="{z0}"/><voxel_pos_1 x="{x1}" y="4" z="{z1}"/></logic_node_link>"#)
+            })
+            .collect();
+        format!(r#"<vehicle is_static="true"><bodies><body unique_id="21"><components>{hooks}</components></body></bodies><logic_node_links>{links}</logic_node_links></vehicle>"#)
+    }
+
+    /// The spawn tells of its nets and sails (events 187 and 191, v1.15.33
+    /// `sub_1404B4E10`), once; the scheduler's pick of a vehicle of their
+    /// side lengths (188, 192, `sub_1404829B0`); who joins is given them
+    /// (event 65); they come back as they were with a vehicle that was
+    /// only unloaded, and go with one that is no more.
+    #[test]
+    fn nets_and_sails_are_told_and_kept() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            for (kind, sail) in [("rope_hook_net", false), ("rope_hook_sail", true)] {
+                let mut catalog = catalog();
+                let mut vehicles = vec![vehicle(&ring(kind), &mut catalog)];
+                let mut physics = Physics::new(None, Vec::new());
+                let corner = |x: i32, z: i32| Corner { vehicle: 1, body: 21, voxel: [x, 4, z] };
+                let corners = [corner(0, 0), corner(0, 8), corner(8, 8), corner(8, 0)];
+                let expected = if sail { Event::CreateSail { corners, color: [0xFF; 4] } } else { Event::CreateNet { corners } };
+                assert_eq!(physics.tell_spawn_ropes(&[&vehicles[0]]), [expected]);
+                // Not in the world yet: a joiner is given it as waiting.
+                let of = |physics: &Physics| {
+                    let blob = physics.ropes_blob(|_| None);
+                    let blob = sw_proto::ropes::RopesBlob::decode(&blob.encode().unwrap()).unwrap();
+                    if sail {
+                        blob.sails.map(|l| l.iter().map(|r| (r.corners, r.lengths)).collect::<Vec<_>>())
+                    } else {
+                        blob.nets.map(|l| l.iter().map(|r| (r.corners, r.lengths)).collect::<Vec<_>>())
+                    }
+                };
+                assert_eq!(of(&physics).map(|l| l.len()), [1, 0]);
+                assert!(physics.add(&mut vehicles[0]));
+                let mut told = Vec::new();
+                for tick in 1..60 {
+                    physics.tick_logic(&mut vehicles, tick);
+                    told.extend(physics.step(&mut vehicles, tick));
+                }
+                assert!(!told.iter().any(|e| matches!(e, Event::CreateNet { .. } | Event::CreateSail { .. })), "{told:?}");
+                let [waiting, made] = of(&physics);
+                assert!(waiting.is_empty() && made.len() == 1 && made[0].0 == corners, "{made:?}");
+                let synced = physics.sync_ropes(1);
+                let (at, lengths) = match &synced[..] {
+                    [Event::SyncNet { corners, lengths }] if !sail => (*corners, *lengths),
+                    [Event::SyncSail { corners, lengths }] if sail => (*corners, *lengths),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!((at, lengths), made[0]);
+                assert!(lengths.iter().all(|l| *l > 0.1), "{lengths:?}");
+                assert!(physics.sync_ropes(2).is_empty());
+                physics.remove(1);
+                assert!(physics.sync_ropes(1).is_empty());
+                assert_eq!(of(&physics), [vec![(corners, lengths)], vec![]]);
+                assert!(physics.add(&mut vehicles[0]));
+                assert_eq!(of(&physics), [vec![], vec![(corners, lengths)]]);
+                physics.forget(1);
+                assert!(physics.ropes_blob(|_| None).is_empty());
+            }
+        });
+    }
+
+    /// Vehicles of a spawn put somewhere else (v1.15.33 `sub_140657B70`):
+    /// their rope to another spawn's vehicle is gone, on the clients too
+    /// (event 186 with its flag); the one within the spawn waits for its
+    /// vehicles, as long as it was.
+    #[test]
+    fn a_spawn_put_elsewhere_parts_its_ropes() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            let mut catalog = catalog();
+            // A winch over one end, a hook over the other, three voxels of
+            // `z` for each vehicle.
+            let one = |id: u32, z: i32, link: &str| {
+                format!(
+                    r#"<vehicle is_static="true"><bodies><body unique_id="{id}"><components>
+                    <c d="rope_hook_winch"><o r="1,0,0,0,1,0,0,0,1" input_velocity="1"><vp y="5" z="{z}"/></o></c>
+                    <c d="rope_hook"><o r="1,0,0,0,1,0,0,0,1"><vp x="3" y="5" z="{z}"/></o></c>
+                    </components></body></bodies><logic_node_links>{link}</logic_node_links></vehicle>"#
+                )
+            };
+            let link = r#"<logic_node_link type="8"><voxel_pos_0 x="0" y="4" z="0"/><voxel_pos_1 x="3" y="4" z="0"/></logic_node_link>"#;
+            let mut vehicles = vec![vehicle(&one(31, 0, link), &mut catalog), vehicle(&one(32, 3, ""), &mut catalog)];
+            (vehicles[1].id, vehicles[1].group_id) = (2, vehicles[0].group_id + 1);
+            let mut physics = Physics::new(None, Vec::new());
+            assert!(physics.add(&mut vehicles[0]) && physics.add(&mut vehicles[1]));
+            // A player's rope from the first one's hook to the second's winch.
+            let ends = [Corner { vehicle: 1, body: 31, voxel: [3, 4, 0] }, Corner { vehicle: 2, body: 32, voxel: [0, 4, 3] }];
+            physics.ropes.waiting.push(super::Waiting { ends, kind: 0, flags: [true, false, false, false], free: false, length: 0.0, as_apart: true, variant: 0, away: false });
+            physics.ropes.due = true;
+            ticks(&mut physics, &mut vehicles, 1, 5);
+            let own = [Corner { vehicle: 1, body: 31, voxel: [0, 4, 0] }, Corner { vehicle: 1, body: 31, voxel: [3, 4, 0] }];
+            let length = physics.ropes.ropes.iter().find(|r| r.corners() == own).unwrap().length;
+            assert_eq!(physics.ropes.ropes.len(), 2);
+            // Moved without being taken out of the world: only the other
+            // spawn's goes.
+            let there = physics.ropes.ropes.clone();
+            assert_eq!(physics.part_ropes(&[1], &[1], false), [Event::DestroyRope { ends, destroy: true }]);
+            assert_eq!(physics.ropes.ropes, there.iter().filter(|r| r.corners() == own).copied().collect::<Vec<_>>());
+            physics.ropes.waiting.push(super::Waiting { ends, kind: 0, flags: [true, false, false, false], free: false, length: 0.0, as_apart: true, variant: 0, away: false });
+            physics.ropes.due = true;
+            ticks(&mut physics, &mut vehicles, 6, 1);
+            let told = physics.part_ropes(&[1], &[1], true);
+            assert_eq!(told, [Event::DestroyRope { ends: own, destroy: false }, Event::DestroyRope { ends, destroy: true }]);
+            assert!(physics.ropes.ropes.is_empty());
+            assert_eq!(physics.ropes.waiting.iter().map(|w| (w.ends, w.length, w.as_apart)).collect::<Vec<_>>(), [(own, length, false)]);
+            // Taken out and back in: its own rope is made again, the other
+            // is not.
+            physics.remove(1);
+            assert!(physics.add(&mut vehicles[0]));
+            ticks(&mut physics, &mut vehicles, 7, 2);
+            assert_eq!(physics.ropes.ropes.iter().map(|r| r.corners()).collect::<Vec<_>>(), [own]);
+            assert_eq!(vehicles[1].logic.as_ref().unwrap().hooks()[0].partners[0], None);
+        });
+    }
+
+    /// `sub_1405FCC70`, `sub_1405FB590`: when one vehicle of a spawn is put
+    /// elsewhere or reset, the ropes of the spawn's others wait too, until
+    /// a vehicle at their end comes into the world again; when all are put
+    /// elsewhere one by one, all have their ropes and nobody is told.
+    #[test]
+    fn one_vehicle_put_elsewhere_parts_the_ropes_of_its_whole_spawn() {
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            let mut catalog = catalog();
+            let one = |id: u32, z: i32| {
+                format!(
+                    r#"<vehicle is_static="true"><bodies><body unique_id="{id}"><components>
+                    <c d="rope_hook"><o r="1,0,0,0,1,0,0,0,1"><vp y="5" z="{z}"/></o></c>
+                    <c d="rope_hook"><o r="1,0,0,0,1,0,0,0,1"><vp x="3" y="5" z="{z}"/></o></c>
+                    </components></body></bodies><logic_node_links>
+                    <logic_node_link type="8"><voxel_pos_0 x="0" y="4" z="{z}"/><voxel_pos_1 x="3" y="4" z="{z}"/></logic_node_link>
+                    </logic_node_links></vehicle>"#
+                )
+            };
+            let mut vehicles = vec![vehicle(&one(31, 0), &mut catalog), vehicle(&one(32, 3), &mut catalog)];
+            (vehicles[1].id, vehicles[1].group_id) = (2, vehicles[0].group_id);
+            let mut physics = Physics::new(None, Vec::new());
+            assert!(physics.add(&mut vehicles[0]) && physics.add(&mut vehicles[1]));
+            ticks(&mut physics, &mut vehicles, 1, 3);
+            let own = [(1, 31, 0), (2, 32, 3)].map(|(vehicle, body, z)| [0, 3].map(|x| Corner { vehicle, body, voxel: [x, 4, z] }));
+            let there = |physics: &Physics| physics.ropes.ropes.iter().map(|r| r.corners()).collect::<Vec<_>>();
+            assert_eq!(there(&physics), own);
+            let gone = |k: usize| Event::DestroyRope { ends: own[k], destroy: false };
+            let told = |physics: &mut Physics, vehicles: &mut [Vehicle], tick: u32| {
+                physics.tick_logic(vehicles, tick);
+                physics.step(vehicles, tick).into_iter().filter(|e| matches!(e, Event::DestroyRope { .. })).collect::<Vec<_>>()
+            };
+            // Both put elsewhere, one after the other.
+            for (k, id) in [1, 2].into_iter().enumerate() {
+                assert!(physics.part_ropes(&[1, 2], &[id], false).is_empty());
+                physics.remove(id);
+                assert!(physics.add(&mut vehicles[k]));
+            }
+            assert!(told(&mut physics, &mut vehicles, 4).is_empty());
+            assert_eq!(there(&physics).len(), 2);
+            // The first alone: the other's rope is away until it comes in
+            // again; its hooks still have each other.
+            assert!(physics.part_ropes(&[1, 2], &[1], false).is_empty());
+            physics.remove(1);
+            assert!(physics.add(&mut vehicles[0]));
+            assert_eq!(told(&mut physics, &mut vehicles, 5), [gone(1)]);
+            // Another rope that is made then does not bring it back.
+            physics.ropes.due = true;
+            assert!(told(&mut physics, &mut vehicles, 6).is_empty());
+            assert_eq!(there(&physics), [own[0]]);
+            assert!(vehicles[1].logic.as_ref().unwrap().hooks()[0].partners[0].is_some());
+            physics.remove(2);
+            assert!(physics.add(&mut vehicles[1]));
+            assert_eq!(there(&physics), own);
+            // Reset: told at once, both.
+            assert_eq!(physics.part_ropes(&[1, 2], &[2], true), [gone(0), gone(1)]);
+            assert!(there(&physics).is_empty());
         });
     }
 }

@@ -90,6 +90,7 @@ mod addon;
 pub use addon::AccessChange;
 mod burning;
 mod career;
+mod carrying;
 mod coal;
 mod damage;
 mod disasters;
@@ -98,6 +99,7 @@ mod fish;
 mod handles;
 mod items;
 mod commands;
+mod locators;
 mod minerals;
 mod nature;
 mod research;
@@ -415,6 +417,8 @@ pub struct Sessions {
     /// next tick as a client's ([`Sessions::host_requests`]).
     pub(crate) host_queue: Vec<(u32, Vec<u8>)>,
     peers: Vec<Peer>,
+    /// The count of the hand-held transponder locators (`locators`).
+    locator_count: f32,
     /// Every open connection in the order it opened, with the account it
     /// came from: the original's peer ring `server+400` (`game+1040`). A
     /// record goes in when the connection opens (`sub_140171A00` event 0 ->
@@ -698,6 +702,26 @@ fn without_player(character: &Object) -> Object {
         character.char_type = 1;
     }
     kept
+}
+
+/// Event 62 with the trees that are down, once the forest is read and any
+/// is; else what the world began with holds.
+fn trees_now(physics: &crate::physics::Physics) -> Option<PoolItem> {
+    let forest = physics.forest();
+    forest.is_changed().then(|| Event::LoadTreeStates { data: forest.state() }.to_item().ok()).flatten()
+}
+
+/// Event 65 with ropes, nets and sails added to those of its second blob;
+/// `None` when there are none, or the blob is of an unknown form.
+fn with_ropes(env: &PoolItem, ours: sw_proto::ropes::RopesBlob) -> Option<PoolItem> {
+    if ours.is_empty() {
+        return None;
+    }
+    let Some(Event::LoadEnvState { mut blobs }) = Event::decode_body(65, &mut sw_proto::Reader::new(&env.body)) else { return None };
+    let mut all = sw_proto::ropes::RopesBlob::decode(&blobs[1])?;
+    all.extend(ours);
+    blobs[1] = all.encode().ok()?;
+    Event::LoadEnvState { blobs }.to_item().ok()
 }
 
 /// Log the 1st, 2nd, 3rd and then every 10^n-th occurrence of something.
@@ -1148,6 +1172,9 @@ impl Sessions {
         }
         // The drill rods where their bodies are now.
         if let Some(physics) = self.physics.as_ref() {
+            // The trees that are down, when any is.
+            let began = || world.recorded(62).filter(|body| sw_core::forest::Forest::state_is_changed(body.get(4..).unwrap_or(&[])));
+            save.events.extend(trees_now(physics).or_else(|| began().map(|body| PoolItem { type_id: 62, body: body.to_vec() })));
             save.rods = physics.rod_transforms().into_iter().map(|(_, transform, segments)| crate::save::SavedRod { transform, segments }).collect();
         }
         Some(save)
@@ -1618,6 +1645,8 @@ impl Sessions {
             physics.keep_movables(&self.loose);
             physics.movables_tick();
         }
+        self.hands_step();
+        self.locators_step();
         // The world's step starts here, the end of the original's scene tick
         // (`physics_overview.md` 1.4 (c)): under Bullet on its own thread,
         // while the requests that came in and the addons' `onTick` are
@@ -1694,10 +1723,11 @@ impl Sessions {
             if matches!(event, Event::GenerateFish { .. } | Event::SpawnFish { .. }) {
                 continue;
             }
-            if matches!(event, Event::SetVehicleHopperLevel { .. }) {
+            if matches!(event, Event::SetVehicleHopperLevel { .. } | Event::UpdateTransponderLocator { .. }) {
                 // sub_14031F410 case 8 appends each recipe's level reports
                 // to every connected peer's event queue without a vehicle
-                // relevance or distance filter.
+                // relevance or distance filter; a transponder locator its
+                // pulses (v1.15.33 `sub_140330A60`).
                 self.tell_everyone(event);
             } else {
                 for p in self.peers.iter_mut().filter(|p| p.state == PeerState::Loaded && p.update_at.is_some() && following.contains(&p.peer_id)) {
@@ -1843,6 +1873,13 @@ impl Sessions {
                             self.occupy(&left, false);
                             self.addon_seat(left.character, left.place.vehicle, false);
                         }
+                        // A seat but a harness takes both hands off the
+                        // handles (v1.15.33 `sub_14049D350`: `seat_pose`).
+                        let vehicle = self.world.as_ref().and_then(|w| w.spawned().iter().find(|v| v.id == place.vehicle));
+                        let pose = vehicle.zip(self.catalog.as_mut()).and_then(|(v, catalog)| crate::physics::seat_at_of(v, place.body, place.voxel, catalog)).map_or(0, |s| s.pose);
+                        if pose != 4 {
+                            self.hands_off(character, None);
+                        }
                         // Event 20's sub_140449740 clears both entity look pairs (decompiled.c:686719-686720).
                         self.set_character_orientation(character, [0.0; 2]);
                         // ... and puts the host's copy of the character at
@@ -1952,7 +1989,8 @@ impl Sessions {
         // are newer): their state now (`physics::movables`).
         if self.scheduler.countdown() == 0 {
             if let Some(physics) = &self.physics {
-                for object in &self.loose {
+                // Not one a hand holds (v1.15.33 `sub_14053D7D0`: `+889`).
+                for object in self.loose.iter().filter(|o| !physics.object_is_held(o.id as u32)) {
                     let id = object.id as u32;
                     let Some(data) = physics.movable_blob(id) else { continue };
                     objects.push(crate::sparse::Synced { id, kind: object.kind(), char_type: 0, at: object.position(), event: Some(Event::SyncObjectPhysics { object_id: id, data }) });
@@ -2135,6 +2173,15 @@ impl Sessions {
         physics.set_sea(world.seed(), self.sky.told());
         physics.board_mut().weather.clone_from(&self.sky.weather);
         let taken = world.spawned_mut().iter_mut().filter_map(|v| physics.add(v).then_some(())).count();
+        // The trees that are down, of the saved or the recorded world.
+        if let Some(Event::LoadTreeStates { data }) = world.recorded(62).and_then(|body| Event::decode_body(62, &mut sw_proto::Reader::new(body))) {
+            physics.set_tree_state(data);
+        }
+        // `sub_140547100` hands every record's own transponder to the
+        // locators when the world is loaded.
+        for v in world.unloaded().iter().filter(|v| v.record.transponder.is_some()) {
+            physics.board_mut().put_beacon(v.id, v.transform.pos);
+        }
         self.physics = Some(physics);
         self.info(format!("physics: on, stepped by {:?}; {taken} vehicle(s) in the world taken in", sw_core::space::backend()));
         self.physics_notes();
@@ -2669,6 +2716,20 @@ impl Sessions {
             Some(tiles) => world.joining_events_with_tiles(&in_game, connected, &tiles.wanted()),
             None => world.joining_events(&in_game, connected),
         };
+        // The ropes, nets and sails there are, with the recorded world's.
+        let items = items.map(|mut items| {
+            if let (Some(env), Some(physics)) = (items.iter_mut().find(|i| i.type_id == 65), self.physics.as_ref()) {
+                let ours = physics.ropes_blob(|character| self.peers.iter().find(|p| p.character.as_ref().is_some_and(|c| c.id as u32 == character)).map(|p| p.peer_id));
+                if let Some(told) = with_ropes(env, ours) {
+                    *env = told;
+                }
+            }
+            // The trees as they stand now.
+            if let (Some(item), Some(now)) = (items.iter_mut().find(|i| i.type_id == 62), self.physics.as_ref().and_then(trees_now)) {
+                *item = now;
+            }
+            items
+        });
         // What stands in the world follows the world itself, as it did in
         // the recording once the tiles around the player had loaded: the
         // recorded world's own things, then the vehicles spawned since.
@@ -2936,6 +2997,15 @@ impl Sessions {
             Request::Other { type_id: 79, body } => self.collect_fish(index, &body),
             Request::Other { type_id: 7, body } => self.collect_loot(index, &body),
             Request::Other { type_id: 70, body } => self.begin_research(index, &body),
+            // sync_tree_velocity: event 173 to who asks (`sub_1406EF370`,
+            // case 0x68), nothing when that tree has no body any more.
+            Request::Other { type_id: 104, body } => {
+                let number = body.get(..4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+                let velocity = number.zip(self.physics.as_ref()).and_then(|(number, physics)| physics.fallen_tree_velocity(number));
+                if let (Some(number), Some(velocity)) = (number, velocity) {
+                    send_event(&mut self.peers[index], &Event::SyncTreeVelocity { number, velocity }, &mut self.log);
+                }
+            }
             // What the original only passes on (see `relay`): keys, ladders,
             // seats, gestures. Everybody in the game gets the event, the
             // sender too.
@@ -2964,6 +3034,12 @@ impl Sessions {
                 }
                 if type_id == 5 {
                     self.use_interactable(index, &body);
+                }
+                if type_id == 6 {
+                    self.carry_request(&body);
+                }
+                if type_id == 8 {
+                    self.throwing_request(index, &body);
                 }
                 if type_id == 16 {
                     self.attach_to_handle(index, &body);
@@ -3368,6 +3444,9 @@ impl Sessions {
             for (id, record) in ids.iter().zip(records) {
                 if let Some(vehicle) = world.spawned_mut().iter_mut().find(|v| v.id == *id) {
                     vehicle.record = record.clone();
+                    if let (Some(_), Some(physics)) = (record.transponder, &mut self.physics) {
+                        physics.board_mut().put_beacon(*id, transform.pos);
+                    }
                 }
             }
         }
@@ -3833,21 +3912,23 @@ impl Sessions {
         }
     }
 
-    /// `sub_140451B20` on the server's copy of a character, as far as the
-    /// port keeps what it frees, in its order: out of its seat
+    /// `sub_140451B20` (v1.15.33 `sub_1404A56E0`) on the server's copy of a
+    /// character, as far as the port keeps what it frees: both hands off
+    /// the handles (`+8576`, `+8568`) and what it carries (`+8464`) put
+    /// down (`session::carrying`); out of its seat
     /// (`sub_14044A400`: the seat's occupant cleared; the physics takes the
     /// seat's constraint away on the next pass), with no Lua callback; the
     /// rope it holds (`+16392`, `sub_140451120`: the soft rope destroyed,
     /// the record let go); the viewing scope it looks through (`+8584`:
     /// the scope's holder cleared, `record+1040 = 0`). Not kept here: the
-    /// handles it holds (`+8576`, `+8568`, `sub_1402E2B70`), the ladder
-    /// (`+8552`), carrying and being carried (`+8464`, `+8456`), the
-    /// stretcher and the bag (`+8528`, `+8536`) - none of which the port
-    /// has.
+    /// ladder (`+8552`), being carried (`+8456`), the stretcher and the bag
+    /// (`+8528`, `+8536`) - none of which the port has.
     pub(super) fn let_go_of_all(&mut self, character: u32) {
+        self.hands_off(character, None);
         if let Some(left) = self.seats.detach(character) {
             self.occupy(&left, false);
         }
+        self.put_down(character);
         if let Some(physics) = self.physics.as_mut() {
             physics.character_lets_go_of_ropes(character);
         }
@@ -3978,6 +4059,9 @@ impl Sessions {
             vehicle.streamed.fresh = true;
             self.empty_seats(one);
         }
+        // Its ropes to other vehicles go, those within its spawn wait for
+        // it (`sub_140657B70`).
+        self.part_ropes(&group, &group, true);
         let [x, y, z] = home.pos;
         self.info(format!("{label} sent vehicle {id} back to its workbench at ({x:.1}, {y:.1}, {z:.1}){others}"));
         // The sender beside the workbench's interactable: its peer as fast
@@ -3992,6 +4076,15 @@ impl Sessions {
             self.info(format!("{label} is put beside the workbench at ({x:.2}, {y:.2}, {z:.2})"));
             self.tell_moved(index, position, 0);
             self.host_teleport(sender, position);
+        }
+    }
+
+    /// The ropes of vehicles of a spawn that are put somewhere else, on the
+    /// server and for every player (event 186).
+    pub(crate) fn part_ropes(&mut self, group: &[u32], moved: &[u32], inside: bool) {
+        let told = self.physics.as_mut().map_or_else(Vec::new, |p| p.part_ropes(group, moved, inside));
+        for event in &told {
+            self.tell_everyone(event);
         }
     }
 
@@ -6413,6 +6506,100 @@ mod tests {
         // Who joins later is given it as it is.
         assert_eq!(s.world().unwrap().recorded(110).map(|b| u(b, 28)), Some(1));
         assert_eq!(s.counters.unhandled_requests, 0);
+    }
+
+    /// The ropes, nets and sails there are go into the second blob of event
+    /// 65 behind the recorded world's; the other blobs stay as they are.
+    #[test]
+    fn the_ropes_there_are_join_the_worlds_in_event_65() {
+        use sw_proto::ropes::{Corner, NetRecord, RopesBlob};
+        let net = |vehicle| {
+            let corners = [0, 1, 2, 3].map(|x| Corner { vehicle, body: 5, voxel: [x, 0, 0] });
+            NetRecord { corners, lengths: [2.25; 4], spread: 1.0, capacity: 512, set_length: false }
+        };
+        let with = |vehicle| RopesBlob { nets: [vec![], vec![net(vehicle)]], ..Default::default() };
+        let blobs = [vec![1], with(1).encode().unwrap(), vec![3], vec![4], vec![5], vec![6]];
+        let env = Event::LoadEnvState { blobs: blobs.clone() }.to_item().unwrap();
+        assert_eq!(with_ropes(&env, RopesBlob::default()), None);
+        let told = with_ropes(&env, with(2)).unwrap();
+        let Some(Event::LoadEnvState { blobs: mut now }) = Event::decode_body(65, &mut sw_proto::Reader::new(&told.body)) else { panic!() };
+        assert_eq!(RopesBlob::decode(&now[1]).unwrap().nets, [vec![], vec![net(1), net(2)]]);
+        now[1] = blobs[1].clone();
+        assert_eq!(now, blobs);
+    }
+
+    /// A tree that is down is down for who joins (event 62), in the save
+    /// and after a restart; who asks for its speed (request 104) is told it
+    /// (event 173), nobody else.
+    #[test]
+    fn a_fallen_tree_stays_down() {
+        const TREES: &str = "<p x=\"5\" y=\"20\" z=\"5\" w=\"1\"/><p x=\"9\" y=\"20\" z=\"5\" w=\"0.7\"/>";
+        let (mut s, cfg) = two_in_the_world();
+        let mut standing = sw_core::forest::Forest::default();
+        standing.add_tile(0, 0, TREES);
+        let item = |forest: &sw_core::forest::Forest| Event::LoadTreeStates { data: forest.state() }.to_item().unwrap();
+        crate::world::tests::add_recorded(s.world.as_mut().unwrap(), item(&standing));
+        s.set_physics(None);
+        s.physics.as_mut().unwrap().plant(TREES);
+        let saved = s.world_to_keep(None, &[]).unwrap();
+        assert!(!saved.events.iter().any(|e| e.type_id == 62), "all stand");
+        assert!(s.physics.as_mut().unwrap().fell(0, 1).is_some());
+        let down = item(s.physics.as_ref().unwrap().forest());
+        assert_ne!(down, item(&standing));
+        let out = tick(&mut s, &cfg, 2, 43, &[menu(104, vec![0; 4])]);
+        let told = of_type(&out, 2, 173);
+        assert_eq!((told.len(), told[0].len(), &told[0][..4]), (1, 16, &[0u8; 4][..]));
+        assert!(of_type(&out, 1, 173).is_empty());
+        let out = tick(&mut s, &cfg, 2, 43, &[menu(104, vec![7, 0, 0, 0])]);
+        assert!(of_type(&out, 2, 173).is_empty(), "no such tree");
+        // Who joins.
+        let mut out = tick(&mut s, &cfg, 3, 44, &[named("carol")]);
+        out.extend(tick(&mut s, &cfg, 3, 44, &[Message::SetLoaded]));
+        let given: Vec<PoolItem> = out
+            .iter()
+            .filter(|o| o.peer_id == 3)
+            .flat_map(|o| &o.messages)
+            .filter_map(|m| if let Message::Update(Update { events: Pool::Items(items), .. }) = m { Some(items) } else { None })
+            .flat_map(|items| items.iter().filter(|i| i.type_id == 62).cloned())
+            .collect();
+        assert_eq!(given, [down.clone()]);
+        // A restart.
+        let saved = s.world_to_keep(None, &[]).unwrap();
+        let (read, _) = crate::save::WorldSave::decode(&saved.encode()).unwrap();
+        let mut world = crate::world::tests::sample();
+        read.restore(&mut world, None, None);
+        assert_eq!(world.recorded(62), Some(&down.body[..]));
+        let mut next = Sessions::new();
+        next.set_world(world);
+        next.set_physics(None);
+        assert_eq!(next.world_to_keep(None, &[]).unwrap().events.iter().find(|e| e.type_id == 62), Some(&down), "kept before the forest is read");
+        next.physics.as_mut().unwrap().plant(TREES);
+        assert_eq!(item(next.physics.as_ref().unwrap().forest()), down);
+    }
+
+    /// An addon's explosion among the trees (`sub_1404F2320`): its shell
+    /// fells some of those within 100 m for a magnitude of 10, one in ten a
+    /// tick, and everybody is told each; none farther off.
+    #[test]
+    fn an_explosion_fells_trees_for_everybody() {
+        let trees: String = (0..40).map(|i| format!("<p x=\"{}\" y=\"20\" z=\"5\" w=\"1\"/>", if i < 20 { i } else { 130 + i })).collect();
+        let (mut s, cfg) = two_in_the_world();
+        s.set_physics(None);
+        s.physics.as_mut().unwrap().plant(&trees);
+        s.spawn_explosion([0.0, 20.0, 5.0], 10.0);
+        let mut told = [Vec::new(), Vec::new()];
+        for _ in 0..60 {
+            let out = tick(&mut s, &cfg, 2, 43, &[]);
+            for (told, peer) in told.iter_mut().zip([1, 2]) {
+                told.extend(of_type(&out, peer, 63));
+            }
+        }
+        let forest = s.physics.as_ref().unwrap().forest();
+        let down: Vec<usize> = (0..40).filter(|&t| forest.cells[0].is_down(t)).collect();
+        // It ends at 200 m: half of it never gets to those at 150 m.
+        assert!(!down.is_empty() && down.iter().all(|t| *t < 20), "{down:?}");
+        assert_eq!(told[0].len(), down.len());
+        assert_eq!(told[0], told[1]);
     }
 
     /// Each body's wind is of the weather as the tick found it: sampled

@@ -1630,7 +1630,7 @@ mod tests {
         .unwrap();
         let mut logic = Logic::of(&plan, &mut catalog);
         let handle = |logic: &Logic| logic.misc().list.iter().find(|p| p.class == CLASS_HANDLE).unwrap().work.clone();
-        assert!(logic.has_handle(0, [2, 0, 0]) && logic.has_handle(0, [4, 0, 0]) && !logic.has_handle(0, [6, 0, 0]));
+        assert!(logic.handle_place(0, [2, 0, 0]).is_some() && logic.handle_place(0, [4, 0, 0]).is_some() && logic.handle_place(0, [6, 0, 0]).is_none());
         assert!(logic.grab(0, [0, 0, 0], 7, true, false));
         // The same hand takes the hardpoint: it lets go of the handle
         // first, as `sub_14044CBC0` does; without the event's flag the

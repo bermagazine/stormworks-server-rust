@@ -33,8 +33,9 @@ builds.
 
 - **Connection:** Steam registration, server browser, password, whitelist,
   admins, bans, Steam ticket and DLC checks.
-- **Players:** characters, inventory, seats, chat, voice. A character is kept
-  between visits.
+- **Players:** characters, inventory, seats, chat, voice. Crates and other loose
+  objects are picked up, carried and thrown, and handles pull their vehicle. A
+  character is kept between visits.
 - **Vehicles:** spawning from a workbench or a file, returning to the editor,
   wheels, tracks, skis, engines (modular ones included), propellers, rotors,
   wings, rocket and jet engines, pistons, hinges, doors, winches, ropes, nets,
@@ -47,8 +48,9 @@ builds.
 - **Weapons:** guns, missiles, warheads, damage, fire, EMP.
 - **World:** the map is made from the `seed` as the original makes it, with the
   arid and space DLC lands; terrain and collisions from the game's data, waves,
-  weather, wind, time of day, tornadoes, buying islands. The world is saved every
-  10 minutes, on `?save` and at the end, and the next start goes on from it.
+  weather, wind, time of day, tornadoes, buying islands. Trees stop vehicles and
+  fall when hit hard or blown up. The world is saved every 10 minutes, on `?save`
+  and at the end, and the next start goes on from it.
 - **Career:** money, buying islands, paying for and refunding vehicles,
   ammunition prices, fuel stocks, loot, research.
 - **Addons:** `script.lua` of playlists, all 179 `server.*` functions,

@@ -56,9 +56,13 @@ pub struct Board {
     spilt: RefCell<Vec<([f64; 3], f32, u32)>>,
     spots: Vec<LaserSpot>,
     transponders: Vec<[f64; 3]>,
+    /// The transponders of vehicles that are not loaded: where the parts of
+    /// one sent when it was let go, or where the vehicle was when an addon
+    /// gave it one.
+    beacons: Vec<(u32, [f64; 3])>,
     pinged: Vec<u32>,
     next_spots: RefCell<Vec<LaserSpot>>,
-    next_transponders: RefCell<Vec<[f64; 3]>>,
+    next_transponders: RefCell<Vec<(u32, [f64; 3])>>,
     next_pinged: RefCell<Vec<u32>>,
     /// Every report of a vehicle by a radar this tick, in the order the
     /// radars made them, one for each (a vehicle reported twice is in it
@@ -79,10 +83,10 @@ impl Board {
         self.clock.elapsed = elapsed;
         self.sonar_sources.clear();
         std::mem::swap(&mut self.spots, self.next_spots.get_mut());
-        std::mem::swap(&mut self.transponders, self.next_transponders.get_mut());
         std::mem::swap(&mut self.pinged, self.next_pinged.get_mut());
         self.next_spots.get_mut().clear();
-        self.next_transponders.get_mut().clear();
+        self.transponders.clear();
+        self.transponders.extend(self.next_transponders.get_mut().drain(..).chain(self.beacons.iter().copied()).map(|(_, at)| at));
         self.next_pinged.get_mut().clear();
         self.reports.get_mut().clear();
         std::mem::swap(&mut self.radios, self.next_radios.get_mut());
@@ -115,6 +119,38 @@ impl Board {
             self.spill.add(at, amount, vehicle as i32);
         }
         std::mem::take(&mut self.spill)
+    }
+
+    /// A vehicle that is not loaded sends from `at`: an addon gave it a
+    /// transponder (`server.setVehicleTransponder`, v1.15.33
+    /// `sub_1405FFF10`; a vehicle component with one, `sub_140600D70`).
+    pub fn put_beacon(&mut self, vehicle: u32, at: [f64; 3]) {
+        self.beacons.push((vehicle, at));
+    }
+
+    /// A vehicle is let go: the transponders that sent stay where they
+    /// were. (The main loop, `sub_140702510`:1588-1690, drops the entries
+    /// no part holds only of vehicles that are loaded or are no more.)
+    pub fn keep_beacons(&mut self, vehicle: u32) {
+        let beacons = &mut self.beacons;
+        self.next_transponders.get_mut().retain(|&(id, at)| {
+            if id == vehicle {
+                beacons.push((id, at));
+            }
+            id != vehicle
+        });
+    }
+
+    /// A vehicle is loaded (`sub_140421620`:151-175) or is no more: its
+    /// beacons go. The flag of `setVehicleTransponder` is read by nothing.
+    pub fn drop_beacons(&mut self, vehicle: u32) {
+        self.beacons.retain(|(id, _)| *id != vehicle);
+    }
+
+    /// Where the transponders are that locators hear this tick, those of
+    /// the vehicles' parts and the beacons.
+    pub fn transponders(&self) -> &[[f64; 3]] {
+        &self.transponders
     }
 
     /// The reports of vehicles by radars this tick, taken off the board:
@@ -163,7 +199,7 @@ pub struct Left {
     /// to hold against what vehicles before it moved; not put on the board.
     pub(crate) rays: RefCell<Vec<([f64; 3], [f64; 3])>>,
     spots: RefCell<Vec<LaserSpot>>,
-    transponders: RefCell<Vec<[f64; 3]>>,
+    transponders: RefCell<Vec<(u32, [f64; 3])>>,
     pinged: RefCell<Vec<u32>>,
     reports: RefCell<Vec<u32>>,
     radios: RefCell<Vec<RadioRecord>>,
@@ -311,7 +347,7 @@ impl Sensing for Looking<'_> {
     }
 
     fn put_transponder(&self, at: [f64; 3]) {
-        self.out.transponders.borrow_mut().push(at);
+        self.out.transponders.borrow_mut().push((self.vehicle, at));
     }
 
     fn radar_contact(&self, vehicle: u32) {
