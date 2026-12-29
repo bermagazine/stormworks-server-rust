@@ -2872,6 +2872,9 @@ impl Sessions {
         if let Some(world) = &mut self.world {
             world.forget_peer(gone.peer_id);
         }
+        if let Some(tiles) = &mut self.tiles {
+            tiles.forget_peer(gone.peer_id);
+        }
         crate::alias::forget_peer(gone.peer_id);
         let how = match cause {
             LeaveCause::Quit => "left".to_owned(),

@@ -139,7 +139,7 @@ is the distance between the two vehicles, averaged over the whole scene:
 | Drives | 0.18 m |
 | Take-offs, towing, storms, sinking bodies | 0.52 m |
 | Long flights of aircraft | 16.4 m |
-| **All** | **0.11 m** (0.26 m before the fixes of December 2026, measured the same way) |
+| **All** | **0.10 m** (0.26 m before the fixes of December 2026, measured the same way) |
 
 Half of the scenes stay within 10 cm of the original for at least 6.7 seconds and
 within a metre for at least 20.6 seconds. The *average* over all scenes is 9.6 m: a few

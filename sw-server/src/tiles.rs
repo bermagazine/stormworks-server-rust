@@ -477,7 +477,7 @@ impl Tiles {
 
     /// Part 4 of `sub_140492620`: the states asked for of active tiles, to
     /// those who asked. What is asked of a tile off the grid is dropped;
-    /// the rest waits, also for a player who has gone.
+    /// the rest waits.
     fn answer(&mut self, players: &[Viewer], told: &mut Vec<Told>) {
         for w in 0..2 {
             let mut k = 0;
@@ -505,6 +505,15 @@ impl Tiles {
         let asked = &mut self.worlds[world_of(x)].asked;
         if !asked.contains(&(peer, x, y)) {
             asked.push((peer, x, y));
+        }
+    }
+
+    /// Forgets what a player who has gone asked for. The original keeps it
+    /// for ever, to no effect a client could see; here it would be looked
+    /// up every tick, and one client can ask for all 74 752 tiles.
+    pub fn forget_peer(&mut self, peer: u16) {
+        for grid in &mut self.worlds {
+            grid.asked.retain(|a| a.0 != peer);
         }
     }
 
@@ -1064,6 +1073,18 @@ mod tests {
         tiles.ask(2, 500, 0);
         tiles.step(&waiting, &[]);
         assert!(tiles.worlds.iter().all(|g| g.asked.is_empty()));
+    }
+
+    /// What a player asked for goes with the player, what others asked stays.
+    #[test]
+    fn who_goes_leaves_no_questions_behind() {
+        let mut tiles = world();
+        for (peer, x) in [(2, 90), (3, 90), (2, 91), (2, 160)] {
+            tiles.ask(peer, x, 0);
+        }
+        tiles.forget_peer(2);
+        let left: Vec<_> = tiles.worlds.iter().flat_map(|g| &g.asked).copied().collect();
+        assert_eq!(left, [(3, 90, 0)]);
     }
 
     /// A loaded no-sleep vehicle wants and keeps tiles as a player does.

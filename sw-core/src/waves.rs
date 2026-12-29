@@ -516,26 +516,26 @@ impl Mesh {
         }
     }
 
-    /// The mesh at `time` from `spectrum` (version `version`), velocities
-    /// from the moment a tick before.
-    fn build(&mut self, spectrum: &Spectrum, version: u64, time: f32, twiddles: &[C; N / 2]) {
-        self.build_after(None, spectrum, version, time, twiddles);
+    /// Whether it is built, of this spectrum and these two moments.
+    fn is_of(&self, version: u64, [before, time]: [f32; 2]) -> bool {
+        self.built && self.time == time && self.before_time == before && self.version == version
+    }
+
+    /// The mesh at the second of `times` from `spectrum` (version
+    /// `version`), velocities from the first, the moment a tick before.
+    fn build(&mut self, spectrum: &Spectrum, version: u64, times: [f32; 2], twiddles: &[C; N / 2]) {
+        self.build_after(None, spectrum, version, times, twiddles);
     }
 
     /// [`Mesh::build`], with `last` the mesh that is asked now: when that
     /// one is of the moment before, its positions are that moment's (the
     /// same numbers [`Mesh::vertices`] would give again).
-    fn build_after(&mut self, last: Option<&Mesh>, spectrum: &Spectrum, version: u64, time: f32, twiddles: &[C; N / 2]) {
-        let earlier = time - 1.0 / TICKS_PER_SECOND;
-        // The mesh of the tick before is the one built last: `tick / 60`
-        // in f32 and the time a sixtieth before it need not be equal to the
-        // last bit, which would build every mesh twice.
-        let same = |a: f32, b: f32| (a - b).abs() < 0.25 / TICKS_PER_SECOND;
-        if self.built && same(self.time, earlier) && self.version == version {
+    fn build_after(&mut self, last: Option<&Mesh>, spectrum: &Spectrum, version: u64, [earlier, time]: [f32; 2], twiddles: &[C; N / 2]) {
+        if self.built && self.time == earlier && self.version == version {
             std::mem::swap(&mut self.before, &mut self.positions);
-        } else if let Some(last) = last.filter(|m| m.built && same(m.time, earlier) && m.version == version) {
+        } else if let Some(last) = last.filter(|m| m.built && m.time == earlier && m.version == version) {
             self.before.copy_from_slice(&last.positions);
-        } else if !(self.before_built && same(self.before_time, earlier) && self.before_version == version) {
+        } else if !(self.before_built && self.before_time == earlier && self.before_version == version) {
             Mesh::vertices(&mut self.scratch, spectrum, earlier, twiddles, &mut self.before);
         }
         self.before_time = earlier;
@@ -945,6 +945,16 @@ pub struct Ocean {
     tick: u32,
     time: f32,
     next_time: f32,
+    /// The moments the velocities of those two meshes are taken from:
+    /// that of the mesh of the tick before, built here or not, as the
+    /// original takes the positions of its last job (`weather_waves.md`
+    /// 2.4). Not a sixtieth of a second before `time`: after days of ticks
+    /// an f32 of seconds steps by more than that, the time stands in some
+    /// ticks and jumps in others, and only from mesh to mesh is the speed
+    /// right on the average. Where the clock itself jumped (a new sea), a
+    /// sixtieth before: the water would move by the whole jump in a tick.
+    before: f32,
+    next_before: f32,
     pub special: Special,
     /// The map of the waves' scale over the world (`O+522408`); none: 1.0
     /// everywhere.
@@ -987,6 +997,8 @@ impl Ocean {
             tick: 0,
             time: 0.0,
             next_time: 0.0,
+            before: -1.0 / TICKS_PER_SECOND,
+            next_before: -1.0 / TICKS_PER_SECOND,
             special: Special::default(),
             scale: None,
             twiddles,
@@ -1064,6 +1076,7 @@ impl Ocean {
     pub fn advance(&mut self, tick: u32) {
         self.special.advance(tick);
         self.time = self.next_time;
+        self.before = self.next_before;
         if self.active_version != self.version {
             self.active.clone_from(&self.spectrum);
             self.active_version = self.version;
@@ -1073,9 +1086,10 @@ impl Ocean {
         // The mesh built ahead for this tick, when there is one.
         let mesh = self.mesh.get_mut().unwrap_or_else(|e| e.into_inner());
         let next = self.next.get_mut().unwrap_or_else(|e| e.into_inner());
-        if next.built && next.time == self.time && next.version == self.active_version {
+        if next.is_of(self.active_version, [self.before, self.time]) {
             std::mem::swap(mesh, next);
         }
+        let follows = tick == self.tick.wrapping_add(1);
         self.tick = tick;
         let d = [self.target_wind[0] - self.wind[0], self.target_wind[1] - self.wind[1]];
         let gap = (d[0] * d[0] + d[1] * d[1]).sqrt();
@@ -1091,13 +1105,14 @@ impl Ocean {
             self.version += 1;
         }
         self.next_time = tick as f32 / TICKS_PER_SECOND;
+        self.next_before = if follows { self.time } else { self.next_time - 1.0 / TICKS_PER_SECOND };
     }
 
     /// The mesh being asked, when it is this moment's: many places can be
     /// asked while it is held ([`Ocean::water_held`]).
     fn hold(&self) -> Option<std::sync::RwLockReadGuard<'_, Mesh>> {
         let mesh = self.mesh.read().unwrap_or_else(|e| e.into_inner());
-        (mesh.built && mesh.time == self.time && mesh.version == self.active_version).then_some(mesh)
+        mesh.is_of(self.active_version, [self.before, self.time]).then_some(mesh)
     }
 
     /// The water at a place (`sub_1401D2B30`).
@@ -1130,8 +1145,8 @@ impl Ocean {
                 // Not held while it is changed.
                 *held = None;
                 let mut mesh = self.mesh.write().unwrap_or_else(|e| e.into_inner());
-                if !mesh.built || mesh.time != self.time || mesh.version != self.active_version {
-                    mesh.build(&self.active, self.active_version, self.time, &self.twiddles);
+                if !mesh.is_of(self.active_version, [self.before, self.time]) {
+                    mesh.build(&self.active, self.active_version, [self.before, self.time], &self.twiddles);
                 }
                 mesh.under(x, z)
             }
@@ -1156,7 +1171,7 @@ impl Ocean {
     /// mesh the first question of that tick would build - of the spectrum
     /// as it is now and of the time `advance` set for it - only made while
     /// the tick has nothing else to do (its physics step is in the air).
-    /// Nothing when the sea was not asked this tick, makes no waves, or
+    /// Nothing when nobody asked the sea this tick, it makes no waves, or
     /// the mesh is there already.
     pub fn prepare(&self) {
         // `SW_SEA_AHEAD=0`: not built ahead (for measuring what it saves).
@@ -1165,14 +1180,19 @@ impl Ocean {
             return;
         }
         let now = self.mesh.read().unwrap_or_else(|e| e.into_inner());
-        if !(now.built && now.time == self.time && now.version == self.active_version) || self.spectrum.is_still() {
+        if !now.is_of(self.active_version, [self.before, self.time]) || self.spectrum.is_still() {
+            return;
+        }
+        // A mesh made ahead is there without anybody having asked: that alone
+        // would have the sea built for ever after its first question.
+        if !now.asked.iter().any(|a| a.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
         }
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        if next.built && next.time == self.next_time && next.version == self.version {
+        if next.is_of(self.version, [self.next_before, self.next_time]) {
             return;
         }
-        next.build_after(Some(&now), &self.spectrum, self.version, self.next_time, &self.twiddles);
+        next.build_after(Some(&now), &self.spectrum, self.version, [self.next_before, self.next_time], &self.twiddles);
         next.fill_as(&now);
     }
 
@@ -1426,6 +1446,74 @@ mod tests {
                 let (a, b) = (lazy.water(at), ahead.water(at));
                 assert_eq!((a.height.to_bits(), a.velocity.map(f32::to_bits)), (b.height.to_bits(), b.velocity.map(f32::to_bits)), "tick {tick}, after preparing");
             }
+        }
+    }
+
+    /// What the sea answers does not depend on whether it was asked the tick
+    /// before: one asked every tick and one asked now and then, at tick
+    /// numbers a server reaches in an hour, give the same bits.
+    #[test]
+    fn the_seas_answers_do_not_depend_on_who_asked_before() {
+        for start in [1u32, 17_000, 216_000, 5_000_000, 12_000_000, 20_000_000, 40_000_000] {
+            let (mut always, mut seldom) = (Ocean::new(7), Ocean::new(7));
+            for tick in start..start + 150 {
+                for sea in [&mut always, &mut seldom] {
+                    sea.set_params([0.05, 0.02, if tick < start + 60 { 0.6 } else { 0.9 }]);
+                    sea.advance(tick);
+                }
+                let at = [3.0 + f64::from(tick % 97), 0.0, -8.0];
+                let a = always.water(at);
+                if tick % 5 != 2 && tick % 11 > 3 {
+                    let b = seldom.water(at);
+                    assert_eq!((a.height.to_bits(), a.velocity.map(f32::to_bits)), (b.height.to_bits(), b.velocity.map(f32::to_bits)), "tick {tick}");
+                }
+                always.prepare();
+                seldom.prepare();
+            }
+        }
+    }
+
+    /// The water moves as fast after a week of ticks as after an hour: the
+    /// speeds of a second, as large as they are together, stay what they
+    /// were, though an f32 of seconds then stands for ticks and jumps.
+    #[test]
+    fn the_water_still_moves_after_a_week() {
+        let speed = |start: u32| {
+            let mut sea = Ocean::new(7);
+            let mut sum = 0.0;
+            for tick in start..start + 1200 {
+                sea.set_params([0.05, 0.02, 0.6]);
+                sea.advance(tick);
+                if tick > start + 600 {
+                    let v = sea.water([20.0, 0.0, 30.0]).velocity;
+                    let w = sea.water([-60.0, 0.0, 10.0]).velocity;
+                    sum += f64::from(v[1].abs() + w[1].abs());
+                }
+            }
+            sum / 1200.0
+        };
+        let hour = speed(216_000);
+        for days in [2u32, 4, 7] {
+            let then = speed(days * 24 * 216_000);
+            assert!((then / hour - 1.0).abs() < 0.35, "{days} days: {then} against {hour}");
+        }
+    }
+
+    /// A sea nobody asks any more is not built any more: a mesh made ahead
+    /// is taken at the next tick whether or not somebody then asks it, and
+    /// is no reason for another one by itself.
+    #[test]
+    fn a_sea_that_is_no_longer_asked_is_not_built_ahead() {
+        let mut sea = Ocean::new(7);
+        for tick in 1..=30u32 {
+            sea.set_params([0.05, 0.02, 0.6]);
+            sea.advance(tick);
+            if tick < 20 {
+                sea.height(3.0, 4.0);
+            }
+            sea.prepare();
+            let next = sea.next.lock().unwrap();
+            assert_eq!(next.is_of(sea.version, [sea.next_before, sea.next_time]), tick < 20, "tick {tick}");
         }
     }
 
@@ -1683,7 +1771,7 @@ mod tests {
         let a = 0.01;
         let ocean = one_wave(32, 33, a);
         let mut mesh = Mesh::default();
-        mesh.build(&ocean.active, 1, 0.0, &ocean.twiddles);
+        mesh.build(&ocean.active, 1, [-1.0 / TICKS_PER_SECOND, 0.0], &ocean.twiddles);
         let y = |mesh: &Mesh, c: usize| mesh.positions[V * 10 + c][1];
         assert!(close(y(&mesh, 32), -0.01, 1e-6), "{}", y(&mesh, 32));
         assert!(close(y(&mesh, 0), 0.01, 1e-6), "{}", y(&mesh, 0));
@@ -1693,7 +1781,7 @@ mod tests {
         assert!(close(mesh.positions[V * 10 + 48][0], 62.5 + 0.01, 1e-6), "{:?}", mesh.positions[V * 10 + 48]);
         // The 65th column repeats the first, 250 m on.
         assert!(close(mesh.positions[V * 3 + 64][0] - mesh.positions[V * 3][0], 250.0, 1e-6));
-        mesh.build(&ocean.active, 1, 1.0, &ocean.twiddles);
+        mesh.build(&ocean.active, 1, [1.0 - 1.0 / TICKS_PER_SECOND, 1.0], &ocean.twiddles);
         let phi = 15.0 * 0.031_415_928f64;
         assert!(close(y(&mesh, 32), -0.01 * phi.cos(), 1e-6), "{}", y(&mesh, 32));
     }
