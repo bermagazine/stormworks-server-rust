@@ -81,7 +81,7 @@ impl Physics {
             // Each vehicle in turn, until a piece is taken.
             'vehicles: for w in 0..vehicles.len() {
                 let Some(logic) = vehicles[w].logic.as_ref() else { continue };
-                let Some(at) = self.bodies.iter().position(|b| b.vehicle == vehicles[w].id) else { continue };
+                let Some(at) = self.places.of(vehicles[w].id) else { continue };
                 let body = &self.bodies[at];
                 let mut hits: Vec<Hit> = Vec::new();
                 for (b, &piece) in body.piece_of.iter().enumerate() {
@@ -158,7 +158,7 @@ impl Physics {
         for vehicle in vehicles.iter_mut() {
             let id = vehicle.id;
             let Some(steam) = vehicle.logic.as_mut().map(|l| l.steam_mut()) else { continue };
-            let Some(at) = self.bodies.iter().position(|b| b.vehicle == id) else { continue };
+            let Some(at) = self.places.of(id) else { continue };
             let body = &self.bodies[at];
             for part in 0..steam.parts.len() as u32 {
                 let p = &steam.parts[part as usize];

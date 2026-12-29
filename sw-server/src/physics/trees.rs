@@ -126,3 +126,15 @@ impl Physics {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl Trees {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Trees.trunks", self.trunks.len()),
+            ("Trees.boxes", self.boxes.len()),
+            ("Trees.changes", self.changes.len()),
+        ]
+    }
+}

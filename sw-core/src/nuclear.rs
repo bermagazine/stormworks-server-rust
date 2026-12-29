@@ -591,6 +591,20 @@ impl Nuclear {
         }
         state[40] = u8::from(part.fire);
     }
+
+    /// The other way about.
+    pub fn read_state(&mut self, index: u32, numbers: &mut [f32], state: &[u8]) {
+        use crate::state::f32_at;
+        let Some(part) = self.parts.get_mut(index as usize).filter(|_| state.len() == 41) else { return };
+        for (k, at) in [8usize, 16].into_iter().enumerate() {
+            if let Some(v) = numbers.get_mut(part.outputs[k] as usize) {
+                *v = f32_at(state, at);
+            }
+        }
+        (part.temp, part.react, part.react_next, part.insert, part.fuel_factor) =
+            (f32_at(state, 20), f32_at(state, 24), f32_at(state, 28), f32_at(state, 32), f32_at(state, 36));
+        part.fire = state[40] != 0;
+    }
 }
 
 /// An assembly's rod and its compartment share heat (case 0,

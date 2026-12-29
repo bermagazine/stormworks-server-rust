@@ -32,6 +32,7 @@
 #include "lundump.h"
 #include "lvm.h"
 #include "lzio.h"
+#include "swwatch.h"
 
 
 
@@ -137,11 +138,14 @@ int luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
   unsigned short oldnCcalls = L->nCcalls;
   struct lua_longjmp lj;
   lj.status = LUA_OK;
+  lua_State *outer = sw_lua_running;  /* stormworks-rs: see swwatch.h */
+  sw_lua_running = L;
   lj.previous = L->errorJmp;  /* chain new error handler */
   L->errorJmp = &lj;
   LUAI_TRY(L, &lj,
     (*f)(L, ud);
   );
+  sw_lua_running = outer;
   L->errorJmp = lj.previous;  /* restore old error handler */
   L->nCcalls = oldnCcalls;
   return lj.status;

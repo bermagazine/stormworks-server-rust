@@ -62,4 +62,20 @@ impl Logic {
             }
         }
     }
+
+    /// The other way about: the lamps whose count a state has.
+    pub(super) fn read_flickers(&mut self, places: &[(usize, usize)], block: &[u8]) {
+        self.flickers.0.clear();
+        for (part, (p, &(at, len))) in self.parts.iter().zip(places).enumerate() {
+            let end = match p.kind {
+                Kind::LightDynamic(_) => len.saturating_sub(12),
+                Kind::Light { .. } | Kind::ColourLight(_) | Kind::Indicator { .. } => len,
+                _ => continue,
+            };
+            let count = end.checked_sub(4).and_then(|from| block.get(at + from..at + end)).map_or(0, |field| crate::state::u32_at(field, 0));
+            if count != 0 {
+                self.flickers.0.insert(part as u32, count);
+            }
+        }
+    }
 }

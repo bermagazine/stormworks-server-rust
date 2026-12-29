@@ -596,6 +596,65 @@ impl Moving {
             _ => {}
         }
     }
+
+    /// The other way about.
+    pub fn read_state(&mut self, which: Which, state: &[u8], bools: &mut [bool], numbers: &mut [f32], net: &mut Net, power: &mut Grid) {
+        use crate::state::f32_at;
+        let len = state.len();
+        match which {
+            Which::Disc(i) if len == 62 => {
+                let d = &mut self.discs[i as usize];
+                bools[d.brake as usize] = state[8] != 0;
+                crate::drive::train::read_slot(state, 9, net.slots.get_mut(d.slot as usize));
+                numbers[d.variable as usize] = f32_at(state, 37);
+                numbers[d.steering as usize] = f32_at(state, 45);
+                d.state.is_on = state[49] != 0;
+                d.state.steering_rotation = f32_at(state, 50);
+                d.state.prev_rotation = f32_at(state, 54);
+                d.state.rotation_speed = f32_at(state, 58);
+            }
+            Which::Door(i) => {
+                let d = &mut self.doors[i as usize];
+                match (d.params.class, len) {
+                    (door::CLASS_DOOR, 26) => {
+                        bools[d.input as usize] = state[8] != 0;
+                        d.state.is_on = state[25] != 0;
+                    }
+                    (door::CLASS_DOCK, 63) => {
+                        bools[d.input as usize] = state[8] != 0;
+                        if let Some(k) = &mut d.dock {
+                            bools[k.attract as usize] = state[13] != 0;
+                            bools[k.connected as usize] = state[18] != 0;
+                            bools[k.bool_in as usize] = state[23] != 0;
+                            bools[k.bool_out as usize] = state[28] != 0;
+                            numbers[k.number_in as usize] = f32_at(state, 33);
+                            numbers[k.number_out as usize] = f32_at(state, 41);
+                            k.is_attract = state[62] != 0;
+                        }
+                        crate::drive::power::read_slot(state, 45, power.slots.get_mut(d.electric as usize));
+                        d.state.is_on = state[61] != 0;
+                    }
+                    (door::CLASS_MANUAL_HINGED | door::CLASS_MANUAL_SLIDING, 11) => {
+                        bools[d.input as usize] = state[8] != 0;
+                        d.state.is_on = state[9] != 0;
+                        d.state.is_open = state[10] != 0;
+                    }
+                    _ => {}
+                }
+            }
+            Which::Ski(i) if len == 12 => numbers[self.skis[i as usize].input as usize] = f32_at(state, 8),
+            Which::Winch(i) if len == 180 => {
+                let w = &mut self.winches[i as usize];
+                bools[w.down as usize] = state[138] != 0;
+                bools[w.up as usize] = state[143] != 0;
+                numbers[w.output as usize] = f32_at(state, 148);
+                // The file has it beside this as `cable_position`
+                // (`sub_1403496F0`), which is what the output gives.
+                w.state.cable_position = f32_at(state, 148);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What a docked dock door hands its partner each tick (`sub_1402ECDD0`,

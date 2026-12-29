@@ -122,7 +122,7 @@ pub fn orientation(m: &[i32; 9]) -> Option<u32> {
     for column in 0..3 {
         let c = &m[3 * column..3 * column + 3];
         let row = c.iter().position(|v| *v != 0)?;
-        if c[row].abs() != 1 || c.iter().filter(|v| **v != 0).count() != 1 {
+        if c[row].unsigned_abs() != 1 || c.iter().filter(|v| **v != 0).count() != 1 {
             return None;
         }
         rows[column] = row;
@@ -165,7 +165,8 @@ pub fn turn_of(packed: u32) -> Option<usize> {
 }
 
 fn apply(m: &[i32; 9], v: [i32; 3]) -> [i32; 3] {
-    [0, 1, 2].map(|i| m[i] * v[0] + m[3 + i] * v[1] + m[6 + i] * v[2])
+    // Of a document's numbers, which may be any.
+    [0, 1, 2].map(|i| (0..3).fold(0i32, |sum, k| sum.wrapping_add(m[3 * k + i].wrapping_mul(v[k]))))
 }
 
 /// The product of two matrices of columns: `a` after `b`.
@@ -187,7 +188,7 @@ pub fn plane(solid: &Solid) -> Option<([i32; 3], i32)> {
     let &(normal, corner) = SHAPES.get(id as usize).filter(|_| id != 0)?;
     let m = matrix(orientation)?;
     let (n, c) = (apply(&m, normal), apply(&m, corner));
-    Some((n, (0..3).map(|i| n[i] * (2 * solid.position[i] + c[i])).sum()))
+    Some((n, (0..3).fold(0i32, |sum, i| sum.wrapping_add(n[i].wrapping_mul(solid.position[i].wrapping_mul(2).wrapping_add(c[i]))))))
 }
 
 /// How far the original draws the faces of a sloped region in before it

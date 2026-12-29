@@ -386,7 +386,8 @@ impl CellTree {
 pub fn depth_limit(largest: f64) -> u32 {
     let mut limit = 10i32;
     let mut side = largest as f32;
-    while side > 8.0 {
+    // (Nothing below 0 tells it from -1, and an endless box ends here.)
+    while side > 8.0 && limit >= 0 {
         side *= 0.5;
         limit -= 1;
     }
@@ -646,6 +647,7 @@ mod tests {
     fn the_original_walk_counts_cubes_down_to_its_limit() {
         assert_eq!((depth_limit(4.0), depth_limit(8.0), depth_limit(8.5), depth_limit(126.0), depth_limit(300.0)), (10, 10, 9, 6, 4));
         assert_eq!(depth_limit(8.0 * 2048.0), u32::MAX);
+        assert_eq!((depth_limit(f64::INFINITY), depth_limit(1e300), depth_limit(f64::NAN)), (u32::MAX, u32::MAX, 10));
         // A box of 2 x 1 x 4 m (under 8 m: every cube down to a cell):
         // the same amount under water as cell by cell; the point pushed at
         // from cube middles.

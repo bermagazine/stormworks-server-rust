@@ -157,6 +157,20 @@ impl LightDynamic {
         state[len - 8..len - 4].copy_from_slice(&self.input_rotation.to_le_bytes());
         state[len - 4..].copy_from_slice(&numbers[self.pivot as usize].to_le_bytes());
     }
+
+    /// The other way about.
+    pub fn read_state(&mut self, bools: &mut [bool], numbers: &mut [f32], power: &mut Grid, state: &[u8]) {
+        let len = state.len();
+        if len != 178 && len != 322 {
+            return;
+        }
+        bools[self.input as usize] = state[8] != 0;
+        crate::drive::power::read_slot(state, 145, power.slots.get_mut(self.electric as usize));
+        self.light_is_on = state[len - 17] != 0;
+        self.light_rotation = crate::state::f32_at(state, len - 12);
+        self.input_rotation = crate::state::f32_at(state, len - 8);
+        numbers[self.pivot as usize] = crate::state::f32_at(state, len - 4);
+    }
 }
 
 /// A colour light (class 38 of `composite_type` 0 `small_light_rgb` or
@@ -214,6 +228,16 @@ impl ColourLight {
         crate::drive::power::write_slot(state, len - 21, power.slots.get(self.electric as usize));
         state[len - 5] = u8::from(self.light_is_on);
     }
+
+    /// The other way about.
+    pub fn read_state(&mut self, power: &mut Grid, state: &[u8]) {
+        let len = state.len();
+        if len != 302 {
+            return;
+        }
+        crate::drive::power::read_slot(state, len - 21, power.slots.get_mut(self.electric as usize));
+        self.light_is_on = state[len - 5] != 0;
+    }
 }
 
 /// A manual valve (`water_component_type` 21) or manual pump (22) of class
@@ -247,6 +271,13 @@ impl Valve {
     pub fn write_state(&self, state: &mut [u8]) {
         if state.len() == 583 {
             state[380] = u8::from(self.input_interactive);
+        }
+    }
+
+    /// The other way about.
+    pub fn read_state(&mut self, state: &[u8]) {
+        if state.len() == 583 {
+            self.input_interactive = state[380] != 0;
         }
     }
 }

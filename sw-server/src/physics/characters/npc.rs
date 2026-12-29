@@ -581,7 +581,7 @@ impl Physics {
     pub(in crate::physics) fn seat_velocity(&self, vehicles: &[Vehicle], seat: &SeatAt) -> Option<[f32; 3]> {
         let at = seat.voxel.map(|v| f64::from(v as f32 * 0.25));
         let at = self.place_in_world(vehicles, Place { position: at, vehicle: seat.vehicle, body: seat.body })?;
-        let b = self.bodies.iter().find(|b| b.vehicle == seat.vehicle)?;
+        let b = self.places.of(seat.vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(seat.body as usize)?)?;
         self.space.velocity_at(p.id, at).map(|v| v.map(|v| v as f32))
     }

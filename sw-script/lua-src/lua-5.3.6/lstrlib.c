@@ -81,28 +81,33 @@ static int str_sub (lua_State *L) {
 }
 
 
-static int str_reverse (lua_State *L) {
-  size_t l, i;
-  luaL_Buffer b;
-  const char *s = luaL_checklstring(L, 1, &l);
-  char *p = luaL_buffinitsize(L, &b, l);
-  for (i = 0; i < l; i++)
-    p[i] = s[l - i - 1];
-  luaL_pushresultsize(&b, l);
-  return 1;
-}
-
-
-/* stormworks-rs: functions here and in ltablib.c that may take long call
-** 'sw_lua_steps' now and then, which looks at the time of a mod's part's
-** script and may raise an error (sw-script/src/component.rs sets it;
-** a microcontroller's script goes on as it did).
+/* stormworks-rs: what may take long here, in ltablib.c and in lvm.c calls
+** 'sw_lua_steps' now and then, which looks at the script's time and may
+** raise an error (sw-script/src/lib.rs, 'library_steps').
 */
+#include "swwatch.h"
 void (*sw_lua_steps) (lua_State *L) = 0;
 #define SW_STEPS	0x4000
 #define sw_steps(L,count,n) \
 	{ if (((count) += (n)) >= SW_STEPS) { (count) = 0; \
 	    if (sw_lua_steps) sw_lua_steps(L); } }
+/* the same for the 'i'-th byte of a string */
+#define sw_byte(L,i) \
+	{ if (((i) & 0xFFFF) == 0xFFFF && sw_lua_steps) sw_lua_steps(L); }
+
+
+static int str_reverse (lua_State *L) {
+  size_t l, i;
+  luaL_Buffer b;
+  const char *s = luaL_checklstring(L, 1, &l);
+  char *p = luaL_buffinitsize(L, &b, l);
+  for (i = 0; i < l; i++) {
+    sw_byte(L, i);
+    p[i] = s[l - i - 1];
+  }
+  luaL_pushresultsize(&b, l);
+  return 1;
+}
 
 
 static int str_lower (lua_State *L) {
@@ -111,9 +116,10 @@ static int str_lower (lua_State *L) {
   luaL_Buffer b;
   const char *s = luaL_checklstring(L, 1, &l);
   char *p = luaL_buffinitsize(L, &b, l);
-  i = 0; sw_steps(L, i, l);
-  for (i=0; i<l; i++)
+  for (i=0; i<l; i++) {
+    sw_byte(L, i);
     p[i] = tolower(uchar(s[i]));
+  }
   luaL_pushresultsize(&b, l);
   return 1;
 }
@@ -125,9 +131,10 @@ static int str_upper (lua_State *L) {
   luaL_Buffer b;
   const char *s = luaL_checklstring(L, 1, &l);
   char *p = luaL_buffinitsize(L, &b, l);
-  i = 0; sw_steps(L, i, l);
-  for (i=0; i<l; i++)
+  for (i=0; i<l; i++) {
+    sw_byte(L, i);
     p[i] = toupper(uchar(s[i]));
+  }
   luaL_pushresultsize(&b, l);
   return 1;
 }
@@ -483,6 +490,7 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
             if (*p != '[')
               luaL_error(ms->L, "missing '[' after '%%f' in pattern");
             ep = classend(ms, p);  /* points to what is next */
+            sw_steps(ms->L, ms->steps, (size_t)(ep - p) / 8);
             previous = (s == ms->src_init) ? '\0' : *(s - 1);
             if (!matchbracketclass(uchar(previous), p, ep - 1) &&
                matchbracketclass(uchar(*s), p, ep - 1)) {
@@ -733,6 +741,7 @@ static void add_s (MatchState *ms, luaL_Buffer *b, const char *s,
   lua_State *L = ms->L;
   const char *news = lua_tolstring(L, 3, &l);
   for (i = 0; i < l; i++) {
+    sw_steps(L, ms->steps, 1);
     if (news[i] != L_ESC)
       luaL_addchar(b, news[i]);
     else {
@@ -769,6 +778,7 @@ static void add_value (MatchState *ms, luaL_Buffer *b, const char *s,
     case LUA_TTABLE: {
       push_onecapture(ms, 0, s, e);
       lua_gettable(L, 3);
+      sw_look(L);
       break;
     }
     default: {  /* LUA_TNUMBER or LUA_TSTRING */
@@ -935,6 +945,7 @@ static int lua_number2strx (lua_State *L, char *buff, int sz,
 static void addquoted (luaL_Buffer *b, const char *s, size_t len) {
   luaL_addchar(b, '"');
   while (len--) {
+    sw_byte(b->L, len);
     if (*s == '"' || *s == '\\' || *s == '\n') {
       luaL_addchar(b, '\\');
       luaL_addchar(b, *s);
@@ -1046,9 +1057,11 @@ static int str_format (lua_State *L) {
   size_t sfl;
   const char *strfrmt = luaL_checklstring(L, arg, &sfl);
   const char *strfrmt_end = strfrmt+sfl;
+  size_t steps = 0;
   luaL_Buffer b;
   luaL_buffinit(L, &b);
   while (strfrmt < strfrmt_end) {
+    sw_steps(L, steps, 1);
     if (*strfrmt != L_ESC)
       luaL_addchar(&b, *strfrmt++);
     else if (*++strfrmt == L_ESC)
@@ -1360,11 +1373,13 @@ static int str_pack (lua_State *L) {
   const char *fmt = luaL_checkstring(L, 1);  /* format string */
   int arg = 1;  /* current argument to pack */
   size_t totalsize = 0;  /* accumulate total size of result */
+  size_t steps = 0;
   initheader(L, &h);
   lua_pushnil(L);  /* mark to separate arguments from string buffer */
   luaL_buffinit(L, &b);
   while (*fmt != '\0') {
     int size, ntoalign;
+    sw_steps(L, steps, 1);
     KOption opt = getdetails(&h, totalsize, &fmt, &size, &ntoalign);
     totalsize += ntoalign + size;
     while (ntoalign-- > 0)
@@ -1406,8 +1421,10 @@ static int str_pack (lua_State *L) {
         luaL_argcheck(L, len <= (size_t)size, arg,
                          "string longer than given size");
         luaL_addlstring(&b, s, len);  /* add string */
-        while (len++ < (size_t)size)  /* pad extra space */
+        while (len++ < (size_t)size) {  /* pad extra space */
+          sw_byte(L, len);
           luaL_addchar(&b, LUAL_PACKPADBYTE);
+        }
         break;
       }
       case Kstring: {  /* strings with length count */
@@ -1445,9 +1462,11 @@ static int str_packsize (lua_State *L) {
   Header h;
   const char *fmt = luaL_checkstring(L, 1);  /* format string */
   size_t totalsize = 0;  /* accumulate total size of result */
+  size_t steps = 0;
   initheader(L, &h);
   while (*fmt != '\0') {
     int size, ntoalign;
+    sw_steps(L, steps, 1);
     KOption opt = getdetails(&h, totalsize, &fmt, &size, &ntoalign);
     size += ntoalign;  /* total space used by option */
     luaL_argcheck(L, totalsize <= MAXSIZE - size, 1,
@@ -1507,10 +1526,12 @@ static int str_unpack (lua_State *L) {
   const char *data = luaL_checklstring(L, 2, &ld);
   size_t pos = (size_t)posrelat(luaL_optinteger(L, 3, 1), ld) - 1;
   int n = 0;  /* number of results */
+  size_t steps = 0;
   luaL_argcheck(L, pos <= ld, 3, "initial position out of string");
   initheader(L, &h);
   while (*fmt != '\0') {
     int size, ntoalign;
+    sw_steps(L, steps, 1);
     KOption opt = getdetails(&h, pos, &fmt, &size, &ntoalign);
     if ((size_t)ntoalign + size > ~pos || pos + ntoalign + size > ld)
       luaL_argerror(L, 2, "data string too short");

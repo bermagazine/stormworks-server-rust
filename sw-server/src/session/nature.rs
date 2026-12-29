@@ -81,8 +81,7 @@ impl Sessions {
     /// place erupts, unless that is east of 156 km. The addons hear of it
     /// with the script's matrix.
     pub(crate) fn spawn_volcano(&mut self, at: &Matrix) -> bool {
-        let km = (at[12] * 0.001 + 0.5).floor();
-        if (1000 * ((km * 1000.0 / 1000.0 + 0.5).floor() as i32)) as f32 > 156_000.0 {
+        if disasters::in_second_world([at[12], at[13], at[14]]) {
             return false;
         }
         self.erupt([at[12], at[13], at[14]], Some(at))

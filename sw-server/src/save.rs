@@ -8,13 +8,19 @@
 //! account, each in the form it travels in (`Object::encode`). With `--persist`, event 98
 //! also carries the shared money and research points in `world.bin`.
 //!
-//! The file is this server's own, not the original's:
+//! The file is this server's own, not the original's, and has an entry for
+//! each player; `addons.bin`, with one for each addon's `g_savedata`, is
+//! made the same way:
 //!
 //! ```text
-//! "stormworks-rs players 1\n"
+//! "stormworks-rs players 2\n" ("stormworks-rs g_savedata 2\n")
 //! u32 count
-//! count x { u64 account, u32 length, the character }
+//! count x { u32 length, u32 CRC-32 of the entry, the entry }
+//! a player's entry: u64 account, the character
 //! ```
+//!
+//! An entry that is damaged costs only itself: the file is copied aside
+//! ([`open_players`], [`open_addons`]) and saving goes on.
 //!
 //! And, when asked for (`--persist`), what the players changed in the
 //! world: the time of day and the menu's settings, the islands they own,
@@ -39,56 +45,129 @@ use sw_proto::{Object, PoolItem, Transform};
 
 use crate::config::ServerConfig;
 use crate::handshake::{server_dlc_flags, DLC_ARID, DLC_SPACE, DLC_WEAPONS};
-use crate::vehicle::{Definition, FromWorkbench, Record, Vehicle, VehicleState};
+use crate::streamer;
+use crate::vehicle::{Definition, FromWorkbench, KeptState, Record, Vehicle, VehicleState};
 use crate::world::World;
 
-const MAGIC: &[u8] = b"stormworks-rs players 1\n";
+const PLAYERS_MAGIC: &[u8] = b"stormworks-rs players 2\n";
+const ADDONS_MAGIC: &[u8] = b"stormworks-rs g_savedata 2\n";
+/// The players' file before its entries had checksums: count x { u64
+/// account, u32 length, the character }.
+const PLAYERS_MAGIC_OLD: &[u8] = b"stormworks-rs players 1\n";
 
 /// The DLCs that are land.
 const LANDS: u32 = DLC_ARID | DLC_SPACE;
 
-/// More than this many characters is not a file of ours.
-const MAX_CHARACTERS: usize = 100_000;
+/// A file of entries that do not depend on one another.
+fn write_entries(magic: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Out(magic.to_vec());
+    out.u32(entries.len() as u32);
+    for entry in entries {
+        out.u32(entry.len() as u32);
+        out.u32(crc32(entry));
+        out.0.extend(entry);
+    }
+    out.0
+}
+
+/// The entries of [`write_entries`] after the magic that are as they were
+/// written, and how many are not (at least 1 when anything is damaged).
+/// Behind a damaged one the next is looked for byte by byte.
+fn read_entries(rest: &[u8]) -> (Vec<&[u8]>, usize) {
+    let Some((count, mut rest)) = rest.split_first_chunk::<4>() else { return (Vec::new(), 1) };
+    // A count that is not to be believed is itself what is damaged.
+    let count = Some(u32::from_le_bytes(*count) as usize).filter(|n| *n <= rest.len() / 9);
+    // What may be summed in the search below: about a second's worth.
+    let mut budget = (1usize << 28).max(4 * rest.len());
+    let mut entry_at = |rest: &[u8]| -> (Option<usize>, bool) {
+        let Some(head) = rest.first_chunk::<8>() else { return (None, false) };
+        let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let len = word(0) as usize;
+        let Some(entry) = rest[8..].get(..len).filter(|e| !e.is_empty() && e.len() <= budget) else { return (None, false) };
+        budget -= len;
+        (Some(8 + len), crc32(entry) == word(4))
+    };
+    let (mut entries, mut skipped, mut searching) = (Vec::new(), false, false);
+    while !rest.is_empty() {
+        let (end, whole) = entry_at(rest);
+        rest = match end {
+            Some(end) if whole => {
+                entries.push(&rest[8..end]);
+                searching = false;
+                &rest[end..]
+            }
+            // Its length holds good when a whole one follows, or nothing;
+            // else the next whole one is looked for byte by byte.
+            Some(end) if !searching && (end == rest.len() || entry_at(&rest[end..]).1) => {
+                skipped = true;
+                &rest[end..]
+            }
+            _ => {
+                (skipped, searching) = (true, true);
+                &rest[1..]
+            }
+        };
+    }
+    let missing = count.and_then(|n| n.checked_sub(entries.len())).unwrap_or(1);
+    (entries, missing.max(usize::from(skipped)))
+}
 
 /// The file as bytes.
 pub fn encode(characters: &[(u64, Object)]) -> Vec<u8> {
-    let kept: Vec<(u64, Vec<u8>)> =
-        characters.iter().filter_map(|(account, character)| Some((*account, character.encode().ok()?))).collect();
-    let mut out = MAGIC.to_vec();
-    out.extend((kept.len() as u32).to_le_bytes());
-    for (account, bytes) in kept {
-        out.extend(account.to_le_bytes());
-        out.extend((bytes.len() as u32).to_le_bytes());
-        out.extend(bytes);
-    }
-    out
+    let entry = |(account, character): &(u64, Object)| Some([&account.to_le_bytes()[..], &character.encode().ok()?].concat());
+    write_entries(PLAYERS_MAGIC, &characters.iter().filter_map(entry).collect::<Vec<_>>())
 }
 
-/// Reads the file's bytes. An entry that is not a character as this version
-/// knows them is left out and counted, so that one bad entry does not cost
-/// everybody else theirs.
+/// Reads the file's bytes. An entry that is damaged, or not a character as
+/// this version knows them, is left out and counted, so that one bad entry
+/// does not cost everybody else theirs.
 pub fn decode(data: &[u8]) -> Result<(Vec<(u64, Object)>, usize), String> {
-    let rest = data.strip_prefix(MAGIC).ok_or("not a players file of this server")?;
-    let (count, mut rest) = rest.split_first_chunk::<4>().ok_or("cut short before the count")?;
-    let count = u32::from_le_bytes(*count) as usize;
-    if count > MAX_CHARACTERS {
-        return Err(format!("{count} characters is not a number to believe"));
-    }
-    let (mut characters, mut bad) = (Vec::new(), 0);
-    for i in 0..count {
-        let (head, after) = rest.split_first_chunk::<12>().ok_or(format!("cut short in entry {i}"))?;
-        let account = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
-        let len = u32::from_le_bytes(head[8..].try_into().expect("4 bytes")) as usize;
-        if after.len() < len {
-            return Err(format!("cut short in entry {i}"));
+    let (entries, mut bad) = match (data.strip_prefix(PLAYERS_MAGIC), data.strip_prefix(PLAYERS_MAGIC_OLD)) {
+        (Some(rest), _) => {
+            let (entries, bad) = read_entries(rest);
+            (entries.into_iter().filter_map(|e| e.split_first_chunk::<8>()).map(|(account, character)| (*account, character)).collect(), bad)
         }
-        match Object::decode(&after[..len]) {
+        (_, Some(rest)) => old_players(rest),
+        _ => return Err("not a players file of this server".into()),
+    };
+    let mut characters: Vec<(u64, Object)> = Vec::new();
+    for (account, bytes) in entries {
+        let account = u64::from_le_bytes(account);
+        match Object::decode(bytes) {
             Some(character) if characters.iter().all(|(a, _)| *a != account) => characters.push((account, character)),
             _ => bad += 1,
         }
-        rest = &after[len..];
     }
     Ok((characters, bad))
+}
+
+/// The entries of a file without checksums, up to where it is cut short.
+fn old_players(rest: &[u8]) -> (Vec<([u8; 8], &[u8])>, usize) {
+    let mut r = In(rest);
+    let count = r.u32().map_or(1, |n| n as usize);
+    let mut entries = Vec::new();
+    while entries.len() < count {
+        let entry = r.take::<8>().and_then(|account| Ok((account, r.bytes()?)));
+        let Ok(entry) = entry else { break };
+        entries.push(entry);
+    }
+    let missing = if count > rest.len() { 1 } else { count - entries.len() };
+    (entries, missing.max(usize::from(!r.0.is_empty())))
+}
+
+/// The addons' `g_savedata` as a file.
+pub fn encode_addons(addons: &[(String, sw_script::savedata::Saved)]) -> Vec<u8> {
+    write_entries(ADDONS_MAGIC, &addons.iter().map(sw_script::savedata::encode).collect::<Vec<_>>())
+}
+
+/// Reads what [`encode_addons`] made, and how many entries do not read.
+pub fn decode_addons(data: &[u8]) -> Result<(Vec<(String, sw_script::savedata::Saved)>, usize), String> {
+    let Some(rest) = data.strip_prefix(ADDONS_MAGIC) else { return sw_script::savedata::decode_old(data) };
+    let (entries, bad) = read_entries(rest);
+    let count = entries.len();
+    let addons: Vec<_> = entries.into_iter().filter_map(|e| sw_script::savedata::decode(e).ok()).collect();
+    let bad = bad + count - addons.len();
+    Ok((addons, bad))
 }
 
 /// Reads the players file. No file is no characters.
@@ -98,6 +177,65 @@ pub fn load(path: &Path) -> Result<(Vec<(u64, Object)>, usize), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), 0)),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// What a start has of one of the files of entries.
+#[derive(Debug)]
+pub struct Opened<T> {
+    pub entries: Vec<T>,
+    /// What is wrong with it, for the log; nothing for a good one.
+    pub notes: Vec<String>,
+    /// Whether it may be written: not where that would be over a damaged
+    /// one that could not be copied aside.
+    pub writable: bool,
+}
+
+/// Reads the players' file at the start.
+pub fn open_players(path: &Path) -> Opened<(u64, Object)> {
+    open_entries(path, "character(s) of players", decode, encode)
+}
+
+/// The seats of characters whose world did not come back with them: its
+/// vehicles' numbers mean others now.
+pub fn without_seats(characters: &mut [(u64, Object)]) {
+    for (_, character) in characters {
+        if let sw_proto::object::Body::Character { vitals, .. } = &mut character.body {
+            vitals.attach.vehicle_seat = Default::default();
+        }
+    }
+}
+
+/// Reads the addons' `g_savedata` at the start.
+pub fn open_addons(path: &Path) -> Opened<(String, sw_script::savedata::Saved)> {
+    open_entries(path, "addon(s)' g_savedata", decode_addons, encode_addons)
+}
+
+/// Reads a file of entries. A damaged one is copied aside, and what of it
+/// still reads takes its place at once.
+fn open_entries<T>(path: &Path, what: &str, decode: impl Fn(&[u8]) -> Result<(Vec<T>, usize), String>, encode: impl Fn(&[T]) -> Vec<u8>) -> Opened<T> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Opened { entries: Vec::new(), notes: Vec::new(), writable: true },
+        Err(e) => {
+            let (then, writable) = match put_aside(path) {
+                Ok(aside) => (format!("it is {} now, and a new one is written from now on", aside.display()), true),
+                Err(e) => (format!("it could not be moved aside ({e}) and is not written in this run"), false),
+            };
+            return Opened { entries: Vec::new(), notes: vec![format!("{} could not be read: {e}; {then}", path.display())], writable };
+        }
+    };
+    let (entries, why) = match decode(&data) {
+        Ok((entries, 0)) => return Opened { entries, notes: Vec::new(), writable: true },
+        Ok((entries, bad)) => (entries, format!("{bad} entry(ies) could not be read")),
+        Err(e) => (Vec::new(), e),
+    };
+    let found = format!("{} is damaged: {why}; {} {what} could be read and are kept", path.display(), entries.len());
+    let aside = free_name(path);
+    let (note, writable) = match write_whole(&aside, &data).and_then(|()| write_whole(path, &encode(&entries))) {
+        Ok(()) => (format!("{found}. The damaged file is {} now, and saving goes on", aside.display()), true),
+        Err(e) => (format!("{found}. It could not be copied to {} ({e}): it is left as it is and not written in this run", aside.display()), false),
+    };
+    Opened { entries, notes: vec![note], writable }
 }
 
 /// Writes the players file: next to it first, then in its place, so that a
@@ -216,16 +354,26 @@ impl SavedMap {
             text.lines().find_map(of_key).ok_or_else(|| format!("{} does not say its {key}", path.display()))
         };
         let number = |key: &str| value(key)?.parse().map_err(|_| format!("{}: its {key} is not a number", path.display()));
-        Ok(Some(SavedMap { seed: number("seed")?, dlc: number("dlc")?, base_island: value("base_island")?, unlock_all_islands: value("unlock_all_islands")? == "true" }))
+        let map = SavedMap { seed: number("seed")?, dlc: number("dlc")?, base_island: value("base_island")?, unlock_all_islands: value("unlock_all_islands")? == "true" };
+        // Not in a file written before it was.
+        if value("check").is_ok_and(|check| check != map.check()) {
+            return Err(format!("{} is damaged: it is not what its last line, \"check\", was made of. If it was changed on purpose, take that line out", path.display()));
+        }
+        Ok(Some(map))
     }
 
     /// Writes a save's [`MAP_FILE`], unless it is there already.
     pub fn store(&self, dir: &Path) -> std::io::Result<()> {
-        if SavedMap::load(dir).is_ok_and(|there| there.as_ref() == Some(self)) {
+        let (path, text) = (dir.join(MAP_FILE), format!("{self}\ncheck {}\n", self.check()));
+        if std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
             return Ok(());
         }
         std::fs::create_dir_all(dir)?;
-        write_whole(&dir.join(MAP_FILE), format!("{self}\n").as_bytes())
+        write_whole(&path, text.as_bytes())
+    }
+
+    fn check(&self) -> String {
+        format!("{:08x}", crc32(self.to_string().as_bytes()))
     }
 }
 
@@ -244,7 +392,7 @@ pub fn store_addons(world: &Path, own: &Path, saved: Option<&[(String, sw_script
     let path = world.with_file_name("addons.bin");
     let bytes = match saved {
         Some([]) => None,
-        Some(saved) => Some(sw_script::savedata::encode(saved)),
+        Some(saved) => Some(encode_addons(saved)),
         None if world == own => return Ok(()),
         None => std::fs::read(own.with_file_name("addons.bin")).ok(),
     };
@@ -266,6 +414,8 @@ const WORLD_EXT_V4_MAGIC: u32 = 0x5357_4634; // "SWF4", as SWF3 with the vehicle
 const WORLD_EXT_V5_MAGIC: u32 = 0x5357_4635; // "SWF5", as SWF4 with the addons' part of the world before the rods.
 const WORLD_EXT_V6_MAGIC: u32 = 0x5357_4636; // "SWF6", as SWF5 with the vehicles' ids and documents and the scene before the rods.
 const WORLD_EXT_V7_MAGIC: u32 = 0x5357_4637; // "SWF7", as SWF6 with the ropes after the scene.
+
+const WORLD_EXT_V8_MAGIC: u32 = 0x5357_4638; // "SWF8", as SWF7 with the weather's clock, the discovered tiles and the vehicles' states and bodies after the ropes.
 
 /// The events of the world a player changes and the server keeps for who
 /// joins later (`Sessions::menu`): the environment (65: the fish, the oil
@@ -351,6 +501,13 @@ pub struct WorldSave {
     /// stands in the world, and the vehicles keep their ids; `None` from a
     /// file written before, whose vehicles come back with new ones.
     pub scene: Option<Scene>,
+    /// The weather's clock (the original's `game_data@weather`,
+    /// `sub_140205E90`); `None` from a file written before it was kept.
+    /// Written with the scene, as the next.
+    pub weather_clock: Option<u32>,
+    /// The tiles discovered, both worlds' (`<discovered_tiles>` of `<tiles>`
+    /// and of its `<moon>`, `sub_1404D69B0`).
+    pub discovered: Vec<(i32, i32)>,
 }
 
 /// What `scene.xml` has beside the vehicles' records and the addons' part
@@ -459,12 +616,16 @@ pub struct SavedVehicle {
     /// after a restart. `None` from a file written before they were kept:
     /// it comes back as a player's fresh spawn has it.
     pub record: Option<Record>,
+    /// The account of the player who spawned it ([`Vehicle::owner`]); 0 from
+    /// a file written before it was kept.
+    pub owner: u64,
     /// The rounds of its weapons, which the original keeps in the vehicle's
     /// state file. `None` from a file written before they were kept: they
     /// come back full.
     pub ammunition: Option<Vec<Ammunition>>,
-    /// A first spawn still to be loaded (`V+212`, which the original saves
-    /// as `is_first_spawn`, `sub_1404A89D0`): its ammunition is not paid.
+    /// Its next load is a first spawn (`V+212`, which the original saves
+    /// as `is_first_spawn`, `sub_1404A89D0`): so of one not loaded yet, and
+    /// of one that only a batch ever loaded.
     pub to_load: bool,
     /// Its id (`V+4`), by which the addons' `g_savedata` name it; 0 from a
     /// file written before ids were kept, as with all that follows.
@@ -472,6 +633,16 @@ pub struct SavedVehicle {
     pub kept: KeptFlags,
     /// Its tooltip (`V+152`, saved as `custom_tooltip`, `sub_1404A89D0`).
     pub tooltip: Vec<u8>,
+    /// Its `<id>_state.xml`: what flag 4 of it has, and what flag 2 has of
+    /// its rigid bodies. `None` for a vehicle without any (a first spawn,
+    /// one nothing was used of) and from a file written before they were
+    /// kept, which has the buttons, the holders and the ammunition instead;
+    /// those are written still, for a state that is of another layout by
+    /// the time it is read.
+    pub state: Option<KeptState>,
+    pub bodies: Option<streamer::Saved>,
+    /// The file has one of the two and it did not read.
+    pub unread: bool,
 }
 
 /// What a file says of a vehicle since it keeps the ids.
@@ -531,6 +702,7 @@ impl SavedVehicle {
             holders: vehicle.state.as_ref().map_or_else(Vec::new, VehicleState::holders_held),
             group: vehicle.group_id,
             record: Some(vehicle.record.clone()),
+            owner: vehicle.owner,
             ammunition: Some(vehicle.ammunition()),
             to_load: false,
             id: vehicle.id,
@@ -545,19 +717,24 @@ impl SavedVehicle {
                 discard: vehicle.streamed.discard,
             },
             tooltip: vehicle.custom_tooltip.clone(),
+            state: vehicle.state_to_keep(),
+            // Those of a vehicle in the world are the physics'
+            // (`Sessions::world_to_keep`).
+            bodies: vehicle.streamed.saved.clone(),
+            unread: false,
         }
     }
 
     /// The vehicle's record again, under its id: of `definition`, not
-    /// loaded, with what the save has of it. And how many of its buttons,
-    /// holders and weapons are no longer there.
-    fn record_again(&self, mut definition: Definition) -> (Vehicle, usize) {
+    /// loaded, with what the save has of it. And what of that is lost.
+    fn record_again(&self, mut definition: Definition) -> (Vehicle, Lost) {
         definition.structure = self.kept.structure;
         definition.no_sleep = self.kept.no_sleep;
         if self.kept.no_authors {
             definition.authors.clear();
         }
         let mut vehicle = Vehicle::new(self.id, self.group, &self.name, definition, self.transform);
+        vehicle.owner = self.owner;
         vehicle.streamed.placed = self.kept.placed;
         vehicle.streamed.recorded = self.kept.recorded;
         vehicle.streamed.discard = self.kept.discard;
@@ -567,12 +744,45 @@ impl SavedVehicle {
         if let Some(record) = &self.record {
             vehicle.record = record.clone();
         }
-        let mut lost = 0;
+        let mut lost = Lost { state: self.unread, ..Lost::default() };
         if !self.kept.asleep {
             vehicle.wake(sw_core::drive::Signs::default());
-            lost = self.give_back(&mut vehicle);
+            if !self.state.as_ref().is_some_and(|kept| vehicle.take_state(kept)) {
+                lost.state |= self.state.is_some();
+                lost.things = self.give_back(&mut vehicle);
+            }
+        }
+        // A first spawn without a state file is put where a spawn puts it.
+        if self.kept.placed && (!self.to_load || self.bodies.is_some()) {
+            self.stand(&mut vehicle);
+            lost.state |= self.bodies.is_some() && vehicle.streamed.saved.is_none();
         }
         (vehicle, lost)
+    }
+
+    /// Its bodies where they were, each turned and moving as it was, once
+    /// it is loaded; at rest from a file that has only where they were.
+    fn stand(&self, vehicle: &mut Vehicle) {
+        let several = vehicle.definition.assembly.clone().filter(|a| a.pieces.len() > 1);
+        let known = self.poses.len() == vehicle.definition.bodies.len();
+        if let (Some(_), true) = (&several, known) {
+            vehicle.poses.clone_from(&self.poses);
+        }
+        let count = several.as_ref().map_or(1, |a| a.pieces.len());
+        vehicle.streamed.saved = match (&self.bodies, several) {
+            (Some(bodies), _) => Some(bodies).filter(|b| b.pieces.len() == count).cloned(),
+            (None, Some(several)) if known => {
+                let centres = &vehicle.definition.centres;
+                let piece = |p: &sw_core::joint::Piece| {
+                    let of = *p.bodies.first()?;
+                    let (at, rotation) = self.poses[of];
+                    let from = crate::vehicle::rotate(rotation, [0, 1, 2].map(|k| p.hull.centre[k] - f64::from(centres[of][k])));
+                    Some(streamer::Piece { centre: [0, 1, 2].map(|k| at[k] + from[k]), rotation, velocity: [0.0; 3], spin: [0.0; 3] })
+                };
+                several.pieces.iter().map(piece).collect::<Option<_>>().map(|pieces| streamer::Saved { transform: self.transform, pieces, parts: Default::default() })
+            }
+            _ => None,
+        };
     }
 
     /// Gives `vehicle` its buttons, holders and ammunition back; how many
@@ -617,8 +827,22 @@ impl WorldSave {
                 let mut all: Vec<&crate::vehicle::Vehicle> = world.records().filter(|v| !leave_out.contains(&v.id)).collect();
                 all.sort_by_key(|v| v.id);
                 let first = |v: &Vehicle| v.streamed.loading.map_or(v.first_spawn, |(_, first, _)| first);
-                let to_load = |v: &Vehicle| first(v) && world.unloaded().iter().any(|u| u.id == v.id);
-                all.into_iter().map(|v| SavedVehicle { to_load: to_load(v), ..SavedVehicle::of(v) }).collect()
+                all.into_iter()
+                    .map(|v| {
+                        let mut kept = SavedVehicle { to_load: first(v), ..SavedVehicle::of(v) };
+                        // One never loaded, or to be made from its document
+                        // again, has no state file; one that a batch loaded
+                        // is a first spawn still (`sub_1404E2750`) and has.
+                        if kept.to_load && (!v.streamed.placed || v.streamed.fresh) {
+                            (kept.state, kept.bodies) = (None, None);
+                            // Nor what stands for one: it is as built.
+                            if v.streamed.fresh {
+                                (kept.buttons, kept.holders, kept.ammunition) = (Vec::new(), Vec::new(), Some(Vec::new()));
+                            }
+                        }
+                        kept
+                    })
+                    .collect()
             },
             tiles: world.tile_states().into_iter().filter(|(_, _, ours)| *ours).map(|(at, data, _)| (at, data)).collect(),
             tile_fuel: world.tile_fuel_stocks(),
@@ -630,8 +854,10 @@ impl WorldSave {
             addon_world: None,
             researched: world.researched().to_vec(),
             forest_fires: world.forest_fires().to_vec(),
-            // The objects are the session's.
+            // The objects are the session's, and so are these.
             scene: None,
+            weather_clock: None,
+            discovered: Vec::new(),
         }
     }
 
@@ -696,7 +922,7 @@ impl WorldSave {
         }
         // Keep the tail self-identifying so the old untagged fuel-only and
         // live rods/day-length(/records) tails remain unambiguous when read.
-        b.u32(if self.scene.is_some() { WORLD_EXT_V7_MAGIC } else { WORLD_EXT_V5_MAGIC });
+        b.u32(if self.scene.is_some() { WORLD_EXT_V8_MAGIC } else { WORLD_EXT_V5_MAGIC });
         // Keep old callers that only set `tile_fuel` writable during the
         // format transition; complete rows are authoritative when present.
         let legacy_rows: Vec<_> = if self.tile_inventory.is_empty() {
@@ -737,6 +963,10 @@ impl WorldSave {
             if let Some(ammunition) = &v.ammunition {
                 one.u8(u8::from(v.to_load));
                 one.ammunition(ammunition);
+                // Versions before it was kept do not look behind the rounds.
+                if v.owner != 0 {
+                    one.0.extend(v.owner.to_le_bytes());
+                }
             }
             b.bytes(&one.0);
         }
@@ -761,6 +991,18 @@ impl WorldSave {
                 b.u32(ropes.open.len() as u32);
                 ropes.open.iter().for_each(|id| b.u32(*id));
             });
+            b.option(self.weather_clock, Out::u32);
+            b.u32(self.discovered.len() as u32);
+            for (x, y) in &self.discovered {
+                b.i32(*x);
+                b.i32(*y);
+            }
+            b.u32(self.vehicles.len() as u32);
+            // Each by itself: what does not read costs its vehicle only.
+            for v in &self.vehicles {
+                b.option(v.state.as_ref(), |b, s| b.apart(|b| b.state(s)));
+                b.option(v.bodies.as_ref(), |b, s| b.apart(|b| b.bodies(s)));
+            }
         }
         // Last section in world.bin by design: tools and old loaders can
         // locate the complete rods payload at EOF.
@@ -780,7 +1022,9 @@ impl WorldSave {
     }
 
     /// Reads the file's bytes. A vehicle that does not read is left out
-    /// and counted; anything else wrong refuses the whole file.
+    /// and counted, one whose state does not is without
+    /// ([`SavedVehicle::unread`]); anything else wrong refuses the whole
+    /// file.
     pub fn decode(data: &[u8]) -> Result<(WorldSave, usize), String> {
         let rest = data.strip_prefix(WORLD_MAGIC).ok_or("not a world file of this server, or of another version")?;
         let (len, rest) = rest.split_first_chunk::<4>().ok_or("cut short before its length")?;
@@ -838,13 +1082,16 @@ impl WorldSave {
         let (mut ammunition, mut researched) = (Vec::new(), Vec::new());
         let mut addon_world: Option<AddonWorld> = None;
         let mut scene: Option<Scene> = None;
+        let (mut weather_clock, mut discovered) = (None, Vec::new());
+        // Each vehicle's state and bodies, in the file's order.
+        let mut states = Vec::new();
         // Each vehicle's id, document and flags, in the file's order.
         let mut kept: Vec<(u32, Arc<Vec<u8>>, KeptFlags, Vec<u8>)> = Vec::new();
         // Whether the money was still counted up to 2^32 - 1 as it was written.
         let mut unsigned_money = true;
         if !r.0.is_empty() {
             let first = u32::from_le_bytes(r.0.get(..4).ok_or("cut short in world extension")?.try_into().expect("4 bytes"));
-            if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC | WORLD_EXT_V3_MAGIC | WORLD_EXT_V2_MAGIC) {
+            if matches!(first, WORLD_EXT_V8_MAGIC | WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC | WORLD_EXT_V3_MAGIC | WORLD_EXT_V2_MAGIC) {
                 r.u32()?;
                 for _ in 0..r.count()? {
                     let tile = (r.i32()?, r.i32()?);
@@ -856,29 +1103,39 @@ impl WorldSave {
                 if first != WORLD_EXT_V2_MAGIC {
                     records = Some(read_records(&mut r)?);
                 }
-                if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC) {
+                if matches!(first, WORLD_EXT_V8_MAGIC | WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC | WORLD_EXT_V4_MAGIC) {
                     unsigned_money = false;
                     for _ in 0..r.count()? {
                         let bytes = r.bytes()?;
                         let mut one = In(bytes);
-                        ammunition.push(if bytes.is_empty() { (false, None) } else { (one.u8()? != 0, Some(one.ammunition()?)) });
+                        ammunition.push(if bytes.is_empty() { (false, None, 0) } else { (one.u8()? != 0, Some(one.ammunition()?), one.take().map_or(0, u64::from_le_bytes)) });
                     }
                     for _ in 0..r.count()? {
                         researched.push(String::from_utf8(r.bytes()?.to_vec()).map_err(|_| "a component's name that is not text")?);
                     }
                 }
-                if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC) {
+                if matches!(first, WORLD_EXT_V8_MAGIC | WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC | WORLD_EXT_V5_MAGIC) {
                     addon_world = r.option(In::addon_world)?;
                 }
-                if matches!(first, WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC) {
+                if matches!(first, WORLD_EXT_V8_MAGIC | WORLD_EXT_V7_MAGIC | WORLD_EXT_V6_MAGIC) {
                     let documents = r.list(|r| Ok(Arc::new(r.bytes()?.to_vec())))?;
                     kept = r.list(|r| {
                         let (id, document, flags) = (r.u32()?, r.u32()? as usize, r.u8()?);
                         Ok((id, documents.get(document).ok_or("a vehicle without its document")?.clone(), KeptFlags::of_bits(flags), r.bytes()?.to_vec()))
                     })?;
                     let mut read = r.scene()?;
-                    if first == WORLD_EXT_V7_MAGIC {
+                    if first != WORLD_EXT_V6_MAGIC {
                         read.ropes = r.option(|r| Ok(KeptRopes { records: r.bytes()?.to_vec(), open: r.list(In::u32)? }))?;
+                    }
+                    if first == WORLD_EXT_V8_MAGIC {
+                        weather_clock = r.option(In::u32)?;
+                        discovered = r.list(|r| Ok((r.i32()?, r.i32()?)))?;
+                        states = r.list(|r| {
+                            let state = r.option(In::bytes)?.map(|b| In(b).state());
+                            let bodies = r.option(In::bytes)?.map(|b| In(b).bodies());
+                            let unread = matches!(state, Some(Err(_))) || matches!(bodies, Some(Err(_)));
+                            Ok((state.and_then(Result::ok), bodies.and_then(Result::ok), unread))
+                        })?;
                     }
                     scene = Some(read);
                 }
@@ -944,10 +1201,11 @@ impl WorldSave {
         if scene.is_some() {
             for (v, at) in vehicles.iter_mut().zip(&read_at) {
                 (v.id, v.definition, v.kept, v.tooltip) = kept.get(*at).cloned().ok_or("a vehicle without its id")?;
+                (v.state, v.bodies, v.unread) = states.get_mut(*at).map(std::mem::take).unwrap_or_default();
             }
         }
         for (v, at) in vehicles.iter_mut().zip(&read_at) {
-            (v.to_load, v.ammunition) = ammunition.get(*at).cloned().unwrap_or_default();
+            (v.to_load, v.ammunition, v.owner) = ammunition.get(*at).cloned().unwrap_or_default();
         }
         // The money and the points are an `i32` now, as the original's: what
         // was above that is the most there is, not a debt.
@@ -957,7 +1215,7 @@ impl WorldSave {
                 value.copy_from_slice(&most.to_le_bytes());
             }
         }
-        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched, addon_world, scene, forest_fires }, bad))
+        Ok((WorldSave { time_of_day, time_stands, events, config_menu, owned, vehicles, tiles, tile_fuel, tile_inventory, rods, day_length, researched, addon_world, scene, forest_fires, weather_clock, discovered }, bad))
     }
 
     /// Puts what was kept into a world just made, or set up from a
@@ -995,6 +1253,7 @@ impl WorldSave {
             world.restore_components(event);
         }
         world.set_forest_fires(self.forest_fires.clone());
+        world.add_met(&self.discovered, &[]);
         world.replace_recorded(PoolItem { type_id: 87, body: self.time_of_day.to_le_bytes().to_vec() });
         // The world's settings are the configuration's by now (`main`).
         if let Some((config, game)) = self.day_length {
@@ -1026,7 +1285,7 @@ impl WorldSave {
         let (mut old, mut renumbered) = (Vec::new(), Vec::new());
         let old_ids = self.addon_world.as_ref().map_or(&[][..], |a| &a.vehicles[..]);
         for (at, saved) in self.vehicles.iter().enumerate() {
-            let text = sw_proto::pack::unpack(&saved.definition).and_then(|t| String::from_utf8(t).ok());
+            let text = sw_proto::pack::unpack_own(&saved.definition).and_then(|t| String::from_utf8(t).ok());
             // A vehicle saved before documents were cut may be several now.
             match text.map(|t| Definition::cut_saved(&t, None, catalog.as_deref_mut())) {
                 Some(Ok(definitions)) => {
@@ -1066,30 +1325,30 @@ impl WorldSave {
             done.notes.push(format!("{} object(s) could not be read and are left out", scene.unread));
         }
         // Each document read once.
-        let mut read: sw_core::hash::HashMap<(*const Vec<u8>, bool), Result<Vec<Definition>, String>> = Default::default();
+        let mut read: sw_core::hash::HashMap<(*const Vec<u8>, bool, u64), Result<Definition, String>> = Default::default();
         for saved in &self.vehicles {
-            let definitions = read.entry((Arc::as_ptr(&saved.definition), saved.kept.is_static)).or_insert_with(|| {
-                let text = sw_proto::pack::unpack(&saved.definition).and_then(|t| String::from_utf8(t).ok()).ok_or("its document does not unpack")?;
-                let cut = Definition::cut_saved(&text, Some(saved.kept.is_static), catalog.as_deref_mut())?;
-                Ok(cut.into_iter().map(Definition::shared).collect())
+            let definition = read.entry((Arc::as_ptr(&saved.definition), saved.kept.is_static, saved.owner)).or_insert_with(|| {
+                // Its scripts take of what its player may have.
+                if let Some(catalog) = catalog.as_deref_mut() {
+                    catalog.read_for(saved.owner);
+                }
+                let text = sw_proto::pack::unpack_own(&saved.definition).and_then(|t| String::from_utf8(t).ok()).ok_or("its document does not unpack")?;
+                Definition::of_record(&text, Some(saved.kept.is_static), catalog.as_deref_mut()).map(Definition::shared)
             });
-            let definitions = match definitions {
-                Ok(definitions) => definitions.clone(),
+            let definition = match definition {
+                Ok(definition) => definition.clone(),
                 Err(reason) => {
                     done.notes.push(format!("vehicle {:?} left out: {reason}", saved.name));
                     continue;
                 }
             };
-            for (i, definition) in definitions.into_iter().enumerate() {
-                let (mut vehicle, lost) = saved.record_again(definition);
-                if i > 0 {
-                    // Saved whole, and several now: the others are new ones.
-                    vehicle.id = world.counters().0 + 1;
-                }
-                done.lost(vehicle.id, saved, lost);
-                done.vehicles.push(vehicle.id);
-                world.put_record(vehicle);
-            }
+            let (vehicle, lost) = saved.record_again(definition);
+            done.lost(vehicle.id, saved, lost);
+            done.vehicles.push(vehicle.id);
+            world.put_record(vehicle);
+        }
+        if let Some(catalog) = catalog {
+            catalog.read_for(0);
         }
         // Without an addon so far there is nothing to be made for the first
         // ones: a loaded scene gets no environment locations (`sub_140613030`
@@ -1128,6 +1387,7 @@ fn restore_group(world: &mut World, group: Vec<(Definition, &SavedVehicle)>, don
         // sub_1404562F0 receives the saved record's is_first_spawn flag:
         // a restored vehicle does not get its ambient reseeded at load.
         vehicle.first_spawn = false;
+        vehicle.owner = saved.owner;
         let lost;
         if shared {
             // A vehicle saved whole that is cut now: what was saved of its
@@ -1136,7 +1396,7 @@ fn restore_group(world: &mut World, group: Vec<(Definition, &SavedVehicle)>, don
         } else {
             lost = saved.give_back(vehicle);
         }
-        done.lost(id, saved, lost);
+        done.lost(id, saved, Lost { things: lost, state: false });
         done.vehicles.push(id);
         if saved.to_load {
             vehicle.first_spawn = true;
@@ -1157,10 +1417,23 @@ pub struct Restored {
     pub notes: Vec<String>,
 }
 
+/// What of a saved vehicle did not come back with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Lost {
+    /// Its buttons, holders and weapons that are no longer there.
+    things: usize,
+    /// Its state or its bodies: they did not read, or are of another build
+    /// than its document makes now.
+    state: bool,
+}
+
 impl Restored {
-    fn lost(&mut self, id: u32, saved: &SavedVehicle, lost: usize) {
-        if lost > 0 {
-            self.notes.push(format!("vehicle {id} ({:?}): {lost} button(s), holder(s) or weapon(s) are no longer where they were and start as new", saved.name));
+    fn lost(&mut self, id: u32, saved: &SavedVehicle, lost: Lost) {
+        if lost.state {
+            self.notes.push(format!("vehicle {id} ({:?}): its state does not read or is not of this build of it, and its parts start as new", saved.name));
+        }
+        if lost.things > 0 {
+            self.notes.push(format!("vehicle {id} ({:?}): {} button(s), holder(s) or weapon(s) are no longer where they were and start as new", saved.name, lost.things));
         }
     }
 }
@@ -1179,6 +1452,7 @@ pub fn load_world(path: &Path) -> Result<Option<(WorldSave, usize)>, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Written {
     pub vehicles: usize,
+    pub players: usize,
     pub bytes: usize,
     /// Milliseconds spent making the bytes and writing them.
     pub encode_ms: f64,
@@ -1206,15 +1480,19 @@ impl Saver {
         &self.path
     }
 
-    /// Starts writing `save` and, once that is in its place, the addons'
-    /// `g_savedata` beside it ([`write_save`]). `false`, and nothing done to
-    /// either, while the last writing is still going on.
-    pub fn start(&mut self, save: WorldSave, own: &Path, addons: AddonSavedata) -> bool {
+    /// Starts writing `save` and, once that is in its place, what goes
+    /// beside it ([`write_save`]). `false`, and nothing done to either, while
+    /// the last writing is still going on.
+    pub fn start(&mut self, save: WorldSave, own: &Path, beside: Beside) -> bool {
         if self.running.is_some() {
             return false;
         }
         let (path, own) = (self.path.clone(), own.to_owned());
-        self.running = Some(std::thread::spawn(move || write_save(&path, &save, &own, addons.as_deref())));
+        self.running = Some(std::thread::spawn(move || {
+            let written = write_save(&path, &save, &own, &beside);
+            drop(beside);
+            written
+        }));
         true
     }
 
@@ -1238,23 +1516,42 @@ impl Saver {
     }
 }
 
-/// Writes the world file and then the addons' `g_savedata` beside it
-/// ([`store_addons`]), which are of one moment: a world that could not be
-/// written keeps the ones of its last writing.
-pub fn write_save(path: &Path, save: &WorldSave, own: &Path, addons: Option<&[(String, sw_script::savedata::Saved)]>) -> Result<Written, String> {
-    let written = write_world(path, save)?;
-    store_addons(path, own, addons).map_err(|e| format!("the addons' g_savedata beside {}: {e}", path.display()))?;
+/// What of the same moment is written beside the world.
+#[derive(Debug, Default)]
+pub struct Beside {
+    pub addons: AddonSavedata,
+    /// The players' characters (`players.bin`); `None` leaves the file.
+    pub players: Option<Vec<(u64, Object)>>,
+    /// The folder's, held until all is written, where it is not the
+    /// server's own.
+    pub lock: Option<FolderLock>,
+}
+
+/// Writes the world file and then the players' and the addons'
+/// ([`store_addons`]) beside it, which are of one moment: a world that could
+/// not be written keeps the ones of its last writing.
+pub fn write_save(path: &Path, save: &WorldSave, own: &Path, beside: &Beside) -> Result<Written, String> {
+    let mut written = write_world(path, save)?;
+    if let Some(players) = &beside.players {
+        let file = path.with_file_name("players.bin");
+        store(&file, players).map_err(|e| format!("{}: {e}", file.display()))?;
+        written.players = players.len();
+    }
+    store_addons(path, own, beside.addons.as_deref()).map_err(|e| format!("the addons' g_savedata beside {}: {e}", path.display()))?;
     Ok(written)
 }
 
-/// Writes the world file in its place, whole or not at all.
+/// Writes the world file in its place, whole or not at all. One that would
+/// not read again does not take the place of the last.
 pub fn write_world(path: &Path, save: &WorldSave) -> Result<Written, String> {
     let started = std::time::Instant::now();
     let (bytes, unwritten) = save.encode_counted();
+    WorldSave::decode(&bytes).map_err(|e| format!("{}: left as it was, what is to be written does not read again: {e}", path.display()))?;
     let encoded = started.elapsed();
     write_whole(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Written {
         vehicles: save.vehicles.len(),
+        players: 0,
         bytes: bytes.len(),
         encode_ms: encoded.as_secs_f64() * 1000.0,
         write_ms: (started.elapsed() - encoded).as_secs_f64() * 1000.0,
@@ -1262,14 +1559,53 @@ pub fn write_world(path: &Path, save: &WorldSave) -> Result<Written, String> {
     })
 }
 
-/// A file that does not read is moved aside (`<file>.bad`), so that the
-/// next save does not write over what may still be of use. Where it went.
+/// A file that does not read is moved aside, so that the next save does not
+/// write over what may still be of use. Where it went.
 pub fn put_aside(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(".bad");
-    let aside = std::path::PathBuf::from(aside);
+    let aside = free_name(path);
     std::fs::rename(path, &aside)?;
     Ok(aside)
+}
+
+/// `<file>.bad`, or `<file>.bad2` and so on: a name nothing has yet.
+fn free_name(path: &Path) -> std::path::PathBuf {
+    let name = |n: u32| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".bad");
+        if n > 1 {
+            name.push(n.to_string());
+        }
+        std::path::PathBuf::from(name)
+    };
+    (1..).map(name).find(|p| p.symlink_metadata().is_err()).expect("a free name")
+}
+
+/// The file in a save's folder that the server using it holds locked.
+pub const LOCK_FILE: &str = "in_use.lock";
+
+/// A save's folder held for this process: by the operating system's lock on
+/// an open file, which is gone with the process however it ends; the file
+/// itself, which stays, says nothing.
+#[derive(Debug)]
+pub struct FolderLock(#[allow(dead_code)] Option<std::fs::File>);
+
+impl FolderLock {
+    /// Takes the folder, made if need be. `Ok(None)` when another server
+    /// has it after `patience` too. Where the file system has no locks the
+    /// folder is used without, and the text says so.
+    pub fn take(dir: &Path, patience: std::time::Duration) -> std::io::Result<Option<(FolderLock, Option<String>)>> {
+        std::fs::create_dir_all(dir)?;
+        let file = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))?;
+        let until = std::time::Instant::now() + patience;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some((FolderLock(Some(file)), None))),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() >= until => return Ok(None),
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(std::fs::TryLockError::Error(e)) => return Ok(Some((FolderLock(None), Some(e.to_string())))),
+            }
+        }
+    }
 }
 
 /// CRC-32 (IEEE), bit by bit: a file of a few megabytes takes a few
@@ -1312,6 +1648,12 @@ impl Out {
     fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
         self.0.extend(v);
+    }
+    /// What `write` writes, with its length before it.
+    fn apart(&mut self, write: impl FnOnce(&mut Out)) {
+        let mut one = Out::default();
+        write(&mut one);
+        self.bytes(&one.0);
     }
     fn option<T>(&mut self, v: Option<T>, write: impl FnOnce(&mut Out, T)) {
         self.u8(u8::from(v.is_some()));
@@ -1417,6 +1759,42 @@ impl Out {
         let (area, place) = v.workbench.as_ref().map_or((&[][..], [0.0; 3]), |w| (&w.area[..], w.place));
         self.bytes(area);
         place.iter().for_each(|v| self.f64(*v));
+    }
+}
+
+impl Out {
+    fn state(&mut self, s: &KeptState) {
+        self.u32(s.layout);
+        // Most of it is the same from part to part: a tenth remains.
+        self.bytes(&sw_proto::pack::pack(&s.block));
+        self.u32(s.lists.len() as u32);
+        s.lists.iter().for_each(|l| self.bytes(l));
+    }
+    /// Through text, as a state file has them.
+    fn bodies(&mut self, s: &streamer::Saved) {
+        let s = s.written();
+        self.pose(s.transform.pos, s.transform.rot);
+        self.u32(s.pieces.len() as u32);
+        s.pieces.iter().for_each(|p| self.piece(p));
+        self.u32(s.parts.bodies.len() as u32);
+        for (kind, index, p) in &s.parts.bodies {
+            self.u8(*kind as u8);
+            self.u32(*index);
+            self.piece(p);
+        }
+        self.u32(s.parts.ropes.len() as u32);
+        for (index, nodes) in &s.parts.ropes {
+            self.u32(*index);
+            self.u32(nodes.len() as u32);
+            for (at, velocity) in nodes {
+                at.iter().for_each(|v| self.f64(*v));
+                velocity.iter().for_each(|v| self.f32(*v));
+            }
+        }
+    }
+    fn piece(&mut self, p: &streamer::Piece) {
+        self.pose(p.centre, p.rotation);
+        p.velocity.iter().chain(&p.spin).for_each(|v| self.f32(*v));
     }
 }
 
@@ -1609,7 +1987,23 @@ impl<'a> In<'a> {
         if !self.0.is_empty() {
             return Err("more than a vehicle".into());
         }
-        Ok(SavedVehicle { name, definition, transform: Transform { pos, rot }, poses, workbench, buttons, holders, group, record: None, ammunition: None, to_load: false, id: 0, kept: KeptFlags::default(), tooltip: Vec::new() })
+        Ok(SavedVehicle { name, definition, transform: Transform { pos, rot }, poses, workbench, buttons, holders, group, record: None, owner: 0, ammunition: None, to_load: false, id: 0, kept: KeptFlags::default(), tooltip: Vec::new(), state: None, bodies: None, unread: false })
+    }
+    fn state(&mut self) -> Result<KeptState, String> {
+        let layout = self.u32()?;
+        let block = sw_proto::pack::unpack_own(self.bytes()?).ok_or("a vehicle's state that does not unpack")?;
+        Ok(KeptState { layout, block, lists: self.list(|r| Ok(r.bytes()?.to_vec()))? })
+    }
+    fn bodies(&mut self) -> Result<streamer::Saved, String> {
+        let (pos, rot) = self.pose()?;
+        let pieces = self.list(In::piece)?;
+        let bodies = self.list(|r| Ok((*streamer::PartKind::ALL.get(usize::from(r.u8()?)).ok_or("a part of no kind")?, r.u32()?, r.piece()?)))?;
+        let ropes = self.list(|r| Ok((r.u32()?, r.list(|r| Ok((r.doubles()?, r.floats()?)))?)))?;
+        Ok(streamer::Saved { transform: Transform { pos, rot }, pieces, parts: streamer::Parts { bodies, ropes } })
+    }
+    fn piece(&mut self) -> Result<streamer::Piece, String> {
+        let (centre, rotation) = self.pose()?;
+        Ok(streamer::Piece { centre, rotation, velocity: self.floats()?, spin: self.floats()? })
     }
 }
 
@@ -1673,7 +2067,7 @@ mod tests {
     fn characters_come_back_as_they_were_saved() {
         let saved = vec![(42, character(3133, 42, b"alice")), (43, character(3140, 43, b"bob"))];
         let data = encode(&saved);
-        assert!(data.starts_with(b"stormworks-rs players 1\n"));
+        assert!(data.starts_with(b"stormworks-rs players 2\n"));
         assert_eq!(decode(&data), Ok((saved.clone(), 0)));
         assert_eq!(decode(&encode(&[])), Ok((Vec::new(), 0)));
 
@@ -1685,30 +2079,204 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A file as it was before the entries had checksums.
+    fn old_file(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Out(PLAYERS_MAGIC_OLD.to_vec());
+        out.u32(entries.len() as u32);
+        for (account, bytes) in entries {
+            out.0.extend(account.to_le_bytes());
+            out.bytes(bytes);
+        }
+        out.0
+    }
+
     #[test]
-    fn a_damaged_file_is_refused_and_a_bad_entry_left_out() {
+    fn the_good_entries_of_a_damaged_file_are_kept() {
+        let saved: Vec<(u64, Object)> = (0..4).map(|i| (42 + i, character(3133 + i as i32, 42 + i, b"alice"))).collect();
+        let data = encode(&saved);
+        let without = |gone: usize| [&saved[..gone], &saved[gone + 1..]].concat();
+        assert_eq!(decode(b"something else"), Err("not a players file of this server".into()));
+        assert_eq!(decode(&data[..PLAYERS_MAGIC.len() + 2]), Ok((Vec::new(), 1)));
+        // Cut anywhere: those before the cut, and it is said.
+        for n in (PLAYERS_MAGIC.len()..data.len()).step_by(7) {
+            let (read, bad) = decode(&data[..n]).unwrap();
+            assert!(read[..] == saved[..read.len()] && bad >= 1 && read.len() < 4, "cut at {n}");
+        }
+        // Any byte changed costs one entry at most, and it is said.
+        let entry = (data.len() - PLAYERS_MAGIC.len() - 4) / 4;
+        for at in PLAYERS_MAGIC.len()..data.len() {
+            let mut odd = data.clone();
+            odd[at] ^= 0x41;
+            let (read, bad) = decode(&odd).unwrap();
+            let expected = match at.checked_sub(PLAYERS_MAGIC.len() + 4) {
+                None => saved.clone(),
+                Some(in_entries) => without(in_entries / entry),
+            };
+            // Another count of them says how many it misses.
+            let misses = if at < PLAYERS_MAGIC.len() + 4 { bad >= 1 } else { bad == 1 };
+            assert!(read == expected && misses, "byte {at}: {} read, {bad} bad", read.len());
+        }
+        // A big one damaged does not hold the start up, wherever it is.
+        let mut big: Vec<u8> = (0..6_000_000u32).map(|i| if i % 4 == 3 { 0 } else { (i.wrapping_mul(0x9E37_79B1) >> 13) as u8 }).collect();
+        big[5] = 1;
+        let mut file = write_entries(b"", &[vec![1; 9], big, vec![2; 9]]);
+        file[3_000_000] ^= 1;
+        assert_eq!(read_entries(&file), (vec![&[1u8; 9][..], &[2; 9]], 1));
+        let started = std::time::Instant::now();
+        file[4 + 17 + 3] ^= 0x40;
+        assert_eq!(read_entries(&file).0[0], [1; 9]);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        // A file of before: whole, cut short, and with an entry that is no
+        // character and one for an account already read.
+        let entries: Vec<(u64, Vec<u8>)> = saved.iter().map(|(a, c)| (*a, c.encode().unwrap())).collect();
+        let old = old_file(&entries);
+        assert_eq!(decode(&old), Ok((saved.clone(), 0)));
+        assert_eq!(decode(&old[..old.len() - 1]), Ok((saved[..3].to_vec(), 1)));
+        let odd = old_file(&[(7, vec![1, 2]), entries[0].clone(), entries[0].clone()]);
+        assert_eq!(decode(&odd), Ok((saved[..1].to_vec(), 2)));
+    }
+
+    /// What a start does with damaged files: the good entries are used and
+    /// written back, each damaged file stays under a name of its own.
+    #[test]
+    fn a_damaged_file_is_put_aside_and_saving_goes_on() {
+        let dir = std::env::temp_dir().join(format!("sw-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (players, addons) = (dir.join("players.bin"), dir.join("addons.bin"));
+        assert!(matches!(open_players(&players), Opened { entries, notes, writable: true } if entries.is_empty() && notes.is_empty()));
         let saved = vec![(42, character(3133, 42, b"alice")), (43, character(3140, 43, b"bob"))];
         let data = encode(&saved);
-        assert_eq!(decode(b"something else"), Err("not a players file of this server".into()));
-        assert_eq!(decode(&data[..MAGIC.len() + 2]), Err("cut short before the count".into()));
-        assert_eq!(decode(&data[..data.len() - 1]), Err("cut short in entry 1".into()));
-        let mut many = data.clone();
-        many[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode(&many).unwrap_err().contains("not a number to believe"));
-        // An entry that is no character, and one for an account already
-        // read, are left out; the rest is kept.
-        let mut odd = MAGIC.to_vec();
-        odd.extend(3u32.to_le_bytes());
-        odd.extend(7u64.to_le_bytes());
-        odd.extend(2u32.to_le_bytes());
-        odd.extend([1, 2]);
-        for (account, c) in [&saved[0], &saved[0]] {
-            let bytes = c.encode().unwrap();
-            odd.extend(account.to_le_bytes());
-            odd.extend((bytes.len() as u32).to_le_bytes());
-            odd.extend(bytes);
+        let mut damaged = Vec::new();
+        for (cut, aside) in [(1, "players.bin.bad"), (2, "players.bin.bad2"), (3, "players.bin.bad3")] {
+            std::fs::write(&players, &data[..data.len() - cut]).unwrap();
+            let opened = open_players(&players);
+            assert_eq!((&opened.entries[..], opened.writable, opened.notes.len()), (&saved[..1], true, 1));
+            assert!(opened.notes[0].contains(aside) && opened.notes[0].contains("1 entry(ies)"), "{:?}", opened.notes);
+            damaged.push((dir.join(aside), data[..data.len() - cut].to_vec()));
+            assert_eq!(load(&players), Ok((saved[..1].to_vec(), 0)), "what was good is in its place at once");
+            assert!(open_players(&players).notes.is_empty(), "and the next start has nothing to say");
         }
-        assert_eq!(decode(&odd), Ok((saved[..1].to_vec(), 2)));
+        for (aside, bytes) in damaged {
+            assert_eq!(std::fs::read(aside).unwrap(), bytes);
+        }
+        let kept: Vec<(String, sw_script::savedata::Saved)> = ["one", "two"].map(|name| (name.to_owned(), Default::default())).to_vec();
+        let data = encode_addons(&kept);
+        assert_eq!(decode_addons(&data), Ok((kept.clone(), 0)));
+        std::fs::write(&addons, &data[..data.len() - 1]).unwrap();
+        let opened = open_addons(&addons);
+        assert_eq!((opened.entries, opened.writable, opened.notes.len()), (kept[..1].to_vec(), true, 1));
+        assert_eq!(std::fs::read(dir.join("addons.bin.bad")).unwrap(), data[..data.len() - 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line of a save's map that was damaged is not another map.
+    #[test]
+    fn a_damaged_map_is_not_another_one() {
+        let dir = std::env::temp_dir().join(format!("sw-map-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = SavedMap { seed: 29718, ..SavedMap::of(&ServerConfig::default()) };
+        // As it was written before there was a check: read, and written anew.
+        std::fs::write(dir.join(MAP_FILE), format!("{map}\n")).unwrap();
+        assert_eq!(SavedMap::load(&dir), Ok(Some(map.clone())));
+        map.store(&dir).unwrap();
+        assert_eq!(SavedMap::load(&dir), Ok(Some(map.clone())));
+        let text = std::fs::read_to_string(dir.join(MAP_FILE)).unwrap();
+        std::fs::write(dir.join(MAP_FILE), text.replace("29718", "29918")).unwrap();
+        assert!(SavedMap::load(&dir).unwrap_err().contains("is damaged"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This test program again with one test, told a folder in `var`.
+    fn beside(test: &str, var: &str, dir: &Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("save::tests::{test}"), "--exact"])
+            .env(var, dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_for(file: &Path) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !file.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Only for the test after it, which runs it in a process of its own:
+    /// writes one save after the other until it is killed.
+    #[test]
+    fn writes_saves_until_it_is_killed() {
+        let Some(dir) = std::env::var_os("SW_TEST_WRITES").map(std::path::PathBuf::from) else { return };
+        let mut world = WorldSave::of(&crate::world::tests::sample(), 0, false, None, &[]);
+        world.tiles = vec![((0, 0), vec![7; 1 << 20])];
+        for n in 0..5000u32 {
+            world.time_of_day = n;
+            let of_it = Beside {
+                addons: Some(vec![(n.to_string(), Default::default())]),
+                players: Some((0..200).map(|i| u64::from(n) << 32 | i).map(|a| (a, character(1, a, b"alice"))).collect()),
+                lock: None,
+            };
+            write_save(&dir.join("world.bin"), &world, &dir.join("world.bin"), &of_it).unwrap();
+            if n == 1 {
+                std::fs::write(dir.join("writing"), "").unwrap();
+            }
+        }
+    }
+
+    /// Killed at any moment of the writing, each file is a whole one.
+    #[test]
+    fn a_kill_in_the_middle_of_writing_leaves_whole_files() {
+        let dir = std::env::temp_dir().join(format!("sw-kill-{}", std::process::id()));
+        for n in 0..8 {
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut writer = beside("writes_saves_until_it_is_killed", "SW_TEST_WRITES", &dir);
+            wait_for(&dir.join("writing"));
+            std::thread::sleep(std::time::Duration::from_micros(3700 * n));
+            writer.kill().unwrap();
+            writer.wait().unwrap();
+            let (world, bad) = load_world(&dir.join("world.bin")).unwrap().unwrap();
+            assert_eq!((bad, world.tiles[0].1.len()), (0, 1 << 20));
+            let players = open_players(&dir.join("players.bin"));
+            let addons = open_addons(&dir.join("addons.bin"));
+            assert!(players.notes.is_empty() && addons.notes.is_empty(), "{:?} {:?}", players.notes, addons.notes);
+            // They are of the same save, or the later ones were not yet written.
+            let addons: u32 = addons.entries[0].0.parse().unwrap();
+            let players = (players.entries[0].0 >> 32) as u32;
+            assert!(world.time_of_day - players <= 1 && players - addons <= 1, "{} {players} {addons}", world.time_of_day);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Only for the test after it, which runs it in a process of its own:
+    /// takes a folder, says so, and waits to be killed.
+    #[test]
+    fn holds_a_save_folder() {
+        let Some(dir) = std::env::var_os("SW_TEST_HOLDS") else { return };
+        let held = FolderLock::take(Path::new(&dir), std::time::Duration::ZERO).unwrap();
+        std::fs::write(Path::new(&dir).join("held"), if held.is_some() { "yes" } else { "no" }).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// One server at a time has a save's folder; one that was killed has it
+    /// no longer, though its file is still there.
+    #[test]
+    fn a_save_folder_is_one_servers_until_it_ends() {
+        let zero = std::time::Duration::ZERO;
+        let dir = std::env::temp_dir().join(format!("sw-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut other = beside("holds_a_save_folder", "SW_TEST_HOLDS", &dir);
+        wait_for(&dir.join("held"));
+        let taken = FolderLock::take(&dir, zero).unwrap();
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(taken.is_none(), "another process has it");
+        let (mine, trouble) = FolderLock::take(&dir, std::time::Duration::from_secs(5)).unwrap().expect("nobody has it now");
+        assert!(trouble.is_none() && dir.join(LOCK_FILE).exists());
+        assert!(FolderLock::take(&dir, zero).unwrap().is_none());
+        drop(mine);
+        assert!(FolderLock::take(&dir, zero).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     use sw_core::definition::{ComponentDefinition, LogicNode, Voxel};
@@ -1774,6 +2342,7 @@ mod tests {
         assert!(panel.state.as_mut().expect("the panel's state is known").set_held(0, [1, 0, 0], Item::EMPTY));
         let small = Definition::parse(crate::vehicle::tests::SMALL, Some(&mut catalog)).unwrap();
         world.spawn_vehicle("small", small, Transform { pos: [-3.0, 30.0, 1.5], ..Transform::default() });
+        world.spawned_mut().iter_mut().for_each(|v| v.first_spawn = false);
         // A tile the server let go, in the state it left it in.
         world.set_tile_state(-8, 11, vec![0, 3, 0, 0, 0, 1, 1, 0, 0, 0, 7]);
         (world, id)
@@ -1878,6 +2447,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn empty_scene() -> Scene {
+        Scene { vehicle_counter: 2, group_counter: 2, next_object_id: 1, objects: Vec::new(), names: Vec::new(), ghosts: Vec::new(), bare: true, unread: 0, ropes: None }
+    }
+
+    /// One sent back to its workbench is as built after a restart too, when
+    /// it was saved before it was read again.
+    #[test]
+    fn a_vehicle_sent_home_is_saved_as_built() {
+        let (mut world, panel) = played();
+        for fresh in [false, true] {
+            let vehicle = world.record_mut(panel).unwrap();
+            (vehicle.first_spawn, vehicle.streamed.fresh) = (true, fresh);
+            let saved = WorldSave { scene: Some(empty_scene()), ..WorldSave::of(&world, 0, false, None, &[]) };
+            let (read, _) = WorldSave::decode(&saved.encode()).unwrap();
+            let mut back = base();
+            let done = read.restore(&mut back, Some(&mut catalog()), None);
+            assert_eq!((read.vehicles[0].to_load, done.notes.len()), (true, 0));
+            let back = back.record(panel).unwrap();
+            let on = back.logic.as_ref().unwrap().button_states().iter().any(|b| b.on);
+            let held = back.state.as_ref().unwrap().held(0, [1, 1, 0]).unwrap();
+            assert_eq!((on, held == Item::EMPTY), (!fresh, !fresh), "to be read again: {fresh}");
+        }
+    }
+
+    /// Whose a vehicle is is kept with it: after a restart he answers for it
+    /// as before, not each spawn for itself. A file of before has nobody.
+    #[test]
+    fn a_vehicle_is_its_players_after_a_restart_too() {
+        let (mut world, panel) = played();
+        let payers = |world: &World| world.records().map(crate::vehicle::Vehicle::payer).collect::<Vec<_>>();
+        let nobodys = payers(&world);
+        for owner in [0, 43] {
+            world.record_mut(panel).unwrap().owner = owner;
+            let apart = WorldSave::of(&world, 0, false, None, &[]);
+            for saved in [WorldSave { scene: Some(empty_scene()), ..apart.clone() }, apart] {
+                let (read, bad) = WorldSave::decode(&saved.encode()).unwrap();
+                assert_eq!((read.vehicles[0].owner, read.vehicles[1].owner, bad), (owner, 0, 0));
+                assert_eq!(read.vehicles[0].ammunition, saved.vehicles[0].ammunition);
+                let mut fresh = base();
+                read.restore(&mut fresh, Some(&mut catalog()), None);
+                assert_eq!(payers(&fresh), [if owner == 0 { nobodys[0] } else { owner }, nobodys[1]]);
+            }
+        }
+    }
+
     /// Of the vehicles a spawn was cut into, one's document has the ropes
     /// to the others: they are read back with it, whether the world comes
     /// back whole or its vehicles are spawned anew.
@@ -1890,8 +2504,7 @@ mod tests {
         let one = |catalog: &mut Catalog| Definition::parse(roped, Some(catalog)).unwrap();
         world.spawn_group("towed", vec![one(&mut catalog), one(&mut catalog)], Transform::default());
         let apart = WorldSave::of(&world, 0, false, None, &[]);
-        let scene = Scene { vehicle_counter: 2, group_counter: 1, next_object_id: 1, objects: Vec::new(), names: Vec::new(), ghosts: Vec::new(), bare: true, unread: 0, ropes: None };
-        for saved in [WorldSave { scene: Some(scene), ..apart.clone() }, apart] {
+        for saved in [WorldSave { scene: Some(empty_scene()), ..apart.clone() }, apart] {
             let mut fresh = base();
             saved.restore(&mut fresh, Some(&mut catalog), None);
             assert_eq!(fresh.records().map(|v| v.definition.rope_links.clone()).collect::<Vec<_>>(), [[[[0; 3], [30, 0, 0]]], [[[0; 3], [30, 0, 0]]]]);
@@ -1953,8 +2566,8 @@ mod tests {
     /// The same as a file without a scene has it: the vehicles' ids and
     /// what is not of their documents are not in there.
     fn sceneless(saved: &WorldSave) -> WorldSave {
-        let vehicles = saved.vehicles.iter().map(|v| SavedVehicle { id: 0, kept: KeptFlags::default(), tooltip: Vec::new(), ..v.clone() }).collect();
-        WorldSave { scene: None, vehicles, ..saved.clone() }
+        let vehicles = saved.vehicles.iter().map(|v| SavedVehicle { id: 0, kept: KeptFlags::default(), tooltip: Vec::new(), state: None, bodies: None, ..v.clone() }).collect();
+        WorldSave { scene: None, vehicles, weather_clock: None, discovered: Vec::new(), ..saved.clone() }
     }
 
     /// A `world.bin` with this body.
@@ -1964,6 +2577,51 @@ mod tests {
         data.extend(body);
         data.extend(crc32(body).to_le_bytes());
         data
+    }
+
+    /// A build may have a state longer than what a peer may send; it is
+    /// read back. One that does not read, or is of another build, costs
+    /// its vehicle's state alone, and is told.
+    #[test]
+    fn a_state_of_any_length_is_read_back_and_a_bad_one_costs_itself() {
+        let (world, _) = played();
+        let mut saved = WorldSave::of(&world, 7, false, None, &[]);
+        saved.scene.get_or_insert_default();
+        let last = saved.vehicles.len() - 1;
+        let long: Vec<u8> = (0..sw_proto::pack::MAX_UNPACKED + 4096).map(|i| (i / 4096) as u8).collect();
+        saved.vehicles[last].state = Some(KeptState { layout: 7, block: long.clone(), lists: Vec::new() });
+        assert!(saved.vehicles[0].state.is_some() && last > 0);
+        let encoded = saved.encode();
+        let (read, bad) = WorldSave::decode(&encoded).unwrap();
+        assert!(bad == 0 && read == saved, "read back as it was");
+        let notes = |read: &WorldSave| read.restore(&mut crate::world::tests::sample(), Some(&mut catalog()), None).notes.into_iter().filter(|n| n.contains("its state")).count();
+        assert_eq!(notes(&read), 1, "it is of no build of that vehicle");
+
+        let mut body = encoded[WORLD_MAGIC.len() + 4..encoded.len() - 4].to_vec();
+        let packed = sw_proto::pack::pack(&long);
+        let at = body.windows(64).position(|w| w == &packed[..64]).unwrap();
+        body[at] ^= 1;
+        let (read, bad) = WorldSave::decode(&frame(&body)).unwrap();
+        assert_eq!(bad, 0);
+        assert_eq!((read.vehicles[last].state.is_none(), read.vehicles[last].unread), (true, true));
+        assert_eq!((&read.vehicles[0], &read.scene), (&saved.vehicles[0], &saved.scene));
+        assert_eq!(notes(&read), 1);
+    }
+
+    /// What would not read again does not take the last save's place.
+    #[test]
+    fn a_save_that_would_not_read_leaves_the_last_one() {
+        let dir = std::env::temp_dir().join(format!("sw-world-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world.bin");
+        let mut good = WorldSave::of(&played().0, 7, false, None, &[]);
+        good.scene.get_or_insert_default();
+        write_world(&path, &good).unwrap();
+        let mut bad = good.clone();
+        bad.discovered = vec![(1, 2); MAX_ENTRIES + 1];
+        assert!(write_world(&path, &bad).unwrap_err().contains("does not read again"));
+        assert_eq!(load_world(&path).unwrap().unwrap(), (good, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Before SWF4 the money went up to 2^32 - 1; read as the `i32` it is
@@ -2057,6 +2715,7 @@ mod tests {
         let launcher = Definition::parse(LAUNCHER, Some(&mut armed_catalog())).unwrap();
         world.spawn_vehicle("launcher", launcher, Transform::default());
         let vehicle = world.spawned_mut().last_mut().unwrap();
+        vehicle.first_spawn = false;
         let mut left = vehicle.ammunition();
         assert_eq!(left.iter().map(|a| a.loaded).collect::<Vec<_>>(), [4]);
         left[0].loaded = 1;
@@ -2074,7 +2733,7 @@ mod tests {
         // Saved before it was ever loaded: a first spawn still, which pays
         // as it is loaded.
         let id = world.spawned()[0].id;
-        world.let_go(id);
+        world.let_go(id).unwrap().first_spawn = true;
         let saved = WorldSave::of(&world, 7, false, None, &[]);
         assert!(saved.vehicles[0].to_load);
         let mut fresh = base();
@@ -2147,7 +2806,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("own")).unwrap();
         std::fs::create_dir_all(dir.join("other")).unwrap();
         let (own, other) = (dir.join("own/world.bin"), dir.join("other/world.bin"));
-        let read = |world: &Path| std::fs::read(world.with_file_name("addons.bin")).ok().map(|b| sw_script::savedata::decode(&b).unwrap().len());
+        let read = |world: &Path| std::fs::read(world.with_file_name("addons.bin")).ok().map(|b| decode_addons(&b).unwrap().0.len());
         let lua = sw_script::mlua::Lua::new();
         let saved = sw_script::savedata::write(&lua, &lua.create_table().unwrap()).unwrap();
         store_addons(&own, &own, Some(&[("one".into(), saved)])).unwrap();
@@ -2206,6 +2865,8 @@ mod tests {
             researched: Vec::new(),
             forest_fires: Vec::new(),
             scene: None,
+            weather_clock: None,
+            discovered: Vec::new(),
         };
         let encoded = empty.encode();
         let body_start = WORLD_MAGIC.len() + 4;
@@ -2300,6 +2961,11 @@ mod tests {
         saved.researched = vec!["large_rotor".into()];
         let object = Object::new(77, sw_proto::object::Body::Other(9), sw_proto::object::translation([1.0, 2.0, 3.0]));
         saved.scene = Some(Scene { vehicle_counter: 12, group_counter: 9, next_object_id: 80, objects: vec![object], names: vec![(77, "crate".into())], ghosts: vec![3], bare: true, unread: 0, ropes: Some(KeptRopes { records: vec![0; 12], open: vec![4] }) });
+        saved.weather_clock = Some(6274);
+        saved.discovered = vec![(-1, 2), (200, 3)];
+        saved.vehicles[0].state = Some(KeptState { layout: 7, block: vec![3; 1000], lists: vec![vec![0; 6], Vec::new()] });
+        let piece = streamer::Piece { centre: [1.0, 2.0, 3.0], rotation: [0.0, 0.0, 0.0, 1.0], velocity: [0.5, 0.0, 0.0], spin: [0.0, 0.25, 0.0] };
+        saved.vehicles[0].bodies = Some(streamer::Saved { transform: Transform::default(), pieces: vec![piece; 2], parts: streamer::Parts { bodies: streamer::PartKind::ALL.map(|kind| (kind, 3, piece)).to_vec(), ropes: vec![(1, vec![([1.0, 2.0, 0.5], [0.0, -0.5, 0.0]); 5])] } });
         assert!(!saved.tiles.is_empty() && !saved.tile_inventory.is_empty());
         let encoded = saved.encode();
         let (read, bad) = WorldSave::decode(&encoded).unwrap();
@@ -2479,8 +3145,17 @@ mod tests {
         let mut saver = Saver::new(dir.join("world.bin"));
         assert!(saver.wait().is_none());
         let own = saver.path().to_owned();
-        let addons = |name: &str| Some(vec![(name.to_owned(), Default::default())]);
-        let kept = || sw_script::savedata::decode(&std::fs::read(own.with_file_name("addons.bin")).unwrap()).unwrap()[0].0.clone();
+        let account = |name: &str| name.len() as u64;
+        let addons = |name: &str| Beside {
+            addons: Some(vec![(name.to_owned(), Default::default())]),
+            players: Some(vec![(account(name), character(1, account(name), b"alice"))]),
+            lock: None,
+        };
+        let kept = || {
+            let name = decode_addons(&std::fs::read(own.with_file_name("addons.bin")).unwrap()).unwrap().0[0].0.clone();
+            assert_eq!(load(&own.with_file_name("players.bin")).unwrap().0[0].0, account(&name), "the players' are of the same moment");
+            name
+        };
         assert!(saver.start(WorldSave::of(&world, 1, false, None, &[]), &own, addons("first")));
         // While one writing is not taken back, no other starts, and the
         // addons' part stays the written world's.

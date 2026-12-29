@@ -18,6 +18,14 @@
 //!   way the old copy keeps being told where the vehicle is (message 18);
 //! * coming in, its requests ([`request_to_real`], [`RAW_REQUESTS`]).
 //!
+//! What a client is told once and never again of a vehicle, it is told again
+//! for the new copy: its ropes, nets and sails right behind the event 43,
+//! for they are made when the vehicle comes into the client's world; and
+//! when it has loaded, before the old copy goes, who sits in it
+//! (`Sessions::request`), its team, and the popups and the marks on the map
+//! that hang on it ([`Kept`]). Until then those, and the characters that
+//! have to do with the vehicle, stay with the copy that is seen.
+//!
 //! The map's vehicles (events 55 - 57, request 89) keep their own numbers.
 
 use std::collections::HashMap;
@@ -67,6 +75,15 @@ pub const RAW_EVENTS: &[(u32, usize)] = &[
 /// `set_popup`: the vehicle it hangs on is the last number but one, after
 /// two texts.
 const SET_POPUP: u32 = 142;
+/// `add_map_object`, and what takes it off: event 59 with its ui id alone.
+const ADD_MAP_OBJECT: u32 = 58;
+const REMOVE_MAP_OBJECT: u32 = 59;
+const REMOVE_POPUP: u32 = 143;
+const SET_VEHICLE_TEAM: u32 = 151;
+const REMOVE_VEHICLE: u32 = 44;
+/// Events of [`RAW_EVENTS`] that tie something else to a vehicle: what it is
+/// tied to is the copy that is seen ([`Book::seen`]).
+const TIES: &[u32] = &[20, 15, 17, 18, ADD_MAP_OBJECT];
 /// `update_object`: an object's id and its blob, as in `add_object`.
 const UPDATE_OBJECT: u32 = 78;
 
@@ -110,14 +127,80 @@ struct Book {
     pending: HashMap<(u16, u32), (u32, u32)>,
     /// (peer, the peer's number) -> the vehicle.
     back: HashMap<(u16, u32), u32>,
-    /// Events for a peer that go as they are, after its translated ones.
-    raw: HashMap<u16, Vec<PoolItem>>,
+    /// The events that begin a swap, which go to the peer as they are ahead
+    /// of the tick's others: these are under the new number already.
+    begun: HashMap<u16, Vec<PoolItem>>,
+    /// The swaps that are over: (the vehicle, the old copy's number).
+    done: HashMap<u16, Vec<(u32, u32)>>,
+    kept: HashMap<u16, Kept>,
     next: u32,
+}
+
+/// What a peer was told last of what may hang on a vehicle, under the
+/// server's numbers.
+#[derive(Default)]
+struct Kept {
+    /// The marks on the map (event 58) by their ui id, which several may
+    /// have.
+    marks: HashMap<u32, Vec<PoolItem>>,
+    count: usize,
+    /// The popups (event 142) that hang on a vehicle, by their ui id.
+    popups: HashMap<u32, PoolItem>,
+    /// The vehicles' teams (event 151).
+    teams: HashMap<u32, PoolItem>,
+}
+
+/// Marks kept for one peer: past that an addon adds them without end.
+const MARKS: usize = 10_000;
+
+impl Kept {
+    fn note(&mut self, item: &PoolItem) {
+        let body = &item.body;
+        let from_end = |n: usize| body.len().checked_sub(n).and_then(|at| word(body, at));
+        match item.type_id {
+            ADD_MAP_OBJECT => {
+                if let (Some(ui), true) = (from_end(8), self.count < MARKS) {
+                    self.marks.entry(ui).or_default().push(item.clone());
+                    self.count += 1;
+                }
+            }
+            REMOVE_MAP_OBJECT => {
+                let gone = word(body, 0).and_then(|ui| self.marks.remove(&ui));
+                self.count -= gone.map_or(0, |marks| marks.len());
+            }
+            SET_POPUP => match (from_end(12), from_end(8)) {
+                (Some(ui), Some(0)) => drop(self.popups.remove(&ui)),
+                (Some(ui), Some(_)) => drop(self.popups.insert(ui, item.clone())),
+                _ => {}
+            },
+            REMOVE_POPUP => drop(word(body, 0).and_then(|ui| self.popups.remove(&ui))),
+            SET_VEHICLE_TEAM => drop(word(body, 0).map(|vehicle| self.teams.insert(vehicle, item.clone()))),
+            REMOVE_VEHICLE => drop(word(body, 0).and_then(|vehicle| self.teams.remove(&vehicle))),
+            _ => {}
+        }
+    }
+
+    /// What to tell of the vehicle `real` again. Marks are only ever added,
+    /// so all of a ui id are taken off first.
+    fn again(&self, real: u32) -> Vec<PoolItem> {
+        let mut uis: Vec<u32> = self.marks.iter().filter(|(_, marks)| marks.iter().any(|m| word(&m.body, 56) == Some(real))).map(|(ui, _)| *ui).collect();
+        uis.sort_unstable();
+        let mut out = Vec::new();
+        for ui in uis {
+            out.push(PoolItem { type_id: REMOVE_MAP_OBJECT, body: ui.to_le_bytes().to_vec() });
+            out.extend(self.marks[&ui].iter().cloned());
+        }
+        let mut popups: Vec<_> = self.popups.iter().filter(|(_, p)| word(&p.body, p.body.len() - 8) == Some(real)).collect();
+        popups.sort_unstable_by_key(|(ui, _)| **ui);
+        out.extend(popups.into_iter().map(|(_, popup)| popup.clone()));
+        out.extend(self.teams.get(&real).cloned());
+        out
+    }
 }
 
 impl Book {
     fn has(&self, peer: u16) -> bool {
-        self.current.keys().any(|(p, _)| *p == peer) || self.pending.keys().any(|(p, _)| *p == peer)
+        self.current.keys().any(|(p, _)| *p == peer) || self.pending.keys().any(|(p, _)| *p == peer) || self.done.contains_key(&peer)
     }
 
     /// The number the peer is to be told for the vehicle `real`.
@@ -126,6 +209,12 @@ impl Book {
             return *new;
         }
         self.current.get(&(peer, real)).copied().unwrap_or(real)
+    }
+
+    /// The number of the copy the peer sees: while a swap is under way, the
+    /// old one's.
+    fn seen(&self, peer: u16, real: u32) -> u32 {
+        self.pending.get(&(peer, real)).map_or_else(|| self.told(peer, real), |(_, old)| *old)
     }
 
     /// Every number the peer holds a copy of the vehicle under.
@@ -156,9 +245,10 @@ fn with<T>(f: impl FnOnce(&mut Book) -> T) -> T {
 
 /// Starts swapping the peer's copy of the vehicle `real`: `added` (its
 /// event 43) goes to the peer under a new number, whereupon its client asks
-/// for the vehicle's data (request 27) under it. `None` when a swap of it is
-/// already under way.
-pub fn begin_swap(peer: u16, real: u32, added: Event) -> Option<u32> {
+/// for the vehicle's data (request 27) under it; `ropes` are the events of
+/// the ropes, nets and sails that hang on it (184, 187, 191). `None` when a
+/// swap of it is already under way.
+pub fn begin_swap(peer: u16, real: u32, added: Event, ropes: &[Event]) -> Option<u32> {
     let Event::AddVehicle(mut add) = added else { return None };
     with(|b| {
         if b.pending.contains_key(&(peer, real)) {
@@ -171,30 +261,31 @@ pub fn begin_swap(peer: u16, real: u32, added: Event) -> Option<u32> {
         let item = Event::AddVehicle(add).to_item().ok()?;
         b.pending.insert((peer, real), (new, old));
         b.back.insert((peer, new), real);
-        b.raw.entry(peer).or_default().push(item);
+        let mut begun = vec![item];
+        ropes.iter().filter_map(|e| e.to_item().ok()).for_each(|e| translate(b, peer, e, &mut begun));
+        b.begun.entry(peer).or_default().extend(begun);
         Some(new)
     })
 }
 
 /// The peer asked for the state of the vehicle it knows as `id`
 /// (request 41: its copy has loaded). When that is the new copy of a swap,
-/// the old copy is dropped after this tick's answer.
-pub fn loaded(peer: u16, id: u32) {
+/// the old copy is dropped after this tick's answer, and which vehicle it is
+/// is returned.
+pub fn loaded(peer: u16, id: u32) -> Option<u32> {
     with(|b| {
-        let Some(&real) = b.back.get(&(peer, id)) else { return };
-        let Some(&(new, old)) = b.pending.get(&(peer, real)) else { return };
+        let real = *b.back.get(&(peer, id))?;
+        let (new, old) = *b.pending.get(&(peer, real))?;
         if new != id {
-            return;
+            return None;
         }
         b.pending.remove(&(peer, real));
         if old != real {
             b.back.remove(&(peer, old));
         }
         b.current.insert((peer, real), new);
-        if let Ok(item) = (Event::RemoveVehicle { vehicle_id: old }).to_item() {
-            b.raw.entry(peer).or_default().push(item);
-        }
-        crate::log_info!("scripts near: peer {peer} swapped vehicle {real} without a gap (copy {old} -> {new})");
+        b.done.entry(peer).or_default().push((real, old));
+        Some(real)
     })
 }
 
@@ -204,7 +295,9 @@ pub fn forget_peer(peer: u16) {
         b.current.retain(|(p, _), _| *p != peer);
         b.pending.retain(|(p, _), _| *p != peer);
         b.back.retain(|(p, _), _| *p != peer);
-        b.raw.remove(&peer);
+        b.begun.remove(&peer);
+        b.done.remove(&peer);
+        b.kept.remove(&peer);
     })
 }
 
@@ -220,7 +313,7 @@ fn put(body: &mut [u8], at: usize, value: u32) {
 
 /// The vehicle numbers in an event the server makes. Every event is named
 /// here, so that a new one does not compile before it is said which it has.
-fn ids(event: &mut Event) -> Vec<&mut u32> {
+pub(crate) fn ids(event: &mut Event) -> Vec<&mut u32> {
     match event {
         Event::SetVehicleHopperLevel { vehicle_id, .. }
         | Event::RemoveVehicle { vehicle_id }
@@ -329,7 +422,7 @@ fn object_told(b: &Book, peer: u16, blob: &[u8]) -> Option<Vec<u8>> {
     let mut object = Object::decode(blob)?;
     let mut changed = false;
     for id in object_ids(&mut object) {
-        let told = b.told(peer, *id as u32) as i32;
+        let told = b.seen(peer, *id as u32) as i32;
         changed |= told != *id;
         *id = told;
     }
@@ -345,7 +438,7 @@ fn sync_told(b: &Book, peer: u16, data: &mut [u8]) -> bool {
     if data.len() == CHARACTER_SYNC {
         for at in ATTACHED {
             let Some(real) = word(data, at) else { continue };
-            let told = b.told(peer, real);
+            let told = b.seen(peer, real);
             changed |= told != real;
             put(data, at, told);
         }
@@ -358,7 +451,8 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
     if let Some(&(_, at)) = RAW_EVENTS.iter().find(|(t, _)| *t == item.type_id) {
         let mut item = item;
         if let Some(real) = word(&item.body, at) {
-            put(&mut item.body, at, b.told(peer, real));
+            let told = if TIES.contains(&item.type_id) { b.seen(peer, real) } else { b.told(peer, real) };
+            put(&mut item.body, at, told);
         }
         out.push(item);
         return;
@@ -368,7 +462,7 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
         SET_POPUP => {
             let at = item.body.len().saturating_sub(8);
             if let Some(real) = word(&item.body, at) {
-                put(&mut item.body, at, b.told(peer, real));
+                put(&mut item.body, at, b.seen(peer, real));
             }
             out.push(item);
             return;
@@ -407,8 +501,9 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
         Event::SyncObjectPhysics { data, .. } => changed = sync_told(b, peer, data),
         _ => {}
     }
+    let stands = matches!(event, Event::SetPeerTransform { .. } | Event::SetDynamicMotionStateGroundedVehicle { .. });
     for id in ids(&mut event) {
-        let told = b.told(peer, *id);
+        let told = if stands { b.seen(peer, *id) } else { b.told(peer, *id) };
         if told != *id {
             *id = told;
             changed = true;
@@ -424,48 +519,53 @@ fn translate(b: &Book, peer: u16, item: PoolItem, out: &mut Vec<PoolItem>) {
     }
 }
 
-/// The peer's events of this tick as it is to be told them, then the ones
-/// that go as they are.
+/// The peer's events of this tick as it is to be told them.
 pub fn outgoing(peer: u16, items: Vec<PoolItem>) -> Vec<PoolItem> {
     #[cfg(test)]
     tests::all_known(&items);
-    let removed: Vec<u32>;
-    let result = with(|b| {
-        let raw = b.raw.remove(&peer).unwrap_or_default();
+    let out = with(|b| {
+        if cfg!(test) || crate::sparse::scripts_near() > 0.0 {
+            let kept = b.kept.entry(peer).or_default();
+            items.iter().for_each(|item| kept.note(item));
+        }
+        let mut out = b.begun.remove(&peer).unwrap_or_default();
         if !b.has(peer) {
-            let mut items = items;
-            items.extend(raw);
-            return (items, Vec::new());
+            out.extend(items);
+            return out;
         }
-        let mut out = Vec::with_capacity(items.len() + raw.len());
-        let mut gone = Vec::new();
+        out.reserve(items.len());
         for item in items {
-            if item.type_id == 44 {
-                if let Some(real) = word(&item.body, 0) {
-                    gone.push(real);
-                }
-            }
+            let gone = if item.type_id == REMOVE_VEHICLE { word(&item.body, 0) } else { None };
             translate(b, peer, item, &mut out);
-        }
-        out.extend(raw);
-        (out, gone)
-    });
-    let (out, gone) = result;
-    removed = gone;
-    if !removed.is_empty() {
-        with(|b| {
-            for real in removed {
+            if let Some(real) = gone {
                 b.forget(peer, real);
             }
-        });
-    }
+        }
+        for (real, old) in b.done.remove(&peer).unwrap_or_default() {
+            if b.current.contains_key(&(peer, real)) {
+                let again = b.kept.get(&peer).map_or_else(Vec::new, |kept| kept.again(real));
+                again.into_iter().for_each(|item| translate(b, peer, item, &mut out));
+            }
+            out.extend((Event::RemoveVehicle { vehicle_id: old }).to_item());
+        }
+        out
+    });
     count_events(&out);
+    #[cfg(test)]
+    tap(|| (peer, Heard::Items(out.clone())));
     out
 }
 
 /// The peer's message 18 under its numbers. While a swap is under way the
 /// old copy keeps moving too: the vehicle is told under both.
 pub fn outgoing_stream(peer: u16, stream: TransformStream) -> TransformStream {
+    let out = stream_for(peer, stream);
+    #[cfg(test)]
+    tap(|| (peer, Heard::Stream(out.clone())));
+    out
+}
+
+fn stream_for(peer: u16, stream: TransformStream) -> TransformStream {
     with(|b| {
         if !b.has(peer) {
             return stream;
@@ -587,7 +687,7 @@ mod tests {
     /// A peer that knows [`REAL`] by another number, which is given back.
     fn swapped(peer: u16) -> u32 {
         forget_peer(peer);
-        let new = begin_swap(peer, REAL, Event::AddVehicle(AddVehicle { vehicle_id: REAL, ..AddVehicle::default() })).unwrap();
+        let new = begin_swap(peer, REAL, Event::AddVehicle(AddVehicle { vehicle_id: REAL, ..AddVehicle::default() }), &[]).unwrap();
         loaded(peer, new);
         // Its event 43 and the old copy's 44.
         assert_eq!(outgoing(peer, Vec::new()).iter().map(|i| i.type_id).collect::<Vec<_>>(), [43, 44]);
@@ -673,6 +773,59 @@ mod tests {
         ]
     }
 
+    /// What a client is told once of a vehicle it is told again for its new
+    /// copy, under the new number: the ropes behind the event 43, the rest
+    /// when the copy has loaded and before the old one goes.
+    #[test]
+    fn what_is_told_once_is_told_again_for_a_new_copy() {
+        let peer = 61_004;
+        forget_peer(peer);
+        let item = |type_id, body: Vec<u8>| PoolItem { type_id, body };
+        // Two marks of one ui id, only one of them on the vehicle.
+        let mark = |vehicle: u32, ui: u32| item(ADD_MAP_OBJECT, [&[0; 56][..], &vehicle.to_le_bytes(), &[0; 12], &ui.to_le_bytes(), &[1; 4]].concat());
+        let popup = |vehicle: u32, ui: u32| item(SET_POPUP, [&[0; 24][..], &ui.to_le_bytes(), &vehicle.to_le_bytes(), &[0; 4]].concat());
+        let team = |vehicle: u32| item(SET_VEHICLE_TEAM, [vehicle, 3].map(u32::to_le_bytes).concat());
+        let off = |type_id, ui: u32| item(type_id, ui.to_le_bytes().to_vec());
+        let once = vec![
+            mark(REAL, 5), mark(0, 5), mark(OTHER, 6), mark(REAL, 7), off(REMOVE_MAP_OBJECT, 7),
+            popup(REAL, 5), popup(OTHER, 6), popup(REAL, 7), off(REMOVE_POPUP, 7), popup(REAL, 8), popup(0, 8),
+            team(REAL), team(OTHER),
+        ];
+        assert_eq!(outgoing(peer, once.clone()), once);
+
+        let ropes: Vec<Event> = made().into_iter().filter(|e| matches!(e, Event::CreateRope { .. } | Event::CreateNet { .. } | Event::CreateSail { .. })).collect();
+        let added = Event::AddVehicle(AddVehicle { vehicle_id: REAL, ..AddVehicle::default() });
+        let new = begin_swap(peer, REAL, added.clone(), &ropes).unwrap();
+        // The tick's own events come behind that which makes the new number
+        // known; a seat, a mark and a popup stay with the copy that is seen.
+        let sits = item(20, [&[0; 6][..], &REAL.to_le_bytes(), &[0; 16]].concat());
+        let state = Event::SetInitialVehicleState { vehicle_id: REAL, delta: vec![1, 2] }.to_item().unwrap();
+        let told = outgoing(peer, vec![state.clone(), sits.clone(), popup(REAL, 9)]);
+        let expected = std::iter::once(&added).chain(&ropes).map(|e| e.to_item().unwrap()).chain([state]);
+        let mut expected: Vec<PoolItem> = expected.map(|i| item(i.type_id, renamed(&i.body, REAL, new))).collect();
+        expected.extend([sits, popup(REAL, 9)]);
+        assert_eq!(told, expected);
+
+        assert_eq!((loaded(peer, REAL), loaded(peer, new), loaded(peer, new)), (None, Some(REAL), None));
+        // What is taken off in the same tick is not brought back.
+        let gone = Event::RemoveVehicle { vehicle_id: REAL }.to_item().unwrap();
+        let expected = vec![off(REMOVE_POPUP, 9), off(REMOVE_MAP_OBJECT, 5), mark(new, 5), mark(0, 5), popup(new, 5), team(new), gone];
+        assert_eq!(outgoing(peer, vec![off(REMOVE_POPUP, 9)]), expected);
+        forget_peer(peer);
+    }
+
+    /// A vehicle that goes and comes back in one tick is known by the
+    /// server's number again.
+    #[test]
+    fn a_vehicle_let_go_and_loaded_again_in_one_tick_has_its_own_number() {
+        let peer = 61_005;
+        let new = swapped(peer);
+        let gone = |vehicle_id| Event::RemoveVehicle { vehicle_id }.to_item().unwrap();
+        let added = Event::AddVehicle(AddVehicle { vehicle_id: REAL, ..AddVehicle::default() }).to_item().unwrap();
+        assert_eq!(outgoing(peer, vec![gone(REAL), added.clone()]), [gone(new), added]);
+        forget_peer(peer);
+    }
+
     /// Every event that names a vehicle goes to a peer under the number the
     /// peer has for it, all else in it as it was, and to another peer as it
     /// is; the vehicle's going away takes every copy.
@@ -740,5 +893,32 @@ mod tests {
             assert_eq!(request_to_real(peer, stand(told)), stand(real));
         }
         forget_peer(peer);
+    }
+}
+
+/// How many things each list has, for the long run.
+#[cfg(test)]
+pub(crate) fn sizes() -> Vec<(&'static str, usize)> {
+    with(|b| vec![("alias.current", b.current.len()), ("alias.pending", b.pending.len()), ("alias.back", b.back.len()), ("alias.begun", b.begun.len()), ("alias.done", b.done.len()), ("alias.kept", b.kept.len())])
+}
+
+#[cfg(test)]
+pub(crate) fn told_as(peer: u16, real: u32) -> Vec<u32> {
+    with(|b| b.all(peer, real))
+}
+
+/// What the peers are told, for the long run's players: raw events do not
+/// say their length, so they cannot be read back out of a packet.
+#[cfg(test)]
+pub(crate) enum Heard {
+    Items(Vec<PoolItem>),
+    Stream(TransformStream),
+}
+#[cfg(test)]
+pub(crate) static TAP: Mutex<Option<Vec<(u16, Heard)>>> = Mutex::new(None);
+#[cfg(test)]
+fn tap(what: impl FnOnce() -> (u16, Heard)) {
+    if let Some(list) = TAP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        list.push(what());
     }
 }

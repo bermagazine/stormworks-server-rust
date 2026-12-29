@@ -734,8 +734,7 @@ fn facing(orientation: u32) -> [i32; 3] {
 }
 
 fn turned(component: &ComponentPlan, direction: [i32; 3]) -> [i32; 3] {
-    let (to, from) = (component.place(direction), component.position);
-    [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    component.turn(direction)
 }
 
 /// Which component each coupling of a body's components is joined to, by
@@ -763,7 +762,7 @@ pub(crate) fn joined_coupling_pairs(body: &BodyPlan, kinds: &[Option<Arc<Compone
         let at = component.place(c.position);
         let aligned = if c.alignment_required { turned(component, facing(c.alignment)) } else { [0; 3] };
         let d = turned(component, facing(c.orientation));
-        (at, [at[0] + d[0], at[1] + d[1], at[2] + d[2]], aligned)
+        (at, crate::blueprint::next_cell(at, d), aligned)
     };
     let mut joined: Vec<Vec<Option<(usize, usize)>>> = (0..kinds.len()).map(|i| vec![None; couplings(i).len()]).collect();
     for i in 0..kinds.len() {
@@ -786,7 +785,7 @@ pub(crate) fn joined_coupling_pairs(body: &BodyPlan, kinds: &[Option<Arc<Compone
                 let turned_right = match (mine.alignment_required || c.alignment_required, mine.allow_bipolar_alignment || c.allow_bipolar_alignment) {
                     (false, _) => true,
                     (true, false) => their_aligned == aligned,
-                    (true, true) => their_aligned == aligned || their_aligned == aligned.map(|v| -v),
+                    (true, true) => their_aligned == aligned || their_aligned == aligned.map(i32::wrapping_neg),
                 };
                 joined[other][t].is_none()
                     && c.kind == mine.kind
@@ -1237,6 +1236,39 @@ impl Steam {
             }
         }
     }
+
+    /// The other way about: [`Steam::write_state`].
+    pub fn read_state(&mut self, index: u32, numbers: &mut [f32], net: &mut torque::Net, power: &mut crate::drive::power::Grid, state: &[u8]) {
+        use crate::state::{f32_at, u32_at};
+        let Some(part) = self.parts.get_mut(index as usize).filter(|_| state.len() == 266) else { return };
+        for (k, at) in [8usize, 16, 24].into_iter().enumerate() {
+            if let Some(v) = numbers.get_mut(part.outputs[k] as usize) {
+                *v = f32_at(state, at);
+            }
+        }
+        crate::drive::power::read_slot(state, 52, power.slots.get_mut(part.electric as usize));
+        for (k, at) in [68usize, 92].into_iter().enumerate() {
+            crate::drive::train::read_slot(state, at, net.slots.get_mut(part.torque[k] as usize));
+        }
+        part.spawner_pending = state[120] != 0;
+        read_volume(&mut part.v[0], state.get(121..185));
+        read_volume(&mut part.v[1], state.get(185..249));
+        (part.coal_render_level, part.coal_life, part.ignition, part.temperature) = (f32_at(state, 249), f32_at(state, 253), u32_at(state, 257), f32_at(state, 261));
+        part.fire = state[265] != 0;
+    }
+
+    /// The other way about: [`Steam::write_islands`].
+    pub fn read_islands(&mut self, coal: &[usize], pistons: &[usize], block: &[u8]) {
+        use crate::state::{f32_at, u32_at};
+        for (c, &at) in self.c.iter_mut().zip(coal) {
+            for (k, count) in c.counts.iter_mut().enumerate() {
+                *count = u32_at(block, at + 4 * k) as _;
+            }
+        }
+        for (p, &at) in self.p.iter_mut().zip(pistons) {
+            (p.phase, p.rps, p.force) = (f32_at(block, at), f32_at(block, at + 4), f32_at(block, at + 8));
+        }
+    }
 }
 
 /// A volume as a vehicle's state has it: total, temperature, radiation,
@@ -1250,6 +1282,16 @@ pub(crate) fn write_volume(v: &Volume, bounded: bool, record: &mut [u8]) {
     put(8, v.rad);
     for (i, x) in v.vol.iter().enumerate() {
         put(12 + 4 * i, *x);
+    }
+}
+
+/// The other way about; its capacity is the part's and stays.
+pub(crate) fn read_volume(v: &mut Volume, record: Option<&[u8]>) {
+    use crate::state::f32_at;
+    let Some(record) = record.filter(|r| r.len() == 64) else { return };
+    (v.total, v.temp, v.rad) = (f32_at(record, 0), f32_at(record, 4), f32_at(record, 8));
+    for (i, x) in v.vol.iter_mut().enumerate() {
+        *x = f32_at(record, 12 + 4 * i);
     }
 }
 

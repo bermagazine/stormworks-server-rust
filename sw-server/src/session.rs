@@ -67,11 +67,12 @@
 //! numbered on from the recording's tick. See [`crate::replay`].
 
 use sw_core::hash::HashMap;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 use crate::config::ServerConfig;
 use crate::handshake::{self, TicketVerifier};
-use crate::log::{Entry, Level};
+use crate::log::{brief, Entry, Level, Lines};
 use crate::relay;
 use crate::replay::{self, Kind, Replay};
 use crate::vehicle::{Definition, Library};
@@ -111,6 +112,8 @@ mod loose;
 mod lab;
 mod commands;
 mod load_notices;
+#[cfg(test)]
+mod long_run;
 mod locators;
 mod minerals;
 mod nature;
@@ -123,6 +126,7 @@ mod rods;
 mod spraying;
 mod volcano;
 mod workbench;
+mod patience;
 mod players;
 mod respawn;
 mod sleep;
@@ -163,6 +167,9 @@ pub struct Peer {
     last_packet_ms: u64,
     /// A "went silent" warning is outstanding.
     silent: bool,
+    /// When it joined.
+    joined_ms: u64,
+    answers: patience::Answers,
     /// Messages for this peer, sent as one packet at the end of the tick.
     queue: Vec<Message>,
     /// The original's second queue (`P+240`): messages that go out after
@@ -256,7 +263,7 @@ struct Cursor {
 
 impl Peer {
     fn label(&self) -> String {
-        format!("peer {} {:?}", self.peer_id, String::from_utf8_lossy(&self.name))
+        format!("peer {} {}", self.peer_id, brief(&self.name, NAME_SHOWN))
     }
 
     /// The player's character, once it is in the world.
@@ -313,8 +320,15 @@ impl Peer {
     }
 }
 
+/// Vehicles a player may have waiting to be read.
+const READ_AT_ONCE: usize = 32;
+
+/// Characters of a player's name, and of a vehicle's, that the log shows.
+const NAME_SHOWN: usize = 32;
+const VEHICLE_SHOWN: usize = 64;
+
 /// Adds an event to the peer's update of this tick.
-fn send_event(p: &mut Peer, event: &Event, log: &mut Vec<Entry>) {
+fn send_event(p: &mut Peer, event: &Event, log: &mut Lines) {
     match event.to_item() {
         Ok(item) => p.events.push(item),
         Err(e) => log.push(Entry::new(
@@ -325,7 +339,7 @@ fn send_event(p: &mut Peer, event: &Event, log: &mut Vec<Entry>) {
 }
 
 /// [`send_event`] with the event serialized already.
-fn send_item<E>(p: &mut Peer, event: &Event, item: &Result<PoolItem, E>, log: &mut Vec<Entry>) {
+fn send_item<E>(p: &mut Peer, event: &Event, item: &Result<PoolItem, E>, log: &mut Lines) {
     match item {
         Ok(item) => p.events.push(item.clone()),
         Err(_) => send_event(p, event, log),
@@ -474,7 +488,11 @@ pub struct Sessions {
     pub counters: Counters,
     /// When set, a debug entry describes every non-routine packet.
     pub trace: bool,
-    log: Vec<Entry>,
+    log: Lines,
+    /// What each client may have done (`patience`).
+    patience: patience::Patience,
+    /// The scripts whose stopping has been written down.
+    scripts_stopped: crate::sparse::Stopped,
     /// The original's network tick counter (`+828`), incremented every tick.
     network_tick: u32,
     delta_ms: u32,
@@ -823,6 +841,20 @@ fn without_player(character: &Object) -> Object {
     kept
 }
 
+/// The object says where the character sits (`obj+1104`, written by
+/// `sub_14049D350` for everybody), or waits to.
+fn says_its_seat(character: &mut Object, seats: &crate::seat::Seats, to_sit: &[u32]) {
+    let id = character.id as u32;
+    let seat = match seats.seat_of(id) {
+        Some(sitting) => sitting.place.attachment(),
+        None if to_sit.contains(&id) => return,
+        None => Default::default(),
+    };
+    if let Body::Character { vitals, .. } = &mut character.body {
+        vitals.attach.vehicle_seat = seat;
+    }
+}
+
 /// Event 65 with ropes, nets and sails added to those of its second blob;
 /// `None` when there are none, or the blob is of an unknown form.
 fn with_ropes(env: &PoolItem, ours: sw_proto::ropes::RopesBlob) -> Option<PoolItem> {
@@ -957,7 +989,7 @@ fn event_names(items: &[PoolItem]) -> String {
 
 /// One tick of a replayed session: the recorded packet that is due now, or an
 /// update without events when none is.
-fn replay_step(replay: &Replay, p: &mut Peer, delta_ms: u32, trace: bool, log: &mut Vec<Entry>) {
+fn replay_step(replay: &Replay, p: &mut Peer, delta_ms: u32, trace: bool, log: &mut Lines) {
     let Some(mut c) = p.cursor.take() else { return };
     c.tick = c.tick.wrapping_add(1);
     let mut update_sent = false;
@@ -1037,6 +1069,19 @@ pub struct Spawning {
 /// Up to how many vehicles a spawn makes of a document each is told of in
 /// the log at length.
 const VERBOSE_SPAWN: usize = 8;
+
+/// More vehicles than this go at once and not one after the other. No build
+/// a player means to use has as many bodies that nothing joins.
+const MANY: usize = 64;
+
+/// How many of these go at once.
+fn at_once(vehicles: usize) -> usize {
+    if vehicles > MANY {
+        vehicles
+    } else {
+        1
+    }
+}
 
 /// What became of reading such a vehicle.
 struct Read {
@@ -1263,14 +1308,30 @@ impl Sessions {
                 kept.push((p.account_id, without_player(character)));
             }
         }
+        kept.iter_mut().for_each(|(_, character)| says_its_seat(character, &self.seats, &self.streamer.to_sit));
         kept
     }
 
     /// What of the world is worth keeping between runs, as it is now; see
     /// [`crate::save::WorldSave::of`]. `None` without a world.
-    pub fn world_to_keep(&self, config_menu: Option<&[u8]>, leave_out: &[u32]) -> Option<crate::save::WorldSave> {
+    pub fn world_to_keep(&mut self, config_menu: Option<&[u8]>, leave_out: &[u32]) -> Option<crate::save::WorldSave> {
+        self.world.as_mut()?.records_mut().for_each(crate::vehicle::Vehicle::write_lists);
         let world = self.world.as_ref()?;
         let mut save = crate::save::WorldSave::of(world, self.time_of_day, self.time_stands, config_menu, leave_out);
+        // The bodies of the vehicles in the world; the others have those
+        // they were let go with.
+        if let Some(physics) = &self.physics {
+            let mut there: sw_core::hash::HashMap<u32, _> = physics.all_bodies_to_keep().collect();
+            // Those to be made from their documents again have no state file.
+            world.spawned().iter().filter(|v| v.streamed.fresh).for_each(|v| drop(there.remove(&v.id)));
+            for vehicle in &mut save.vehicles {
+                if let Some((pieces, parts)) = there.remove(&vehicle.id) {
+                    vehicle.bodies = Some(crate::streamer::Saved { transform: vehicle.transform, pieces, parts });
+                }
+            }
+        }
+        save.weather_clock = Some(self.clock_elapsed());
+        save.discovered = self.tiles.as_ref().map_or_else(|| world.discovered_tiles(), crate::tiles::Tiles::discovered);
         // The day's length as the menu left it, and the configuration's.
         save.day_length = world.day_length().map(|now| (self.config_day_length, now));
         // The world's deposits, fish, volcanoes and the oil on the sea as
@@ -1295,15 +1356,21 @@ impl Sessions {
             save.events.retain(|e| e.type_id != now.type_id);
             save.events.push(now);
         }
-        // The drill rods where their bodies are now.
-        if let Some(physics) = self.physics.as_ref() {
-            save.rods = physics.rod_transforms().into_iter().map(|(_, transform, segments)| crate::save::SavedRod { transform, segments }).collect();
-        }
+        // The drill rods, those let go too.
+        save.rods = self
+            .objects_there()
+            .filter_map(|o| if let Body::Drill { segments } = o.body { Some(crate::save::SavedRod { transform: o.transform, segments }) } else { None })
+            .collect();
         if let Some(scene) = &mut save.scene {
             // Without a physics they are as they were kept before.
             scene.ropes = self.physics.as_ref().map_or_else(|| self.kept_ropes.clone(), |p| p.ropes_to_keep(world.records(), leave_out));
         }
         Some(save)
+    }
+
+    /// The session's objects, loaded or not.
+    fn objects_there(&self) -> impl Iterator<Item = &Object> {
+        self.loose.iter().chain(self.streamer.loading.iter().flat_map(|p| &p.objects)).chain(self.streamer.away.iter())
     }
 
     /// Every object of the world but the players' characters and the drill
@@ -1315,9 +1382,7 @@ impl Sessions {
             o
         });
         let objects = recorded
-            .chain(self.loose.iter().cloned())
-            .chain(self.streamer.loading.iter().flat_map(|p| p.objects.iter().cloned()))
-            .chain(self.streamer.away.iter().cloned())
+            .chain(self.objects_there().cloned())
             .filter(|o| !o.is_discard && !matches!(o.body, Body::Drill { .. }))
             .collect();
         let (names, bare) = addons.map_or_else(Default::default, |a| (std::mem::take(&mut a.object_names), std::mem::take(&mut a.bare)));
@@ -1325,16 +1390,14 @@ impl Sessions {
     }
 
     /// Puts the drill rods kept from an earlier run back into the world, at
-    /// rest where they lay, each an object of type 73 with a new id (the
-    /// session's loose objects, told to who joins by event 77) and a body.
-    /// After [`Sessions::set_physics`]; does nothing without a world or a
-    /// physics. Returns how many were put back.
+    /// rest where they lay, each an object of type 73 with a new id. As the
+    /// other objects of a save they are not loaded: the streamer loads them
+    /// with the rig that holds them. Returns how many were put back.
     pub fn restore_rods(&mut self, rods: &[crate::save::SavedRod]) -> usize {
-        let (Some(world), Some(physics)) = (self.world.as_mut(), self.physics.as_mut()) else { return 0 };
         for rod in rods {
+            let Some(world) = self.world.as_mut() else { return 0 };
             let id = world.new_object_id();
-            physics.add_rod(id as u32, &rod.transform, rod.segments, [0.0; 3]);
-            self.loose.push(Object { lifespan: 0, ..Object::new(id, Body::Drill { segments: rod.segments }, rod.transform) });
+            self.add_away(Object { lifespan: 0, ..Object::new(id, Body::Drill { segments: rod.segments }, rod.transform) });
         }
         rods.len()
     }
@@ -1348,6 +1411,17 @@ impl Sessions {
     /// Whether the time of day stands, as a save had it.
     pub fn set_time_stands(&mut self, stands: bool) {
         self.time_stands = stands;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seats(&self) -> &crate::seat::Seats {
+        &self.seats
+    }
+
+    /// The weather's clock as a save had it: it goes on from there
+    /// (the original's `game_data@weather`, `sub_140205E90`).
+    pub fn set_weather_clock(&mut self, elapsed: u32) {
+        self.slept = elapsed.wrapping_sub(self.network_tick);
     }
 
     /// The configuration's `override_time` / `override_weather` /
@@ -1425,6 +1499,10 @@ impl Sessions {
                 continue;
             }
             character.id = world.new_object_id();
+            // Who sat somewhere sits there again once the vehicle is loaded.
+            if matches!(&character.body, Body::Character { vitals, .. } if vitals.attach.vehicle_seat.is_attached) {
+                self.streamer.to_sit.push(character.id as u32);
+            }
             self.departed.push((account, without_player(&character)));
         }
         self.departed.len()
@@ -1682,7 +1760,7 @@ impl Sessions {
 
     /// Takes the log entries produced since the last call.
     pub fn take_log(&mut self) -> Vec<Entry> {
-        std::mem::take(&mut self.log)
+        self.log.take()
     }
 
     fn peer_index(&self, peer_id: PeerId) -> Option<usize> {
@@ -1730,6 +1808,8 @@ impl Sessions {
         self.network_tick = self.network_tick.wrapping_add(1);
         self.delta_ms = delta_ms.min(100);
         self.now_ms = now_ms;
+        self.log.at(now_ms);
+        self.patience.begin_tick();
         // The server's own peer gets this tick's update looped back and
         // stamps it (`sub_1406A1D40` from the net tick, 0x1406ACCE9).
         self.tick_rate.stamp(now_ms as u32);
@@ -1930,6 +2010,7 @@ impl Sessions {
             // The host's loose objects: bodies for those that have them, and
             // the water on them (`physics::movables`).
             physics.keep_movables(&self.loose);
+            physics.keep_rods(&self.loose);
             physics.hold_bombs(&mut self.loose, world.spawned());
         }
         self.angling_tick();
@@ -2377,9 +2458,18 @@ impl Sessions {
             told.extend(crate::sparse::script_driven(tick, world.spawned_mut(), &watchers, &seated));
         }
         if tick % 60 == 0 {
-            crate::sparse::log_script_errors(world.spawned());
+            self.log.speaks(crate::log::SCRIPTS);
+            self.log.extend(self.scripts_stopped.look(world.spawned()));
+            self.log.silent();
         }
-        crate::sparse::reload_by_distance(tick, world.spawned(), &watchers);
+        let ropes = |vehicle| self.physics.as_ref().map_or_else(Vec::new, |physics| physics.ropes_on(vehicle));
+        for (peer, line) in crate::sparse::reload_by_distance(tick, world.spawned(), &watchers, ropes) {
+            if let Some(p) = self.peers.iter().find(|p| p.peer_id == peer) {
+                self.log.speaks(p.account_id);
+                self.log.push(line);
+                self.log.silent();
+            }
+        }
         for (peer, event) in &told {
             if let Some(p) = self.peers.iter_mut().find(|p| p.peer_id == *peer) {
                 send_event(p, event, &mut self.log);
@@ -2598,7 +2688,7 @@ impl Sessions {
         self.after_step();
         let _z = sw_core::prof::zone(sw_core::prof::Zone::EndTick);
         let mut out = Vec::new();
-        let mut log = Vec::new();
+        let mut log = Lines::default();
         // With a world the client has been sent what it spawns into, tiles
         // around its character included, so it is answered on this pass, as
         // by the original. Without one, only if asked to on the command line.
@@ -2635,6 +2725,7 @@ impl Sessions {
                 }
             }
             if let Some(at) = p.update_at.take() {
+                p.answers.told(&p.events);
                 // Under the numbers this peer knows the vehicles by (`crate::alias`).
                 let items = crate::alias::outgoing(p.peer_id, std::mem::take(&mut p.events));
                 if let Message::Update(u) = &mut p.queue[at] {
@@ -2657,7 +2748,7 @@ impl Sessions {
             }
             out.push(Outgoing { peer_id: p.peer_id, raw, messages, bulk, close: false });
         }
-        self.log.extend(log);
+        self.log.extend(log.take());
         // After the net tick `sub_140692E80` measures the rate anew.
         self.tick_rate.update();
         out
@@ -2850,6 +2941,7 @@ impl Sessions {
         verifier: &dyn TicketVerifier,
         reason: sw_net::DisconnectReason,
     ) -> bool {
+        self.patience.forget(peer_id);
         match self.peer_index(peer_id) {
             Some(i) => {
                 self.remove_peer(i, verifier, LeaveCause::Connection(reason));
@@ -2871,9 +2963,15 @@ impl Sessions {
     /// A connection opened (`sub_140171A00` event 0): it is in the peer ring
     /// from now on, before it has sent its join.
     pub fn connection_opened(&mut self, peer_id: PeerId, account: u64) {
+        self.patience.forget(peer_id);
         if !self.connections.iter().any(|c| c.0 == peer_id) {
             self.connections.push((peer_id, account));
         }
+    }
+
+    /// The account a connection was opened from.
+    pub fn account_of(&self, peer_id: PeerId) -> Option<u64> {
+        self.connections.iter().find(|c| c.0 == peer_id).map(|c| c.1)
     }
 
     /// The peer ring in its order: each open connection, with its peer once
@@ -2923,6 +3021,7 @@ impl Sessions {
             reply.has_mods = !cfg.mods.is_empty();
         }
         crate::sparse::note_account(peer_id as u16, account_id);
+        self.patience.joined(account_id, self.now_ms);
         let is_admin = cfg.admins.contains(&account_id);
         // Those a command or an addon changed this tick are ahead of the
         // configuration.
@@ -2940,6 +3039,8 @@ impl Sessions {
             packets: 1,
             last_packet_ms: self.now_ms,
             silent: false,
+            joined_ms: self.now_ms,
+            answers: Default::default(),
             queue,
             bulk: Vec::new(),
             update_at: None,
@@ -3071,25 +3172,31 @@ impl Sessions {
             });
         }
         let newcomer = p.peer_id;
+        // Who sits somewhere says so in his object: event 20 told only
+        // those who were there.
+        let sat = |character: &Object| {
+            let mut told = character.clone();
+            says_its_seat(&mut told, &self.seats, &self.streamer.to_sit);
+            told
+        };
         // The characters of those who have left stand in the world like
         // anything else in it.
         let ghost_away = self.ghost.as_ref().filter(|g| g.left_standing).map(|g| without_player(&g.character));
+        let departed: Vec<Object> = self.departed.iter().map(|(_, character)| sat(character)).collect();
         // And so do the items dropped there (`players`).
-        let bodies: Vec<Event> = self
-            .departed
+        let bodies: Vec<Event> = departed
             .iter()
-            .map(|(_, character)| character)
             .chain(&ghost_away)
             .chain(&self.loose)
             .filter_map(|c| Some(Event::AddObject { object_id: c.id as u32, data: c.encode().ok()? }))
             .collect();
 
         // Everybody in the game, the newcomer included.
-        let in_game: Vec<PlayerCharacter> = self
-            .peers
+        let players: Vec<(PeerId, Object)> =
+            self.peers.iter().filter(|p| p.state == PeerState::Loaded).filter_map(|p| Some((p.peer_id, sat(p.character.as_ref()?)))).collect();
+        let in_game: Vec<PlayerCharacter> = players
             .iter()
-            .filter(|p| p.state == PeerState::Loaded)
-            .filter_map(|p| Some(PlayerCharacter { peer_id: p.peer_id, character: p.character.as_ref()? }))
+            .map(|(peer_id, character)| PlayerCharacter { peer_id: *peer_id, character })
             .chain(ghost.map(|g| PlayerCharacter { peer_id: GHOST_PEER, character: &g.character }))
             .collect();
         if self.day_ticks > 0 {
@@ -3143,11 +3250,13 @@ impl Sessions {
         };
 
         let entries = self.player_entries();
+        let elapsed = self.clock_elapsed();
         let p = &mut self.peers[index];
         // Queue order as in the original: tick, this tick's update, players.
-        // The second value is a counter of the game that ran one behind the
-        // first in the recording.
-        p.queue.push(Message::SetNetworkTick { tick: tick.wrapping_sub(1), dword_14: tick.wrapping_sub(2) });
+        // The second value is the weather's clock (`game+839988`), one
+        // behind the first in a new world where nobody slept: the client
+        // takes it for its own (`sub_1406F8030` case 9).
+        p.queue.push(Message::SetNetworkTick { tick: tick.wrapping_sub(1), dword_14: elapsed.wrapping_sub(2) });
         p.update_at = Some(p.queue.len());
         p.queue.push(Message::Update(Update { tick, delta_ms: 0, events: Pool::default() }));
         let sent = items.len();
@@ -3201,8 +3310,12 @@ impl Sessions {
         // (`crate::alias`); asking for a state is how its client says a copy
         // has loaded, which finishes a swap.
         let peer = self.peers[index].peer_id;
-        if let Request::GetVehicleState { vehicle_id } = &request {
-            crate::alias::loaded(peer, *vehicle_id);
+        let swapped = match &request {
+            Request::GetVehicleState { vehicle_id } => crate::alias::loaded(peer, *vehicle_id),
+            _ => None,
+        };
+        if let Some(vehicle) = swapped {
+            self.info(format!("scripts near: {} has the other copy of vehicle {vehicle}", self.peers[index].label()));
         }
         let request = crate::alias::request_to_real(peer, request);
         // What the client reports about itself for the player list
@@ -3491,8 +3604,8 @@ impl Sessions {
                     self.extinguish_body_fire(&body);
                 }
                 // spawn_projectile: the server's own copy (`weapons`).
-                if type_id == 94 {
-                    self.spawn_projectile_request(&body);
+                if type_id == 94 && !self.spawn_projectile_request(&body) {
+                    return;
                 }
                 if type_id == 53 {
                     self.use_holder(index, &label, &body);
@@ -3539,6 +3652,9 @@ impl Sessions {
             // world has nothing for is not answered.
             Request::GetVehicleData { vehicle_id } => {
                 let _z = sw_core::prof::zone(sw_core::prof::Zone::VehicleData);
+                if !self.peers[index].answers.may_give(self.network_tick, 27, vehicle_id) {
+                    return;
+                }
                 let view = self.peers[index].view_or_character();
                 match self.world.as_mut().and_then(|w| w.vehicle_data_at(vehicle_id, sender, view)) {
                     // Message 12 goes to the peer's second queue (`P+240`,
@@ -3550,6 +3666,9 @@ impl Sessions {
             Request::GetVehicleState { vehicle_id } => {
                 let _z = sw_core::prof::zone(sw_core::prof::Zone::VehicleData);
                 let tick = self.network_tick;
+                if !self.peers[index].answers.may_give(tick, 41, vehicle_id) {
+                    return;
+                }
                 let mut state = self.world.as_mut().map_or_else(Vec::new, |w| w.vehicle_state(vehicle_id, tick, sender));
                 // After its physics, event 48 for each connected end of it
                 // (`joints.md`, 4.5).
@@ -3557,6 +3676,12 @@ impl Sessions {
                     let at = state.iter().position(|i| i.type_id == 47).map_or(state.len(), |i| i + 1);
                     let told: Vec<_> = physics.connection_events(world.spawned(), vehicle_id).iter().filter_map(|e| e.to_item().ok()).collect();
                     state.splice(at..at, told);
+                }
+                // Who sits in it is told once, when he sits down: again for
+                // a copy that takes another's place.
+                if let Some(vehicle) = swapped {
+                    let sitting = self.seats.sitting().iter().filter(|s| s.place.vehicle == vehicle);
+                    state.extend(sitting.filter_map(|s| Some(relay::event(crate::seat::ATTACH_TO_SEAT, 0, None, &s.request())?.0)));
                 }
                 let p = &mut self.peers[index];
                 if state.is_empty() || p.update_at.is_none() {
@@ -3607,7 +3732,7 @@ impl Sessions {
                     self.command(index, &line);
                     return;
                 }
-                self.info(format!("{label} says: {line}"));
+                self.info(format!("{label} says: {}", line.replace(char::is_control, " ")));
                 self.addon_chat(index, &line);
                 let sender_name = self.peers[index].name.clone();
                 self.tell_everyone(&Event::ChatMessage { text, sender: sender_name });
@@ -3710,9 +3835,7 @@ impl Sessions {
             // 33): the map's and the addons' would not come back.
             ("?despawn", []) => {
                 let ids: Vec<u32> = self.world.iter().flat_map(World::records).filter(|v| v.record.player_created).map(|v| v.id).collect();
-                ids.iter().for_each(|id| {
-                    self.despawn_vehicle(*id);
-                });
+                self.despawn_vehicles(&ids, -1);
                 format!("{} vehicle(s) taken out", ids.len())
             }
             // The vehicles of one spawn go together, as a workbench takes
@@ -3875,7 +3998,8 @@ impl Sessions {
         if !records.is_empty() {
             let world = self.world.as_mut()?;
             for (id, record) in ids.iter().zip(records) {
-                if let Some(vehicle) = world.spawned_mut().iter_mut().find(|v| v.id == *id) {
+                // (They are the last there are.)
+                if let Some(vehicle) = world.spawned_mut().iter_mut().rev().find(|v| v.id == *id) {
                     vehicle.record = record.clone();
                     if let (Some(_), Some(physics)) = (record.transponder, &mut self.physics) {
                         physics.board_mut().put_beacon(*id, transform.pos);
@@ -3896,9 +4020,10 @@ impl Sessions {
                 ids[count - 1]
             ));
         }
-        for &id in &ids {
-            self.announce_spawned(id, name, transform, verbose);
+        for &id in ids.iter().filter(|_| verbose) {
+            self.announce_spawned(id, name, transform);
         }
+        self.records_only(&ids);
         // The spawn's rope records, told at once to every player
         // (`sub_140460E20`), long before the vehicles are in the world and
         // `add_vehicle` names them.
@@ -3915,15 +4040,9 @@ impl Sessions {
         Some(ids)
     }
 
-    /// Leaves a vehicle just put into the world a record for the streamer
-    /// to load; with `verbose` the log is told what it is.
-    fn announce_spawned(&mut self, id: u32, name: &str, transform: Transform, verbose: bool) {
-        // The spawn makes the record only (`sub_1405FF0A0`): the streamer's
-        // next pass, 0 to 60 ticks away, loads it - into the physics, every
-        // client told (event 43) - when a player is within 1900 m or it is
-        // keep-active (`session::streamer`); until then nothing is told,
-        // nothing simulated.
-        let Some(vehicle) = self.world.as_ref().filter(|_| verbose).and_then(|w| w.spawned().iter().rev().find(|v| v.id == id)) else { return self.record_only(id) };
+    /// The log is told what a vehicle just put into the world is.
+    fn announce_spawned(&mut self, id: u32, name: &str, transform: Transform) {
+        let Some(vehicle) = self.world.as_ref().and_then(|w| w.spawned().iter().rev().find(|v| v.id == id)) else { return };
         let [x, y, z] = transform.pos;
         let weight = match &vehicle.definition.unweighed {
             None => format!("{} kg", vehicle.definition.mass),
@@ -3979,7 +4098,6 @@ impl Sessions {
         for text in [text].into_iter().chain(logic).chain(driven).chain(told).chain(floats) {
             self.info(text);
         }
-        self.record_only(id);
     }
 
     /// Takes the vehicles of one spawn - the group `vehicle_id` is in - out
@@ -3987,7 +4105,24 @@ impl Sessions {
     /// their ids; empty when there was no such vehicle.
     pub fn despawn_group(&mut self, vehicle_id: u32) -> Vec<u32> {
         let ids = self.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
-        ids.into_iter().filter(|id| self.despawn_vehicle(*id)).collect()
+        self.despawn_vehicles(&ids, -1)
+    }
+
+    /// Takes these vehicles out of the world as
+    /// [`Sessions::despawn_vehicle_by`] does, one after the other, or all at
+    /// once when they are [`MANY`]: a document may be cut into hundreds of
+    /// vehicles, and what each does goes through all there are. Returns
+    /// those there were.
+    fn despawn_vehicles(&mut self, ids: &[u32], by: i64) -> Vec<u32> {
+        if ids.len() <= MANY {
+            return ids.iter().copied().filter(|id| self.despawn_vehicle_by(*id, by)).collect();
+        }
+        let there: Vec<u32> = ids.iter().copied().filter(|id| self.world.as_ref().is_some_and(|w| w.record(*id).is_some())).collect();
+        for &id in &there {
+            self.addon_vehicle_goes(id, by);
+        }
+        self.remove_vehicles(&there);
+        there
     }
 
     /// Takes a vehicle the server spawned out of the world and tells
@@ -4017,12 +4152,36 @@ impl Sessions {
         }
         self.streamer.loading.iter_mut().for_each(|p| p.vehicles.retain(|id| *id != vehicle_id));
         self.seats.forget_vehicle(vehicle_id);
-        self.info(format!("vehicle {vehicle_id} ({:?}) taken out of the world", vehicle.name));
+        self.info(format!("vehicle {vehicle_id} ({}) taken out of the world", brief(vehicle.name.as_bytes(), VEHICLE_SHOWN)));
         if loaded {
             self.tell_everyone(&Event::RemoveVehicle { vehicle_id });
         }
         self.off_the_maps(vehicle_id);
+        vehicle.gone();
         true
+    }
+
+    /// The same of many, which the log hears of in one line.
+    fn remove_vehicles(&mut self, ids: &[u32]) {
+        for &id in ids {
+            self.empty_seats(id);
+        }
+        let Some([loaded, others]) = self.world.as_mut().map(|w| w.despawn_all(ids)) else { return };
+        let gone: Vec<u32> = loaded.iter().chain(&others).map(|v| v.id).collect();
+        if let Some(physics) = &mut self.physics {
+            physics.forget_all(&gone);
+        }
+        let set: sw_core::hash::HashSet<u32> = gone.iter().copied().collect();
+        self.streamer.loading.iter_mut().for_each(|p| p.vehicles.retain(|id| !set.contains(id)));
+        self.info(format!("{} vehicles taken out of the world", gone.len()));
+        for vehicle in &loaded {
+            self.tell_everyone(&Event::RemoveVehicle { vehicle_id: vehicle.id });
+        }
+        for id in gone {
+            self.seats.forget_vehicle(id);
+            self.off_the_maps(id);
+        }
+        loaded.into_iter().chain(others).for_each(crate::vehicle::Vehicle::gone);
     }
 
     /// Takes a vehicle that is gone off the maps of those who have it there.
@@ -4186,6 +4345,11 @@ impl Sessions {
             // for free, with event 74 followed by event 98 for each tile.
             26 => {
                 let mut bought: Vec<(i32, i32)> = self.purchasable.difference(&self.owned).copied().collect();
+                // Once all are, there is nothing left to do or to tell.
+                let unlocked = self.world.as_ref().and_then(World::settings).is_none_or(|s| s.unlock_all_islands);
+                if bought.is_empty() && unlocked {
+                    return;
+                }
                 bought.sort_unstable();
                 self.owned.extend(&bought);
                 if let Some(world) = &mut self.world {
@@ -4223,9 +4387,7 @@ impl Sessions {
             // `onVehicleDespawn(id, -1)`, as `server.cleanVehicles`.
             33 if allowed => {
                 let ids: Vec<u32> = self.world.as_ref().map_or_else(Vec::new, |w| w.records().filter(|v| v.record.player_created).map(|v| v.id).collect());
-                for id in &ids {
-                    self.despawn_vehicle(*id);
-                }
+                self.despawn_vehicles(&ids, -1);
                 self.info(format!("{label} cleared all vehicles: {} taken out", ids.len()));
                 None
             }
@@ -4479,12 +4641,17 @@ impl Sessions {
         };
         if gone != 0 {
             self.info(format!("{label} sent vehicle {id} away from the map{others}"));
-            for one in group {
-                teleported(self, one);
-                self.despawn_vehicle(one);
+            for some in group.chunks(at_once(group.len())) {
+                some.iter().for_each(|one| teleported(self, *one));
+                self.despawn_vehicles(some, -1);
             }
             return;
         }
+        // One of another's is read in a turn of its own, not behind all that
+        // who sends it home has asked for.
+        let asks = crate::prepare::whose(self.peers[index].account_id, sender);
+        let whose = |v: &crate::vehicle::Vehicle| if v.payer() == asks { asks } else { crate::vehicle::NOBODYS | u64::from(v.group_id) };
+        let mut away = Vec::new();
         for &one in &group {
             // Lua is told before the record moves.
             teleported(self, one);
@@ -4500,8 +4667,8 @@ impl Sessions {
                 vehicle.first_spawn = true;
                 // Without its state file it is read from its document
                 // again: engines off, switches as built.
-                vehicle.streamed.fresh = true;
-                self.fresh_from_document(one);
+                (vehicle.streamed.fresh, vehicle.streamed.fresh_for) = (true, whose(vehicle));
+                away.push(one);
                 continue;
             }
             // One loaded: its record put there, a first spawn again, and its
@@ -4526,10 +4693,11 @@ impl Sessions {
             vehicle.streamed.unload_now = true;
             // Its state file is deleted when it is let go (`V+212`): it
             // loads as its document has it, not as it was sailing
-            // (`fresh_from_document` when it is let go).
-            vehicle.streamed.fresh = true;
+            // (`fresh_from_documents` when it is let go).
+            (vehicle.streamed.fresh, vehicle.streamed.fresh_for) = (true, whose(vehicle));
             self.empty_seats(one);
         }
+        self.fresh_from_documents(&away);
         // Its ropes to other vehicles go, those within its spawn wait for
         // it (`sub_140657B70`).
         self.part_ropes(&group, &group);
@@ -4654,31 +4822,34 @@ impl Sessions {
         let mut refund = 0u32;
         let mut taken: Vec<crate::vehicle::Vehicle> = Vec::new();
         let sender = self.peers[index].peer_id;
-        for id in group {
-            match self.return_workbench_vehicle(id) {
-                Ok((paid, _)) if !infinite_money => refund = refund.wrapping_add(paid),
-                Ok(_) => {}
-                Err(error) => {
-                    self.warn(format!("vehicle {id}: could not return its contents to the workbench: {error}"));
-                    continue;
+        for some in group.chunks(at_once(group.len())) {
+            let mut going = Vec::new();
+            for &id in some {
+                match self.return_workbench_vehicle(id) {
+                    Ok((paid, _)) if !infinite_money => refund = refund.wrapping_add(paid),
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.warn(format!("vehicle {id}: could not return its contents to the workbench: {error}"));
+                        continue;
+                    }
                 }
+                self.addon_vehicle_goes(id, i64::from(sender));
+                self.empty_seats(id);
+                going.push(id);
             }
-            self.addon_vehicle_goes(id, i64::from(sender));
-            self.empty_seats(id);
-            if let Some(vehicle) = self.world.as_mut().and_then(|w| w.despawn_vehicle(id)) {
-                taken.push(vehicle);
-            }
+            taken.extend(self.world.as_mut().into_iter().flat_map(|w| w.despawn_all(&going)).flatten());
         }
+        taken.sort_by_key(|v| v.id);
         // Told whether or not anything was taken, and first: the original's
         // server v1.15.33 sends 98, 56, 44 and the answer (`sub_140652850`).
         let currency = self.set_currency(i64::from(self.money.wrapping_add(refund)), None);
         self.tell_everyone(&currency);
+        if let Some(physics) = &mut self.physics {
+            physics.forget_all(&taken.iter().map(|v| v.id).collect::<Vec<_>>());
+        }
         for vehicle in &taken {
-            if let Some(physics) = &mut self.physics {
-                physics.forget(vehicle.id);
-            }
             self.seats.forget_vehicle(vehicle.id);
-            self.info(format!("{label} took vehicle {} ({:?}) back into workbench {zone_id}", vehicle.id, vehicle.name));
+            self.info(format!("{label} took vehicle {} ({}) back into workbench {zone_id}", vehicle.id, brief(vehicle.name.as_bytes(), VEHICLE_SHOWN)));
             self.off_the_maps(vehicle.id);
             self.tell_everyone(&Event::RemoveVehicle { vehicle_id: vehicle.id });
         }
@@ -4715,8 +4886,9 @@ impl Sessions {
         let who = self.peers[index].label();
         let name = String::from_utf8_lossy(&request.str_c0).into_owned();
         let asked = format!(
-            "{who} asked to spawn {name:?} from the workbench {:?} at ({x:.1}, {y:.1}, {z:.1}), {} byte(s) packed, {} kind(s) of component in the bill",
-            String::from_utf8_lossy(&request.str_b0),
+            "{who} asked to spawn {} from the workbench {} at ({x:.1}, {y:.1}, {z:.1}), {} byte(s) packed, {} kind(s) of component in the bill",
+            brief(&request.str_c0, VEHICLE_SHOWN),
+            brief(&request.str_b0, VEHICLE_SHOWN),
             request.blob_90.len(),
             request.entries_e8.len()
         );
@@ -4726,6 +4898,15 @@ impl Sessions {
         let may = self.peers[index].is_admin || self.peers[index].is_auth;
         if !may || self.world.as_ref().and_then(World::settings).is_some_and(|s| !s.vehicle_spawning) {
             return self.info(format!("{asked}: not spawned, {}", if may { "vehicle_spawning is off" } else { "the player is not authorised" }));
+        }
+        // Not the original's: a place or a turn that is none.
+        let turn = request.transform.rot.iter().map(|v| v * v).sum::<f32>();
+        if !(crate::physics::placeable(request.transform.pos) && (0.25..4.0).contains(&turn)) {
+            return self.info(format!("{asked}: not spawned, that is nowhere"));
+        }
+        if self.preparer.as_ref().is_some_and(|p| p.pending_of(peer_id) >= READ_AT_ONCE) {
+            self.info(format!("{asked}: not spawned, {READ_AT_ONCE} of the player's are being read"));
+            return self.tell(index, &format!("The vehicle cannot be spawned: {READ_AT_ONCE} you asked for before it are still being read."));
         }
         // Where the player stood and at which workbench, as when he asked.
         let stood = self.peers[index].character.as_ref().map(Object::position);
@@ -4762,8 +4943,9 @@ impl Sessions {
         self.taken_in(order);
     }
 
-    /// The world has the vehicle of request `order`, or never will: mods'
-    /// parts that only it asked for may go ([`sw_core::brought`]).
+    /// The world has the vehicles of the requests up to `order`, or never
+    /// will: mods' parts that only they asked for may go
+    /// ([`sw_core::brought`]).
     fn taken_in(&mut self, order: u64) {
         if let Some(catalog) = &self.catalog {
             catalog.brought().taken(order);
@@ -4775,17 +4957,25 @@ impl Sessions {
     fn take_in_prepared(&mut self) {
         let _z = sw_core::prof::zone(sw_core::prof::Zone::TakeIn);
         let Some(preparer) = &mut self.preparer else { return };
-        for done in preparer.finished() {
+        let finished = preparer.finished();
+        for (id, made) in preparer.made() {
+            if let Some(vehicle) = self.world.as_mut().and_then(|w| w.record_mut(id)) {
+                vehicle.is_made(made);
+            }
+        }
+        for done in finished {
             let started = std::time::Instant::now();
+            let order = done.order;
             let index = self.peers.iter().position(|p| p.peer_id == done.peer && p.account_id == done.with.account_id);
-            let Some(index) = index.filter(|_| done.begun) else {
+            if let Some(index) = index.filter(|_| done.begun) {
+                let read = Read { order, packed: done.packed, result: done.result, stages: done.stages, waited: Some(done.waited), took: done.took, started };
+                self.take_in(index, done.with, read);
+            } else {
                 self.info(format!("{}: not spawned, the player left before it was read", done.with.asked));
-                self.taken_in(done.order);
-                continue;
-            };
-            let read = Read { order: done.order, packed: done.packed, result: done.result, stages: done.stages, waited: Some(done.waited), took: done.took, started };
-            self.take_in(index, done.with, read);
-            self.taken_in(done.order);
+            }
+            if let Some(all) = self.preparer.as_mut().filter(|_| done.begun).map(|p| p.taken(order)) {
+                self.taken_in(all);
+            }
         }
     }
 
@@ -4806,7 +4996,7 @@ impl Sessions {
     /// The rest of [`Sessions::workbench_spawn`], once the vehicle is read:
     /// it is spawned, or the player is told why not.
     fn take_in(&mut self, index: usize, spawning: Spawning, read: Read) {
-        let Spawning { name, transform, stood, zone_id, area, place, asked, bill, .. } = spawning;
+        let Spawning { account_id, name, transform, stood, zone_id, area, place, asked, bill } = spawning;
         let ready = match read.result {
             Ok(ready) => ready,
             Err(reason) => {
@@ -4827,7 +5017,7 @@ impl Sessions {
         // The world's own copy knows the mods' parts by now that the
         // vehicle may have.
         if let Some(catalog) = &mut self.catalog {
-            catalog.see(read.order);
+            catalog.see_also(read.order);
         }
         // With a map icon in the document only the vehicles that hold one
         // are on the maps (`sub_140654240` of v1.15.33), else all are.
@@ -4849,6 +5039,9 @@ impl Sessions {
         // Who spawned them gets them whole wherever he is (`--scripts-near`).
         for one in &ids {
             crate::sparse::note_owner(*one, self.peers[index].peer_id);
+            if let Some(vehicle) = self.world.as_mut().and_then(|w| w.record_mut(*one)) {
+                vehicle.owner = account_id;
+            }
         }
         for one in &ids {
             self.addon_vehicle_spawned(*one, peer, cost);
@@ -4909,18 +5102,8 @@ impl Sessions {
         ));
     }
 
-    /// Handles one received packet. Replies to joined peers are queued for the
-    /// end of the tick; what is returned are the replies that cannot wait for
-    /// that (refusals, and closing the connection of a peer that left).
-    pub fn handle_packet(
-        &mut self,
-        cfg: &ServerConfig,
-        verifier: &dyn TicketVerifier,
-        peer_id: PeerId,
-        account_id: u64,
-        data: &[u8],
-    ) -> Vec<Outgoing> {
-        let decoded = sw_proto::decode(data);
+    /// Something has come from `peer_id`.
+    fn heard(&mut self, peer_id: PeerId) {
         let now_ms = self.now_ms;
         let mut resumed = None;
         if let Some(p) = self.peers.iter_mut().find(|p| p.peer_id == peer_id) {
@@ -4938,10 +5121,19 @@ impl Sessions {
         if let Some(text) = resumed {
             self.info(text);
         }
-        let who = match self.peer(peer_id) {
+    }
+
+    fn who(&self, peer_id: PeerId) -> String {
+        match self.peer(peer_id) {
             Some(p) => p.label(),
             None => format!("peer {peer_id}"),
-        };
+        }
+    }
+
+    /// The messages of a packet; none if it is cut short.
+    fn decode_packet(&mut self, peer_id: PeerId, data: &[u8]) -> VecDeque<Message> {
+        let decoded = sw_proto::decode(data);
+        let who = self.who(peer_id);
         if self.trace && !is_routine_packet(&decoded) {
             let mut text = format!("{who} -> {} bytes: {}", data.len(), message_names(&decoded.messages));
             if !decoded.is_clean() {
@@ -4966,29 +5158,52 @@ impl Sessions {
                     self.counters.malformed_packets
                 ));
             }
-            return Vec::new();
+            return VecDeque::new();
         }
+        decoded.messages.into()
+    }
 
-        let mut out = Vec::new();
-        for msg in decoded.messages {
+    /// Handles messages of `peer_id`, for as long as its share of the tick
+    /// lasts (`patience`), and returns the rest.
+    fn handle_messages(
+        &mut self,
+        cfg: &ServerConfig,
+        verifier: &dyn TicketVerifier,
+        peer_id: PeerId,
+        account_id: u64,
+        mut messages: VecDeque<Message>,
+        out: &mut Vec<Outgoing>,
+    ) -> VecDeque<Message> {
+        let mut since = std::time::Instant::now();
+        while let Some(msg) = messages.pop_front() {
             match (self.peer_index(peer_id), msg) {
                 (existing, Message::Handshake(hs)) => {
+                    let may_join = self.patience.may_join(account_id, self.now_ms);
                     if let Some(i) = existing {
-                        // A client that restarts its session on a live
-                        // connection would otherwise wait forever for a reply.
-                        // (The original answers "already connected" and kicks
-                        // the old session, leaving the retry to the player.)
+                        // The original passes over the handshake of who is in
+                        // (`sub_1406EB230`, case 1). Here a client that starts
+                        // its session anew on a live connection, and would
+                        // wait forever for a reply, is let in again; but it
+                        // sees the world sent anew each time, so not at once.
+                        if !may_join || !patience::Patience::may_rejoin(self.peers[i].joined_ms, self.now_ms) {
+                            continue;
+                        }
                         self.remove_peer(i, verifier, LeaveCause::Rejoin);
                     }
                     let connected: Vec<u64> = self.peers.iter().map(|p| p.account_id).collect();
-                    match handshake::evaluate(cfg, &hs, account_id, &connected, verifier) {
+                    let answer = if may_join {
+                        handshake::evaluate(cfg, &hs, account_id, &connected, verifier)
+                    } else {
+                        Err(sw_proto::FailReason::AlreadyConnected)
+                    };
+                    match answer {
                         Ok(()) => self.accept(cfg, peer_id, account_id, hs),
                         Err(reason) => {
                             self.warn(format!(
-                                "peer {peer_id}: handshake refused: {reason:?} (code {}); account {account_id}, name {:?}, version {:?}",
+                                "peer {peer_id}: handshake refused: {reason:?} (code {}); account {account_id}, name {}, version {}",
                                 reason as u32,
-                                String::from_utf8_lossy(&hs.name),
-                                String::from_utf8_lossy(&hs.version),
+                                brief(&hs.name, NAME_SHOWN),
+                                brief(&hs.version, NAME_SHOWN),
                             ));
                             let reply = FailHandshake {
                                 reason: reason as u32,
@@ -5002,7 +5217,8 @@ impl Sessions {
                                 close: true,
                             });
                             // Nothing else from this connection is processed.
-                            return out;
+                            self.patience.closing(peer_id);
+                            return VecDeque::new();
                         }
                     }
                 }
@@ -5018,11 +5234,22 @@ impl Sessions {
                 (Some(i), Message::Disconnect) => {
                     self.remove_peer(i, verifier, LeaveCause::Quit);
                     out.push(Outgoing { peer_id, raw: Vec::new(), messages: Vec::new(), bulk: Vec::new(), close: true });
-                    return out;
+                    self.patience.closing(peer_id);
+                    return VecDeque::new();
                 }
-                (Some(i), Message::Request(r)) => {
-                    for request in r.requests.items {
+                (Some(i), Message::Request(mut r)) => {
+                    let mut items = std::mem::take(&mut r.requests.items).into_iter();
+                    while let Some(request) = items.next() {
+                        #[cfg(test)]
+                        let began = tests::fuzz::began(self, &request);
                         self.request(i, request);
+                        #[cfg(test)]
+                        tests::fuzz::ended(self, began);
+                        if self.patience.took(account_id, &mut since) && items.len() > 0 {
+                            r.requests.items = items.collect();
+                            messages.push_front(Message::Request(r));
+                            return messages;
+                        }
                     }
                     if let Some(rest) = r.requests.rest {
                         self.counters.unknown_requests += rest.count as u64;
@@ -5031,6 +5258,7 @@ impl Sessions {
                         *seen += 1;
                         if worth_logging(*seen) {
                             let seen = *seen;
+                            let who = self.who(peer_id);
                             self.warn(format!(
                                 "{who}: request type {type_id} is not ported; {} item(s) left undecoded: {} (seen {seen} time(s))",
                                 rest.count,
@@ -5050,12 +5278,16 @@ impl Sessions {
                 (Some(_), other) => {
                     self.counters.unhandled_messages += 1;
                     if worth_logging(self.counters.unhandled_messages) {
+                        let who = self.who(peer_id);
                         self.warn(format!("{who}: no handler for {}", message_name(&other)));
                     }
                 }
             }
+            if self.patience.took(account_id, &mut since) && !messages.is_empty() {
+                return messages;
+            }
         }
-        out
+        messages
     }
 }
 
@@ -5100,6 +5332,10 @@ pub(crate) mod tests {
     use crate::handshake::tests::{good_handshake, AnyTicket, OneTicket};
     use sw_proto::{ClientRequest, FailReason, Requests};
 
+    mod addon_numbers;
+    mod bounds;
+    mod builds;
+    pub(super) mod fuzz;
     mod hostile;
     mod struck;
 
@@ -5515,12 +5751,17 @@ pub(crate) mod tests {
         join(&mut s, &cfg, 1, 42);
         tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
         s.take_log();
-        let out = join(&mut s, &cfg, 1, 42);
+        // Not right after the last (`patience`).
+        join(&mut s, &cfg, 1, 42);
+        assert_eq!((s.peer(1).unwrap().state, texts(&mut s)), (PeerState::Loaded, vec![]));
+        s.begin_tick(11_000, 16);
+        s.handle_packet(&cfg, &AnyTicket, 1, 42, &packet(&[Message::Handshake(good_handshake())]));
+        let out = s.end_tick();
         let [Message::ServerHandshake(reply)] = &out[0].messages[..] else { panic!("got {:?}", out[0].messages) };
         assert_eq!(reply.peer_id, 1);
         assert_eq!(s.peer(1).unwrap().state, PeerState::Handshaken);
         assert_eq!(
-            texts(&mut s),
+            texts(&mut s)[2..],
             [
                 "INFO peer 1 \"player\" is rejoining (sent a new handshake); 0 player(s) online",
                 "INFO peer 1 \"player\" joined, account 42, dlc 0x0; 1 player(s) online",
@@ -5711,7 +5952,7 @@ pub(crate) mod tests {
 
     /// Sessions with the miniature world of `world::tests`: seed 29718,
     /// seven events of world data, players spawn at (-56.5, 25, -0.5).
-    fn in_world() -> Sessions {
+    pub(crate) fn in_world() -> Sessions {
         let mut s = Sessions::new();
         s.set_world(crate::world::tests::sample());
         s
@@ -5950,6 +6191,33 @@ pub(crate) mod tests {
                  which the server does not act on yet (seen 1 time(s))",
             ]
         );
+    }
+
+    /// `--scripts-near`: who sits in a vehicle is told again to a client
+    /// that has loaded another copy of it, for the new copy, before the old
+    /// one goes; and not to one that only asks for the state again.
+    #[test]
+    fn who_sits_in_a_vehicle_sits_in_its_new_copy() {
+        use crate::seat::SeatPlace;
+        // The numbers clients know vehicles by are one book for all tests.
+        let (peer, cfg) = (61_006, ServerConfig::default());
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample_with_contents());
+        tick(&mut s, &cfg, peer, 42, &[Message::Handshake(good_handshake())]);
+        tick(&mut s, &cfg, peer, 42, &[Message::SetLoaded]);
+        s.seats.attach(4000, SeatPlace { vehicle: 7, body: 3, voxel: [1, -2, 3] }, 0);
+        let added = Event::AddVehicle(sw_proto::world::AddVehicle { vehicle_id: 7, ..Default::default() });
+        let new = crate::alias::begin_swap(peer, 7, added, &[]).unwrap();
+        tick(&mut s, &cfg, peer, 42, &[]);
+        let sits = |vehicle: u32| [&4000u32.to_le_bytes()[..], &[0, 0], &[vehicle as i32, 3, 1, -2, 3].map(i32::to_le_bytes).concat()].concat();
+        for expected in [vec![20, 44], vec![]] {
+            let out = tick(&mut s, &cfg, peer, 42, &[request(peer, vec![Request::GetVehicleState { vehicle_id: new }])]);
+            let items = items_to(&out, peer);
+            let told: Vec<u32> = items.iter().map(|i| i.type_id).filter(|t| [20, 44].contains(t)).collect();
+            assert_eq!(told, expected);
+            assert_eq!(items.iter().filter(|i| i.type_id == 20 && i.body == sits(new)).count(), expected.len() / 2, "{items:?}");
+        }
+        crate::alias::forget_peer(peer);
     }
 
     #[test]
@@ -6333,7 +6601,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn items_to(out: &[Outgoing], peer: PeerId) -> Vec<PoolItem> {
+    pub(crate) fn items_to(out: &[Outgoing], peer: PeerId) -> Vec<PoolItem> {
         let o = out.iter().find(|o| o.peer_id == peer).unwrap();
         let Some(Message::Update(u)) = o.messages.iter().find(|m| matches!(m, Message::Update(_))) else { panic!("got {:?}", o.messages) };
         let Pool::Items(items) = &u.events else { panic!("undecoded pool") };
@@ -6989,17 +7257,17 @@ pub(crate) mod tests {
     /// on what it was given.
     #[test]
     fn the_ropes_are_saved_and_put_back() {
-        let ropes = |s: &Sessions| s.world_to_keep(None, &[]).unwrap().scene.unwrap().ropes;
+        let ropes = |s: &mut Sessions| s.world_to_keep(None, &[]).unwrap().scene.unwrap().ropes;
         let (mut s, _) = two_in_the_world();
-        assert_eq!(ropes(&s), None);
+        assert_eq!(ropes(&mut s), None);
         let ends = [1, 2].map(|vehicle| sw_proto::ropes::Corner { vehicle, body: 0, voxel: [1, 2, 3] });
         let record = sw_proto::ropes::RopeRecord { ends, length: 7.5, ..Default::default() };
         let records = sw_proto::ropes::RopesBlob { ropes: [vec![record.clone()], Vec::new()], ..Default::default() }.encode().unwrap();
         let kept = crate::save::KeptRopes { records, open: Vec::new() };
         s.keep_ropes(Some(kept.clone()));
-        assert_eq!(ropes(&s), Some(kept));
+        assert_eq!(ropes(&mut s), Some(kept));
         s.set_physics(None);
-        let now = sw_proto::ropes::RopesBlob::decode(&ropes(&s).unwrap().records).unwrap().ropes;
+        let now = sw_proto::ropes::RopesBlob::decode(&ropes(&mut s).unwrap().records).unwrap().ropes;
         assert_eq!(now.map(|l| l.into_iter().map(|r| (r.ends, r.length)).collect::<Vec<_>>()), [vec![(ends, 7.5)], vec![]]);
     }
 
@@ -7016,7 +7284,15 @@ pub(crate) mod tests {
         }
         transform[12..15].copy_from_slice(&[4.0, 120.0, -2.0]);
         assert_eq!(s.restore_rods(&[crate::save::SavedRod { transform, segments: 2 }]), 1);
+        // Like any object it is let go until somebody is near, and has no
+        // body that could fall.
+        let bodies = |s: &Sessions| s.physics.as_ref().unwrap().rods().iter().map(|r| r.id as i32).collect::<Vec<_>>();
         tick(&mut s, &cfg, 2, 43, &[]);
+        assert_eq!((bodies(&s), s.world_to_keep(None, &[]).unwrap().rods[0].transform), (vec![], transform));
+        s.stream_now();
+        tick(&mut s, &cfg, 2, 43, &[]);
+        let id = s.loose.iter().find(|o| o.kind() == sw_proto::object::kind::DRILL).unwrap().id;
+        assert_eq!(bodies(&s), [id]);
         let saved = s.world_to_keep(None, &[]).unwrap();
         assert_eq!(saved.rods.len(), 1);
         assert_eq!(saved.rods[0].segments, 2);
@@ -7027,11 +7303,20 @@ pub(crate) mod tests {
         let (mut next, _) = two_in_the_world();
         next.set_physics(None);
         assert_eq!(next.restore_rods(&read.rods), 1);
+        next.stream_now();
+        tick(&mut next, &cfg, 2, 43, &[]);
         let rods: Vec<_> = next.loose.iter().filter(|o| o.kind() == sw_proto::object::kind::DRILL).collect();
         assert_eq!(rods.len(), 1);
         assert!(matches!(rods[0].body, Body::Drill { segments: 2 }));
         assert_eq!(next.physics.as_ref().unwrap().rods().len(), 1);
         assert_eq!(next.physics.as_ref().unwrap().rods()[0].id, rods[0].id as u32);
+        // Let go, its body is out of the physics; loaded again, back in.
+        let id = rods[0].id;
+        next.let_object_go(id as u32);
+        assert_eq!((bodies(&next), next.world_to_keep(None, &[]).unwrap().rods.len()), (vec![], 1));
+        next.stream_now();
+        tick(&mut next, &cfg, 2, 43, &[]);
+        assert_eq!(bodies(&next), [id]);
     }
 
     /// An incendiary hit (event 53 with its flag) sets the server's copy of
@@ -7820,8 +8105,8 @@ pub(crate) mod tests {
         let standing = item(&s);
         crate::world::tests::add_recorded(s.world.as_mut().unwrap(), standing.clone());
         s.set_physics(None);
-        let kept = |s: &Sessions| s.world_to_keep(None, &[]).unwrap().events.into_iter().find(|e| e.type_id == 62);
-        assert_eq!(kept(&s), None, "all stand");
+        let kept = |s: &mut Sessions| s.world_to_keep(None, &[]).unwrap().events.into_iter().find(|e| e.type_id == 62);
+        assert_eq!(kept(&mut s), None, "all stand");
         s.woods.forest.hit(0, 1, &mut || 0);
         tick(&mut s, &cfg, 2, 43, &[]);
         let down = item(&s);
@@ -7840,9 +8125,9 @@ pub(crate) mod tests {
         let mut next = Sessions::new();
         next.set_world(world);
         next.set_physics(None);
-        assert_eq!(kept(&next), Some(down.clone()), "kept without the game's files too");
+        assert_eq!(kept(&mut next), Some(down.clone()), "kept without the game's files too");
         plant(&mut next, "down again", &TREES);
-        assert_eq!((item(&next), kept(&next)), (down.clone(), Some(down)));
+        assert_eq!((item(&next), kept(&mut next)), (down.clone(), Some(down)));
     }
 
     /// The forest's fires come back with the world: the trees as they burn,
@@ -7868,6 +8153,7 @@ pub(crate) mod tests {
             saved.restore(&mut world, None, None);
             let mut s = Sessions::new();
             s.set_world(world);
+            s.set_weather_clock(saved.weather_clock.unwrap());
             s
         };
         let mut s = again();
@@ -7877,7 +8163,9 @@ pub(crate) mod tests {
         plant(&mut s, "again", &trees);
         assert_eq!((s.woods.forest.save(), s.woods.tracked.fires()), (state, &fires[..]));
         assert_eq!(s.woods.tracked.tick(&s.woods.forest), []);
-        assert_eq!(s.world_to_keep(None, &[]).unwrap().encode(), file);
+        // (The sample has no map of the discovered tiles.)
+        let last = crate::save::WorldSave { discovered: saved.discovered.clone(), ..s.world_to_keep(None, &[]).unwrap() };
+        assert_eq!(last.encode(), file);
     }
 
     /// The trees' fires go by the wind the weather had a tick before their
@@ -8968,8 +9256,8 @@ pub(crate) mod tests {
         s.contamination[0].amount = 3.0;
         tick(&mut s, &cfg, 1, 42, &[named("alice")]);
         tick(&mut s, &cfg, 1, 42, &[Message::SetLoaded]);
-        let kept = |s: &Sessions| read(&s.world_to_keep(None, &[]).unwrap().events.iter().find(|e| e.type_id == 65).unwrap().body);
-        assert_eq!(kept(&s), [place(3.0)]);
+        let kept = |s: &mut Sessions| read(&s.world_to_keep(None, &[]).unwrap().events.iter().find(|e| e.type_id == 65).unwrap().body);
+        assert_eq!(kept(&mut s), [place(3.0)]);
         let world_for = |s: &mut Sessions, id: PeerId, name: &str| {
             let mut out = tick(s, &cfg, id, 41 + u64::from(id), &[named(name)]);
             out.extend(tick(s, &cfg, id, 41 + u64::from(id), &[Message::SetLoaded]));
@@ -8979,7 +9267,7 @@ pub(crate) mod tests {
         };
         assert_eq!(world_for(&mut s, 2, "bob").iter().map(|b| read(b)).collect::<Vec<_>>(), [[place(3.0)]]);
         tick(&mut s, &cfg, 2, 43, &[menu(97, vec![])]);
-        assert!(s.contamination.is_empty() && kept(&s).is_empty());
+        assert!(s.contamination.is_empty() && kept(&mut s).is_empty());
         assert_eq!(world_for(&mut s, 3, "carol").iter().map(|b| read(b)).collect::<Vec<_>>(), [Vec::new()]);
     }
 
@@ -10823,6 +11111,27 @@ pub(crate) mod tests {
         // The vehicle taken out of the world, nobody sits in it.
         tick(&mut s, &cfg, 2, 43, &[request(2, vec![seat_request(12, &[character, id, 0, 0, 5, 4])])]);
         assert_eq!(s.seats.sitting().len(), 1);
+        // Who joins now is told of it by the character's object, which says
+        // where it sits, and so is who joins after the driver has left.
+        let sits = |out: &[Outgoing], peer: PeerId| -> Vec<Option<(i32, [i32; 3])>> {
+            let to = out.iter().find(|o| o.peer_id == peer).unwrap();
+            let Some(Message::Update(u)) = to.messages.iter().find(|m| matches!(m, Message::Update(_))) else { panic!("got {:?}", to.messages) };
+            let of = |e: Event| match e {
+                Event::SpawnPlayer { object_id, data, .. } | Event::AddObject { object_id, data } if object_id == character => Object::decode(&data),
+                _ => None,
+            };
+            let seat = |o: Object| match o.body {
+                Body::Character { vitals, .. } => Some(vitals.attach.vehicle_seat).filter(|a| a.is_attached).map(|a| (a.vehicle_id, a.voxel_position)),
+                _ => panic!("no character"),
+            };
+            event_list(u).into_iter().filter_map(of).map(seat).collect()
+        };
+        let place = Some((id as i32, [0, 5, 4]));
+        tick(&mut s, &cfg, 3, 44, &[named("carol")]);
+        assert_eq!(sits(&tick(&mut s, &cfg, 3, 44, &[Message::SetLoaded]), 3), [place]);
+        tick(&mut s, &cfg, 2, 43, &[Message::Disconnect]);
+        tick(&mut s, &cfg, 4, 45, &[named("dave")]);
+        assert_eq!(sits(&tick(&mut s, &cfg, 4, 45, &[Message::SetLoaded]), 4), [place]);
         assert!(s.despawn_vehicle(id) && s.seats.sitting().is_empty());
         std::fs::remove_dir_all(&rom).unwrap();
     }

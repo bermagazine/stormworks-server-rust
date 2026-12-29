@@ -144,7 +144,7 @@ impl Physics {
                 continue;
             }
             logic.clear_weapon_peers();
-            let Some(at) = self.bodies.iter().position(|b| b.vehicle == vehicle.id) else { continue };
+            let Some(at) = self.places.of(vehicle.id) else { continue };
             let frames = self.body_frames(at);
             ends.extend(logic.receiver_ends(&frames).into_iter().map(|e| (v, e)));
             self.frames = frames;
@@ -178,7 +178,7 @@ impl Physics {
     /// A force from a projectile or a blast on a body of a vehicle, for
     /// the next step (`event_set_impulse`, wake).
     pub(crate) fn push_vehicle(&mut self, vehicle: u32, body: u32, force: V3, at: [f64; 3]) {
-        let Some(b) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return };
+        let Some(b) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return };
         let piece = b.piece_of.get(body as usize).copied().unwrap_or(0);
         if let Some(p) = b.pieces.get(piece) {
             let id = p.id;
@@ -201,7 +201,7 @@ impl Physics {
                 continue;
             }
             done.push(vehicle);
-            let pieces = self.bodies.iter().find(|b| b.vehicle == vehicle).map_or(0, |b| b.pieces.len());
+            let pieces = self.places.of(vehicle).map(|at| &self.bodies[at]).map_or(0, |b| b.pieces.len());
             if pieces <= 1 {
                 for &(v, body, force, at) in pushes.iter().filter(|p| p.0 == vehicle) {
                     self.push_vehicle(v, body, force, at);
@@ -214,7 +214,7 @@ impl Physics {
                     sum[i] += f64::from(p.2[i]);
                 }
             }
-            let Some(b) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { continue };
+            let Some(b) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { continue };
             let frames: Vec<_> = b.pieces.iter().filter_map(|p| self.space.frame(p.id).map(|f| (p.id, f.mass, f.centre))).collect();
             let total: f64 = frames.iter().map(|f| f.1).sum();
             if !(total > 0.0) || !sum.iter().all(|v| v.is_finite()) {
@@ -229,7 +229,7 @@ impl Physics {
 
     /// The velocity of the piece that holds a document body (m/s, world).
     pub(crate) fn piece_velocity(&self, vehicle: u32, body: u32) -> Option<[f64; 3]> {
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let b = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(body as usize)?)?;
         Some(self.space.frame(p.id)?.velocity)
     }
@@ -237,7 +237,7 @@ impl Physics {
     /// A world point in the space of a document body: from its centre of
     /// mass, `centre` that centre in the grid.
     pub(crate) fn body_local(&self, vehicle: u32, body: u32, centre: [f32; 3], point: [f64; 3]) -> Option<V3> {
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let b = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(body as usize)?)?;
         let f = self.space.frame(p.id)?;
         let local = unturn(f.rotation, [0, 1, 2].map(|i| point[i] - f.centre[i]));
@@ -247,7 +247,7 @@ impl Physics {
     /// The world point of a point of a document body, from its centre of
     /// mass (`rigid * local`); `centre` that centre in the grid.
     pub(crate) fn body_world(&self, vehicle: u32, body: u32, centre: [f32; 3], local: V3) -> Option<[f64; 3]> {
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let b = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(body as usize)?)?;
         let f = self.space.frame(p.id)?;
         let grid = [0, 1, 2].map(|i| f64::from(local[i]) + f64::from(centre[i]) - p.centre[i]);
@@ -257,14 +257,15 @@ impl Physics {
 
     /// The piece of a body id and the vehicle's place in `bodies`.
     pub(super) fn piece_of_id(&self, id: BodyId) -> Option<(usize, usize)> {
-        self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)
+        Some(self.rigid[self.places.piece(id)?])
     }
 
     /// A part's object that carries its body's owner record (a class-41
     /// wheel's ball, a door's leaf): the vehicle's place in `bodies` and the
     /// document body (`parts::Placed::owned`).
     pub(super) fn owner_of_part(&self, id: BodyId) -> Option<(usize, u32)> {
-        self.bodies.iter().enumerate().find_map(|(at, b)| b.parts.owner_of(id).map(|body| (at, body)))
+        let at = self.places.of(*self.board.owners.get(&id)?)?;
+        self.bodies[at].parts.owner_of(id).map(|body| (at, body))
     }
 
     /// A world point in a piece's grid (metres).
@@ -359,7 +360,7 @@ impl Flight for Range<'_> {
             return false;
         }
         let Some(logic) = v.logic.as_ref() else { return false };
-        let Some(at) = self.physics.bodies.iter().position(|b| b.vehicle == vehicle) else { return false };
+        let Some(at) = self.physics.places.of(vehicle) else { return false };
         let mut found: Vec<(f64, PassedVoxel)> = Vec::new();
         for piece in 0..self.physics.bodies[at].pieces.len() {
             let (Some(a), Some(b)) = (self.physics.grid_of(at, piece, from), self.physics.grid_of(at, piece, to)) else { continue };
@@ -464,7 +465,7 @@ impl Field<'_> {
     }
 
     fn at_of(&self, vehicle: u32) -> Option<usize> {
-        self.physics.bodies.iter().position(|b| b.vehicle == vehicle)
+        self.physics.places.of(vehicle)
     }
 }
 

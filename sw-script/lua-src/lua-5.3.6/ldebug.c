@@ -124,6 +124,25 @@ LUA_API int lua_getstack (lua_State *L, int level, lua_Debug *ar) {
 }
 
 
+/* stormworks-rs: the last level 'lua_getstack' finds, and the one after
+** 'ar' (lauxlib.c, 'luaL_traceback')
+*/
+int sw_lastlevel (lua_State *L) {
+  int level = -1;
+  CallInfo *ci;
+  for (ci = L->ci; ci != &L->base_ci; ci = ci->previous) level++;
+  return level < 0 ? 0 : level;
+}
+
+
+int sw_nextlevel (lua_State *L, lua_Debug *ar) {
+  CallInfo *ci = ar->i_ci->previous;
+  if (ci == &L->base_ci) return 0;
+  ar->i_ci = ci;
+  return 1;
+}
+
+
 static const char *upvalname (Proto *p, int uv) {
   TString *s = check_exp(uv < p->sizeupvalues, p->upvalues[uv].name);
   if (s == NULL) return "?";

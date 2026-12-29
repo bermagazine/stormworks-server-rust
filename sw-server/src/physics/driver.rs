@@ -27,7 +27,7 @@ impl Physics {
     /// body of a static vehicle weighs nothing, so nobody drives a static
     /// vehicle of one body (seen on the original).
     pub(crate) fn craft(&self, vehicle: &Vehicle) -> Option<Craft> {
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle.id)?;
+        let b = self.places.of(vehicle.id).map(|at| &self.bodies[at])?;
         let piece = |body: usize| b.pieces.get(*b.piece_of.get(body)?);
         let centre = |body: usize| self.body_world(vehicle.id, body as u32, *vehicle.definition.centres.get(body)?, [0.0; 3]);
         let first = self.space.frame(piece(0)?.id)?;
@@ -51,7 +51,7 @@ impl Physics {
 
     /// The box in the world of a vehicle's main body.
     pub(crate) fn main_box(&self, vehicle: &Vehicle) -> Option<([f64; 3], [f64; 3])> {
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle.id)?;
+        let b = self.places.of(vehicle.id).map(|at| &self.bodies[at])?;
         self.space.bounds(b.pieces.get(*b.piece_of.get(main_body(vehicle)?)?)?.id)
     }
 
@@ -99,7 +99,7 @@ impl Physics {
     /// Where the part a seat aims is and the way it points.
     pub(crate) fn barrel(&self, vehicle: u32, aimed: &Aimed, kind: i32) -> Option<Barrel> {
         let at = self.body_world(vehicle, aimed.body, [0.0; 3], aimed.mount.position)?;
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let b = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let f = self.space.frame(b.pieces.get(*b.piece_of.get(aimed.body as usize)?)?.id)?;
         Some(Barrel { at, along: turn(f.rotation, aimed.mount.turn([0.0, 1.0, 0.0]).map(f64::from)), kind })
     }

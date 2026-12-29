@@ -32,6 +32,9 @@
 // Everything else a pair's algorithm writes is its own: its manifold's
 // points, its children's algorithms and caches, the pair's m_algorithm.
 // The contact callback (shim.cpp's contact_added) changes only the point.
+//
+// Not Bullet's: a crowd (thin_crowd) is thinned out before the pairs are gone
+// through.
 // Bullet's own profile is not made for threads: while it is on, the pairs
 // go one after the other as before.
 
@@ -51,14 +54,18 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
+#include <queue>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 extern int gNumManifold;
 extern thread_local bool swb_dispatch_parallel;
 bool swb_profile_is_on();
 void swb_prepare_shape(const btCollisionShape* shape);
+int swb_children_met(const btBroadphasePair& pair, int most, std::vector<std::pair<int, int> >* into);
 
 namespace {
 
@@ -209,6 +216,16 @@ struct ManifoldOp {
     bool made;
 };
 
+// Of thin_crowd: how many pairs of children are looked for in a sub-step among
+// bodies that have just met, about, and how many more for each body.
+const int LOOKED_FOR = 100000, LOOKED_FOR_EACH = 1000;
+// How many of another body's children each of a body's that meets any does,
+// from which the two lie in each other: a block that lies on others meets
+// four, one in a corner eight; in a body of the same grid that is in the same
+// place it meets up to 27, and as many of every further one.
+const double CROWDED = 12;
+const int HEAPS = 2;
+
 class SwDispatcher;
 thread_local std::vector<ManifoldOp>* pair_log = 0;
 
@@ -279,11 +296,18 @@ public:
     virtual void dispatchAllCollisionPairs(btOverlappingPairCache* pairCache, const btDispatcherInfo& dispatchInfo, btDispatcher* dispatcher) {
         const int threads = m_threads;
         const int count = pairCache->getNumOverlappingPairs();
+        btBroadphasePair* pairs = pairCache->getOverlappingPairArrayPtr();
+        const bool passes = thin_crowd(pairs, count);
         if (threads <= 1 || count < 1 || swb_profile_is_on()) {
-            btCollisionDispatcher::dispatchAllCollisionPairs(pairCache, dispatchInfo, dispatcher);
+            if (!passes) {
+                btCollisionDispatcher::dispatchAllCollisionPairs(pairCache, dispatchInfo, dispatcher);
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                if (Kept::of(pairs[i]).took != PASSES) (*getNearCallback())(pairs[i], *this, dispatchInfo);
+            }
             return;
         }
-        btBroadphasePair* pairs = pairCache->getOverlappingPairArrayPtr();
         // What the shapes keep and would make on first use, made now. A
         // body's pairs mostly lie side by side.
         const btBroadphaseProxy *last0 = 0, *last1 = 0;
@@ -373,6 +397,15 @@ public:
     // The step the sub-steps belong to (swb_dispatcher_new_step), not 0.
     unsigned m_step = 1;
 
+    // Above how many pairs of children in a sub-step compounds that lie in
+    // each other pass through each other (thin_crowd), and how many were
+    // collided in the last one.
+    int m_most_children = 8000;
+    long long m_children = 0;
+    // And how many were looked for among bodies that had just met, the most in
+    // a sub-step yet.
+    long long m_looked_for = 0;
+
     // How many times a pair's pieces were shared out, for the tests.
     std::atomic<int> m_shared_pairs{0};
 
@@ -397,6 +430,240 @@ private:
         }
         static void set(btBroadphasePair& pair, Kept k) { pair.m_internalInfo1 = (void*)(uintptr_t)((unsigned long long)k.empty_in << 32 | k.took); }
     };
+
+    // `took` of a pair that passes through each other until it is apart.
+    static const unsigned PASSES = 1u << 31;
+
+    // Bullet's cost is that of the children that meet. Bodies made of
+    // hundreds of single blocks, tens of them in the same place, have a
+    // hundred thousand such pairs, and a tick takes seconds until they have
+    // pushed each other apart: one player's document stops the server for
+    // everybody, in the original too. Above m_most_children pairs of bodies
+    // are left out until they are apart: those that lie in each other first
+    // (CROWDED), and any only above HEAPS times as many, for which a tick has
+    // no time. Each time it is from who has the most (Thinning), so a build
+    // does not pay for what others put elsewhere. Returns whether any pair
+    // passes.
+    bool thin_crowd(btBroadphasePair* pairs, int count) {
+        const btBroadphaseProxy *last0 = 0, *last1 = 0;
+        bool compound0 = false, compound1 = false, passes = false;
+        long long all = 0, looked_for = 0;
+        m_compounds.clear();
+        m_new.clear();
+        for (int i = 0; i < count; i++) {
+            if (pairs[i].m_pProxy0 != last0) {
+                last0 = pairs[i].m_pProxy0;
+                compound0 = is_compound(last0);
+            }
+            if (!compound0) continue;
+            if (pairs[i].m_pProxy1 != last1) {
+                last1 = pairs[i].m_pProxy1;
+                compound1 = is_compound(last1);
+            }
+            if (!compound1) continue;
+            if (Kept::of(pairs[i]).took == PASSES) {
+                passes = true;
+                continue;
+            }
+            const btCollisionObject *o0 = object(last0), *o1 = object(last1);
+            // (Two that sleep cost nothing.)
+            if (!o0->isActive() && !o1->isActive()) continue;
+            Met met = {i, 0};
+            if (pairs[i].m_algorithm) {
+                met.children = swb_children_met(pairs[i], 0, 0);
+            } else {
+                if (!needsCollision(o0, o1)) continue;
+                // Finding them has an end too: a thousand bodies in one place
+                // are half a million new pairs. Then those of two bodies that
+                // have more than any build are not even looked at.
+                const bool enough = looked_for > LOOKED_FOR;
+                int &new0 = m_new[o0], &new1 = m_new[o1];
+                if (enough && btMin(new0, new1) >= LOOKED_FOR_EACH) {
+                    Kept::set(pairs[i], Kept{PASSES, 0});
+                    passes = true;
+                    continue;
+                }
+                met.children = swb_children_met(pairs[i], enough ? LOOKED_FOR_EACH : LOOKED_FOR, 0);
+                looked_for += met.children;
+                new0 = btMin(new0 + met.children, LOOKED_FOR);
+                new1 = btMin(new1 + met.children, LOOKED_FOR);
+            }
+            if (met.children == 0) continue;
+            all += met.children;
+            m_compounds.push_back(met);
+        }
+        if (all > m_most_children) {
+            Thinning thinning(pairs, m_compounds);
+            const long long most = m_most_children;
+            const auto leave_out = [&](const Met& met) {
+                btBroadphasePair& p = pairs[met.pair];
+                if (p.m_algorithm) {
+                    p.m_algorithm->~btCollisionAlgorithm();
+                    freeCollisionAlgorithm(p.m_algorithm);
+                    p.m_algorithm = 0;
+                }
+                Kept::set(p, Kept{PASSES, 0});
+                passes = true;
+            };
+            thinning.thin(all, most, CROWDED, most / 4, leave_out);
+            thinning.thin(all, most * HEAPS, 0, 0, leave_out);
+        }
+        m_children = all;
+        m_looked_for = btMax(m_looked_for, looked_for);
+        return passes;
+    }
+
+    // How many pairs of children of bodies that had not met each has.
+    std::unordered_map<const btCollisionObject*, int> m_new;
+
+    struct Met {
+        int pair, children;
+    };
+    std::vector<Met> m_compounds;
+
+    // Whose the pairs are, and how thick it is there. An owner
+    // (swb_body_owner) has all that his bodies meet; of two owners' bodies the
+    // one that has more. Bodies without one are together what touches. Of an
+    // owner's those with another's bodies are the first to go, from the other
+    // that he has the most with; and how crowded his own are does not go by
+    // them: nobody loses the cargo on his deck to what another puts there.
+    class Thinning {
+    public:
+        Thinning(const btBroadphasePair* pairs, const std::vector<Met>& mets) : m_mets(mets) {
+            std::vector<std::pair<int, int> > ends(mets.size());
+            for (size_t k = 0; k < mets.size(); k++) ends[k] = std::make_pair(place(pairs[mets[k].pair].m_pProxy0), place(pairs[mets[k].pair].m_pProxy1));
+            for (size_t k = 0; k < mets.size(); k++) {
+                const int a = ends[k].first, b = ends[k].second;
+                if (!owned(a) && !owned(b) && moves(a) && moves(b)) m_up[root(b)] = root(a);
+            }
+            // How crowded a body is: how many children each of its own that
+            // meets any does; [1] among its owner's (and what stands).
+            std::vector<size_t> from(m_bodies.size() + 1, 0);
+            for (size_t b = 0; b < m_bodies.size(); b++) {
+                from[b + 1] = from[b] + (size_t) static_cast<const btCompoundShape*>(m_bodies[b]->getCollisionShape())->getNumChildShapes();
+            }
+            std::vector<char> meets(from.back(), 0);
+            const std::vector<double> none(m_bodies.size(), 0);
+            std::vector<double> met[2] = {none, none}, own[2] = {none, none};
+            std::vector<std::pair<int, int> > children;
+            for (size_t k = 0; k < mets.size(); k++) {
+                const int a = ends[k].first, b = ends[k].second, last = inner(a, b);
+                children.clear();
+                swb_children_met(pairs[mets[k].pair], mets[k].children, &children);
+                for (size_t c = 0; c < children.size(); c++) {
+                    char &x = meets[from[a] + children[c].first], &y = meets[from[b] + children[c].second];
+                    for (int in = 0; in <= last; in++) {
+                        own[in][a] += !(x & 1 << in);
+                        own[in][b] += !(y & 1 << in);
+                        x |= 1 << in;
+                        y |= 1 << in;
+                    }
+                }
+                for (int in = 0; in <= last; in++) {
+                    met[in][a] += children.size();
+                    met[in][b] += children.size();
+                }
+            }
+            std::vector<long long> each(m_bodies.size(), 0);
+            for (size_t k = 0; k < mets.size(); k++) {
+                const int a = root(ends[k].first), b = root(ends[k].second);
+                each[a] += mets[k].children;
+                if (a != b) each[b] += mets[k].children;
+            }
+            m_owned.resize(m_bodies.size());
+            for (size_t k = 0; k < mets.size(); k++) {
+                const int first = ends[k].first, second = ends[k].second;
+                const bool in = inner(first, second);
+                int a = root(first), b = root(second);
+                if (!moves(first) || (moves(second) && each[b] > each[a])) std::swap(a, b);
+                m_owned[a].children += mets[k].children;
+                Part& part = m_owned[a].parts[in ? OWN : b];
+                part.children += mets[k].children;
+                const double crowded = btMin(met[in][first] / btMax(own[in][first], 1.0), met[in][second] / btMax(own[in][second], 1.0));
+                part.pairs.push_back(std::make_pair(-crowded, (int)k));
+            }
+            for (size_t o = 0; o < m_owned.size(); o++) {
+                for (Parts::iterator p = m_owned[o].parts.begin(); p != m_owned[o].parts.end(); ++p) std::sort(p->second.pairs.begin(), p->second.pairs.end());
+            }
+        }
+
+        // Leaves pairs out until `all` is no more than `most`: always the most
+        // crowded one of who has the most, of those above `crowded` and those
+        // who have more than `each`; his own last.
+        template <class LeaveOut>
+        void thin(long long& all, long long most, double crowded, long long each, LeaveOut leave_out) {
+            std::priority_queue<std::pair<long long, int> > queue;
+            for (size_t o = 0; o < m_owned.size(); o++) {
+                if (m_owned[o].children > each) queue.push(std::make_pair(m_owned[o].children, -(int)o));
+            }
+            while (all > most && !queue.empty()) {
+                const int o = -queue.top().second;
+                queue.pop();
+                Owned& owned = m_owned[o];
+                Part* from = 0;
+                bool own = false;
+                for (Parts::iterator p = owned.parts.begin(); p != owned.parts.end(); ++p) {
+                    Part& part = p->second;
+                    if (part.next == part.pairs.size() || -part.pairs[part.next].first <= crowded) continue;
+                    // (His own is the first of them.)
+                    if (from && !own && part.children <= from->children) continue;
+                    from = &part;
+                    own = p->first == OWN;
+                }
+                if (!from) continue;
+                const Met& met = m_mets[from->pairs[from->next++].second];
+                leave_out(met);
+                all -= met.children;
+                from->children -= met.children;
+                owned.children -= met.children;
+                if (owned.children > each) queue.push(std::make_pair(owned.children, -o));
+            }
+        }
+
+    private:
+        struct Part {
+            long long children = 0;
+            size_t next = 0;
+            // By how crowded they are, the most first, and in their order.
+            std::vector<std::pair<double, int> > pairs;
+        };
+        // By the other whose bodies they are with, OWN for his own.
+        typedef std::map<int, Part> Parts;
+        enum { OWN = -1 };
+        struct Owned {
+            long long children = 0;
+            Parts parts;
+        };
+
+        int place(const btBroadphaseProxy* proxy) {
+            const btCollisionObject* o = object(proxy);
+            const std::pair<std::unordered_map<const btCollisionObject*, int>::iterator, bool> at = m_place.insert(std::make_pair(o, (int)m_bodies.size()));
+            if (at.second) {
+                m_bodies.push_back(o);
+                const int owner = o->getUserIndex2();
+                m_up.push_back(owner > 0 ? m_first.insert(std::make_pair(owner, at.first->second)).first->second : at.first->second);
+            }
+            return at.first->second;
+        }
+        int root(int b) {
+            while (m_up[b] != b) b = m_up[b] = m_up[m_up[b]];
+            return b;
+        }
+        bool owned(int b) const { return m_bodies[b]->getUserIndex2() > 0; }
+        bool moves(int b) const { return !m_bodies[b]->isStaticOrKinematicObject(); }
+        // Whether a pair is one owner's alone; so is one with what stands.
+        bool inner(int a, int b) { return root(a) == root(b) || !moves(a) || !moves(b); }
+
+        const std::vector<Met>& m_mets;
+        std::vector<const btCollisionObject*> m_bodies;
+        std::unordered_map<const btCollisionObject*, int> m_place;
+        std::unordered_map<int, int> m_first;
+        std::vector<int> m_up;
+        std::vector<Owned> m_owned;
+    };
+
+    static const btCollisionObject* object(const btBroadphaseProxy* proxy) { return static_cast<const btCollisionObject*>(proxy->m_clientObject); }
+    static bool is_compound(const btBroadphaseProxy* proxy) { return object(proxy)->getCollisionShape()->getShapeType() == COMPOUND_SHAPE_PROXYTYPE; }
 
     // Whether a step leaves a body where it is. One that stands or is
     // kinematic, with a mass, may still be pushed out of what it touches
@@ -426,12 +693,15 @@ private:
     // so that no thread is left alone with one of them at the end.
     void order_pairs(const btBroadphasePair* pairs, int count, int threads) {
         unsigned long long all = 0;
-        for (int i = 0; i < count; i++) all += Kept::of(pairs[i]).took;
+        for (int i = 0; i < count; i++) {
+            const unsigned took = Kept::of(pairs[i]).took;
+            if (took != PASSES) all += took;
+        }
         const unsigned many = (unsigned)btMin(all / (threads * 16) + 1, 1ull << 30);
         m_order.clear();
         for (int i = 0; i < count; i++) {
             const Kept k = Kept::of(pairs[i]);
-            if (k.took >= many && k.empty_in != m_step) m_order.push_back(i);
+            if (k.took >= many && k.took != PASSES && k.empty_in != m_step) m_order.push_back(i);
         }
         std::sort(m_order.begin(), m_order.end(), [&](int a, int b) {
             const unsigned x = Kept::of(pairs[a]).took, y = Kept::of(pairs[b]).took;
@@ -472,6 +742,12 @@ void swb_dispatcher_new_step(btCollisionDispatcher* dispatcher) {
 // its pieces on them: work(k) for every k < count, side by side.
 bool swb_pair_is_long() { return pair_took >= LONG_PAIR; }
 void swb_share_pair(btDispatcher* dispatcher, int count, const std::function<void(int)>& work) { static_cast<SwDispatcher*>(dispatcher)->share(count, work); }
+
+// How many pairs of children were collided in the last sub-step, and from how
+// many on crowds are thinned out (thin_crowd).
+long long swb_dispatcher_children(btDispatcher* dispatcher) { return static_cast<SwDispatcher*>(dispatcher)->m_children; }
+void swb_dispatcher_most_children(btDispatcher* dispatcher, int most) { static_cast<SwDispatcher*>(dispatcher)->m_most_children = most; }
+long long swb_dispatcher_children_looked_for(btDispatcher* dispatcher) { return static_cast<SwDispatcher*>(dispatcher)->m_looked_for; }
 
 int swb_dispatcher_shared_pairs(btDispatcher* dispatcher) { return static_cast<SwDispatcher*>(dispatcher)->m_shared_pairs; }
 

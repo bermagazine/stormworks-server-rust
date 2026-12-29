@@ -14,7 +14,7 @@
 //! driver's motor). The original does both in the part's one tick, in the
 //! same order.
 
-use sw_core::hash::HashMap;
+use sw_core::hash::{HashMap, HashSet};
 
 use sw_core::drive::Mount;
 use sw_core::space::rods::{self, RodFrame, RodJoint};
@@ -353,6 +353,24 @@ impl Physics {
         self.rigs.rods.push(rod);
     }
 
+    /// The rods among the loaded objects now: each has its body, made as the
+    /// other loose objects' once the ground under it is there
+    /// ([`Physics::keep_movables`]), at rest where the object is.
+    pub(crate) fn keep_rods(&mut self, objects: &[sw_proto::Object]) {
+        let mut there: Option<HashSet<u32>> = None;
+        for object in objects {
+            let sw_proto::object::Body::Drill { segments } = object.body else { continue };
+            let id = object.id as u32;
+            if there.get_or_insert_with(|| self.rigs.rods.iter().map(|r| r.id).collect()).contains(&id) {
+                continue;
+            }
+            let sound = object.transform.iter().all(|v| v.is_finite()) && super::movables::placeable(object.position());
+            if sound && self.ground_ready(object.position()) {
+                self.add_rod(id, &object.transform, segments, [0.0; 3]);
+            }
+        }
+    }
+
     /// A vehicle gone from the world: its parts let go of what they held.
     pub(super) fn rigs_forget(&mut self, vehicle: u32) {
         let holders: Vec<Holder> = self.rigs.grips.keys().filter(|h| h.vehicle == vehicle).copied().collect();
@@ -455,7 +473,7 @@ impl Physics {
 
     /// A vehicle's piece that carries a body of it.
     fn piece_of(&self, vehicle: u32, body: u32) -> Option<Piece> {
-        let at = self.bodies.iter().position(|b| b.vehicle == vehicle)?;
+        let at = self.places.of(vehicle)?;
         let b = &self.bodies[at];
         let piece = b.pieces.get(*b.piece_of.get(body as usize)?)?;
         let (c, q) = self.space.pose64(piece.id)?;
@@ -1774,5 +1792,21 @@ mod tests {
         assert!(ray_meets_ball([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.1, 0.0, 5.0], 0.125));
         assert!(!ray_meets_ball([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.2, 0.0, 5.0], 0.125));
         assert!(!ray_meets_ball([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -5.0], 0.125));
+    }
+}
+
+#[cfg(test)]
+impl Rigs {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Rigs.rods", self.rods.len()),
+            ("Rigs.grips", self.grips.len()),
+            ("Rigs.requests", self.requests.len()),
+            ("Rigs.lent", self.lent.len()),
+            ("Rigs.told", self.told.len()),
+            ("Rigs.sounds", self.sounds.len()),
+            ("Rigs.gushes", self.gushes.len()),
+        ]
     }
 }

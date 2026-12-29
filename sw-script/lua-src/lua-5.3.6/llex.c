@@ -26,6 +26,7 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "lzio.h"
+#include "swwatch.h"
 
 
 
@@ -170,6 +171,7 @@ void luaX_setinput (lua_State *L, LexState *ls, ZIO *z, TString *source,
   ls->linenumber = 1;
   ls->lastline = 1;
   ls->source = source;
+  ls->swsteps = 0;
   ls->envn = luaS_newliteral(L, LUA_ENV);  /* get env name */
   luaZ_resizebuffer(ls->L, ls->buff, LUA_MINBUFFER);  /* initialize buffer */
 }
@@ -550,6 +552,7 @@ static int llex (LexState *ls, SemInfo *seminfo) {
 
 
 void luaX_next (LexState *ls) {
+  sw_parsed(ls, ls->L->swfar ? SW_PARSED : SW_TOKEN);
   ls->lastline = ls->linenumber;
   if (ls->lookahead.token != TK_EOS) {  /* is there a look-ahead token? */
     ls->t = ls->lookahead;  /* use this one */

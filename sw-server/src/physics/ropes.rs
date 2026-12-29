@@ -1927,7 +1927,11 @@ mod tests {
                 let corner = |x: i32, z: i32| Corner { vehicle: 1, body: 21, voxel: [x, 4, z] };
                 let corners = [corner(0, 0), corner(0, 8), corner(8, 8), corner(8, 0)];
                 let expected = if sail { Event::CreateSail { corners, color: [0xFF; 4] } } else { Event::CreateNet { corners } };
-                assert_eq!(physics.tell_spawn_ropes(&[&vehicles[0]]), [expected]);
+                assert_eq!(physics.tell_spawn_ropes(&[&vehicles[0]]), [expected.clone()]);
+                // And of nothing else to a client that takes the vehicle
+                // anew, now or when it is made.
+                let again = |physics: &Physics| [1, 2].map(|v| physics.ropes_on(v));
+                assert_eq!(again(&physics), [vec![expected.clone()], vec![]]);
                 // Not in the world yet: a joiner is given it as waiting.
                 let of = |physics: &Physics| {
                     let blob = physics.ropes_blob(|_| None);
@@ -1948,6 +1952,7 @@ mod tests {
                 assert!(!told.iter().any(|e| matches!(e, Event::CreateNet { .. } | Event::CreateSail { .. })), "{told:?}");
                 let [waiting, made] = of(&physics);
                 assert!(waiting.is_empty() && made.len() == 1 && made[0].0 == corners, "{made:?}");
+                assert_eq!(again(&physics), [vec![expected], vec![]]);
                 let synced = physics.sync_ropes(1);
                 let (at, lengths) = match &synced[..] {
                     [Event::SyncNet { corners, lengths }] if !sail => (*corners, *lengths),
@@ -2042,6 +2047,16 @@ mod tests {
             let before = there(&physics);
             assert_eq!(before.iter().map(|r| r.0.map(|e| e.0)).collect::<Vec<_>>(), [[1, 2], [2, 2]]);
             assert_eq!(before[0].1, 7.5);
+            let told = |vehicle| {
+                let ends = physics.ropes_on(vehicle).into_iter().map(|e| match e {
+                    Event::CreateRope { vehicle_a, voxel_a, vehicle_b, voxel_b, .. } => [(vehicle_a, voxel_a), (vehicle_b, voxel_b)],
+                    other => panic!("{other:?}"),
+                });
+                let mut ends: Vec<_> = ends.collect();
+                ends.sort();
+                ends
+            };
+            assert_eq!([1, 2].map(told), [vec![before[0].0], vec![before[0].0, before[1].0]]);
             let kept = physics.ropes_to_keep(vehicles.iter(), &[]).unwrap();
             assert_eq!(kept.open, [3]);
 
@@ -2162,5 +2177,22 @@ mod tests {
             assert!(physics.add(&mut vehicles[1]));
             assert_eq!(there(&physics), own);
         });
+    }
+}
+
+#[cfg(test)]
+impl Ropes {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Ropes.ropes", self.ropes.len()),
+            ("Ropes.pending", self.pending.len()),
+            ("Ropes.waiting", self.waiting.len()),
+            ("Ropes.known", self.known.len()),
+            ("Ropes.orphans", self.orphans.len()),
+            ("Ropes.told", self.told.len()),
+            ("Ropes.told_of", self.told_of.len()),
+            ("Ropes.spawned", self.spawned.len()),
+        ]
     }
 }

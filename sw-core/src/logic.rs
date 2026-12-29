@@ -58,6 +58,7 @@ pub mod seeker;
 pub mod sensor;
 pub mod signal;
 pub mod sonar;
+pub mod state_read;
 pub mod weapon;
 mod written;
 
@@ -436,7 +437,7 @@ pub struct Logic {
     number_links: Vec<(u32, u32)>,
     composite_links: Vec<(u32, u32)>,
     /// The microprocessors, each with what runs inside it.
-    chips: Vec<Chip>,
+    chips: crate::chip::Chips,
     /// The gates and sensors of class 16, and the steps of the function
     /// blocks among them, one after another.
     gates: Vec<Gate>,
@@ -576,14 +577,18 @@ pub static SCRIPT_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// come out as one after the other. That is most of a vehicle's logic to
 /// read when its scripts do work as they are loaded (a patrol boat's 300
 /// scripts of 370 000 instructions each: 4 s on one thread).
-fn load_scripts(chips: Vec<Vec<crate::chip::ScriptLoad>>) -> Vec<Vec<sw_script::Script>> {
+/// The scripts share the memory one vehicle's may hold and one player's
+/// (`payer`), and with those of the document's other vehicles the time they
+/// may take (`loading`).
+fn load_scripts(chips: Vec<Vec<crate::chip::ScriptLoad>>, loading: &sw_script::room::Loading, payer: u64) -> Vec<Vec<sw_script::Script>> {
+    let room = sw_script::room::CHIPS.room(payer);
     let all: Vec<(usize, &crate::chip::ScriptLoad)> = chips.iter().enumerate().flat_map(|(k, loads)| loads.iter().map(move |l| (k, l))).collect();
     let mut loaded: Vec<Option<sw_script::Script>> = if SCRIPT_THREADS.load(std::sync::atomic::Ordering::Relaxed) == 1 {
-        all.iter().map(|(_, l)| Some(l.load())).collect()
+        all.iter().map(|(_, l)| Some(l.load(&room, loading))).collect()
     } else {
         // Each thread takes the next not taken; each script goes back to
         // its place.
-        crate::par::map(all.len(), || (0..all.len()).collect(), |i| Some(all[i].1.load()))
+        crate::par::map(all.len(), || (0..all.len()).collect(), |i| Some(all[i].1.load(&room, loading)))
     };
     let mut out: Vec<Vec<sw_script::Script>> = chips.iter().map(|loads| Vec::with_capacity(loads.len())).collect();
     for ((k, _), script) in all.iter().zip(loaded.iter_mut()) {
@@ -824,7 +829,7 @@ impl Logic {
                             ..lua_part::Ends::of(&definition, &places)
                         };
                         let source = definition.script.clone().unwrap_or_else(|| [].into());
-                        let one = lua_part::LuaPart::new(b as u32, source, ends, logic.lua_parts.first());
+                        let one = lua_part::LuaPart::new(b as u32, source, ends, logic.lua_parts.first(), catalog.payer());
                         logic.lua_parts.push(one);
                         Kind::Lua { lua: logic.lua_parts.len() as u32 - 1 }
                     }
@@ -1547,7 +1552,7 @@ impl Logic {
             }
         }
         logic.note_owner(previous);
-        for (chip, scripts) in logic.chips.iter_mut().zip(load_scripts(scripts_later)) {
+        for (chip, scripts) in logic.chips.iter_mut().zip(load_scripts(scripts_later, &catalog.loading(), catalog.payer())) {
             chip.give_scripts(scripts);
         }
         // The two halves of a joint pass torque from body to body
@@ -2106,9 +2111,11 @@ impl Logic {
                     for (at, slot) in [(41, c.a), (57, c.b)] {
                         power::write_slot(state, at, self.drive.power.slots.get(slot as usize));
                     }
-                    // `input_button`, the press a breaker took.
+                    // `input_button` (`+684`), the press a breaker took,
+                    // and `input_state` (`+685`), its last.
                     if c.kind == 3 {
                         state[81] = u8::from(c.pressed);
+                        state[82] = u8::from(c.edge);
                     }
                 }
                 // A part of a modular engine (`vehicle_state_layout.md`,
@@ -3260,6 +3267,16 @@ impl Logic {
         true
     }
 
+    /// The time its scripts may take, and that for its pictures.
+    pub(crate) fn time_mut(&mut self) -> (&mut crate::chip::Purse, &mut crate::chip::Drawing) {
+        (&mut self.purse, self.screens.time_mut())
+    }
+
+    /// Whether a microprocessor of it, or a mod's part, has a script.
+    pub fn has_scripts(&self) -> bool {
+        !self.lua_parts.is_empty() || self.chips.iter().any(Chip::has_scripts)
+    }
+
     /// Whether its microprocessors are worth other threads' help
     /// ([`crate::workers::share`]).
     pub fn wants_help(&self) -> bool {
@@ -3343,7 +3360,7 @@ impl Logic {
         // in the tick].
         for slot in &mut self.drive.power.slots {
             if slot.emp != 0 {
-                slot.emp -= 1;
+                slot.emp = slot.emp.wrapping_sub(1);
             }
         }
         let moving = &mut self.moving;
@@ -4439,6 +4456,72 @@ mod tests {
         }
     }
 
+    /// [`screens::DRAW_NEAR`] is one for all tests.
+    static DRAWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The pictures of a vehicle have a share of each tick, however long
+    /// their scripts draw; what there is no time for comes in the next
+    /// ticks, and none is left out.
+    #[test]
+    fn long_drawings_share_a_little_of_each_tick() {
+        const SCRIPTS: usize = 20;
+        let mut catalog = catalog();
+        let put = |is_output, kind, position| LogicNode { is_output, kind, position };
+        catalog.insert(
+            "monitor",
+            ComponentDefinition { class: signal::CLASS_MONITOR, voxels: vec![Voxel { position: [0; 3], flags: 1, shape: 0 }], nodes: vec![put(false, 6, [0; 3]), put(true, 5, [0; 3]), put(false, 0, [0; 3])], ..Default::default() },
+        );
+        // Each draws over the one before; the error shows that it has run.
+        let blocks: Vec<String> = (0..SCRIPTS)
+            .map(|k| {
+                let over = if k == 0 { String::new() } else { format!("<in2 component_id=\"{}\" node_index=\"1\"/>", 9 + k) };
+                format!("<c type=\"56\"><object id=\"{}\" script=\"function onDraw() for i=1,3000000 do end local x = nil + 1 end\">{over}</object></c>", 10 + k)
+            })
+            .collect();
+        let picture = format!("<c type=\"7\"><object id=\"2\"><in1 component_id=\"{}\" node_index=\"1\"/></object></c>", 9 + SCRIPTS);
+        let text = document(
+            &[("monitor", [0, 0, 0], ""), ("microprocessor", [0, 5, 0], &chip("", 1, &[node(2, 0, 6, 0)], &blocks, &[picture])), ("button_toggle", [9, 0, 0], "")],
+            &[(6, [0, 5, 0], [0, 0, 0]), (0, [9, 0, 0], [0, 0, 0])],
+        );
+        let _one_at_a_time = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut logic = powered(Logic::of(&Blueprint::parse(&text).unwrap(), &mut catalog));
+        assert_eq!((logic.screens.count(), logic.loose_links), (1, 0), "{:?}", logic.loose);
+        let world = Crowd(vec![[103.0, 1.0, 0.0]]);
+        let frame = [BodyFrame::new([100.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 100.0)];
+        logic.press([9, 0, 0], [0.0; 3], true, false);
+        logic.press([9, 0, 0], [0.0; 3], false, false);
+        let drawn = |logic: &Logic| logic.chips()[0].scripts().iter().filter(|s| s.draw_error().is_some()).count();
+        screens::DRAW_NEAR.store(15, std::sync::atomic::Ordering::Relaxed);
+        let mut most = 0;
+        for _ in 0..50_000 {
+            let before = drawn(&logic);
+            logic.tick_bodies(Some((&frame, &world)), false);
+            most = most.max(drawn(&logic) - before);
+            if drawn(&logic) == SCRIPTS {
+                break;
+            }
+        }
+        screens::DRAW_NEAR.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(drawn(&logic), SCRIPTS);
+        assert!((1..SCRIPTS).contains(&most), "{most} in one tick");
+    }
+
+    /// What one vehicle's scripts may hold is theirs together, in a copy of
+    /// the vehicle as well: four of these fit.
+    #[test]
+    fn the_scripts_of_a_vehicle_share_their_memory() {
+        let mut catalog = catalog();
+        let blocks: Vec<String> = (0..6).map(|k| inner(56, 10 + k, "script=\"s = string.rep('x', 50 * 1048576)\"", &[])).collect();
+        let text = document(&[("microprocessor", [0, 5, 0], &chip("", 1, &[], &blocks, &[]))], &[]);
+        let logic = Logic::of(&Blueprint::parse(&text).unwrap(), &mut catalog);
+        let runs = |logic: &Logic| logic.chips()[0].scripts().iter().filter(|s| s.error().is_none()).count();
+        assert_eq!((logic.chips()[0].scripts().len(), runs(&logic)), (6, 4));
+        let copy = logic.clone();
+        drop(logic);
+        // Those that were stopped are not begun again.
+        assert_eq!(runs(&copy), 4);
+    }
+
     /// A script that takes a touch in its `onDraw`, as many a targeting
     /// screen does: on the original's dedicated server it never does. With
     /// [`screens::DRAW_NEAR`] it does on the monitor it is wired to, through
@@ -4481,6 +4564,7 @@ mod tests {
             &[(5, [0, 0, 0], [0, 5, 0]), (6, [1, 5, 0], [0, 0, 0]), (0, [9, 0, 0], [0, 0, 0])],
         );
         let plan = Blueprint::parse(&text).unwrap();
+        let _one_at_a_time = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
         // How often a touch was picked up and the screen's size it was
         // told, after a touch of 20 ticks.
         let run = |near: u32, people: Vec<[f64; 3]>, on: bool| {

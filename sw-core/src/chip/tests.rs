@@ -782,7 +782,7 @@ fn scripts_loaded_apart_make_the_same_chip() {
     let whole = Chip::new(&plan);
     let (mut apart, later) = Chip::new_without_scripts(&plan);
     assert_eq!((apart.scripts().len(), later.len()), (0, 3));
-    apart.give_scripts(later.iter().rev().map(ScriptLoad::load).collect::<Vec<_>>().into_iter().rev().collect());
+    apart.give_scripts(later.iter().rev().map(|l| l.load(&Default::default(), &Default::default())).collect::<Vec<_>>().into_iter().rev().collect());
     assert_eq!(apart, whole);
     assert_eq!(format!("{apart:?}"), format!("{whole:?}"));
     let [bools, numbers, composites] = whole.slot_counts();

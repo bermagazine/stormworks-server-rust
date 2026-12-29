@@ -105,7 +105,7 @@ impl Sea for Waters<'_> {
         // those the world has a record of: a tile of the open sea gets one
         // when it is first wanted for a player (`sub_1404D60C0`).
         let here = [at[0], at[2]].map(|v| (v * 0.001 + 0.5).floor() as i32);
-        let near = |v: i32, k: usize| (here[k] - 10..=here[k] + 10).contains(&v) && (-128..128).contains(&v);
+        let near = |v: i32, k: usize| (here[k].saturating_sub(10)..=here[k].saturating_add(10)).contains(&v) && (-128..128).contains(&v);
         let tiles = self.s.world.as_ref()?.tiles().into_iter().filter(|(x, z, name)| name.is_empty() && near(*x, 0) && near(*z, 1));
         let far = |(x, z): (i32, i32)| {
             let d = [at[0] - f64::from(x as f32 * 1000.0), at[2] - f64::from(z as f32 * 1000.0)].map(|v| v as f32);

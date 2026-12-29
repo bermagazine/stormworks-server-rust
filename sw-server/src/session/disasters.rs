@@ -87,6 +87,11 @@ impl Under for Ground<'_> {
     }
 }
 
+/// East of 156 km, where no script calls a disaster.
+pub(super) fn in_second_world(at: [f64; 3]) -> bool {
+    crate::tiles::in_second_world(crate::tiles::tile_of(at).0)
+}
+
 /// The direction a meteor comes from (`sub_1405A5CD0`; the request's
 /// `sub_1400C8900` / `sub_1400C8990` make the same): down at 18 to 36
 /// degrees, from anywhere round. Two draws of `rand()`.
@@ -229,9 +234,7 @@ impl Sessions {
     /// makes it walk on and fail. The addons hear of it with the matrix as
     /// it was given.
     pub(crate) fn spawn_special_wave(&mut self, whirlpool: bool, m: &Matrix, magnitude: f32) -> bool {
-        let x = m[12];
-        let km = (x * 0.001 + 0.5).floor();
-        if (1000 * ((km * 1000.0 / 1000.0 + 0.5).floor() as i32)) as f32 > 156_000.0 {
+        if in_second_world([m[12], m[13], m[14]]) {
             return false;
         }
         let tick = self.physics.as_ref().map_or(0, crate::physics::Physics::sea_tick);
@@ -347,8 +350,7 @@ impl Sessions {
     /// `server.spawnTornado` (`sub_1405A6690`): refused east of 156 km;
     /// every peer is told, then the addons.
     pub(crate) fn spawn_tornado(&mut self, m: &Matrix) -> bool {
-        let km = (m[12] * 0.001 + 0.5).floor();
-        if (1000 * ((km * 1000.0 / 1000.0 + 0.5).floor() as i32)) as f32 > 156_000.0 {
+        if in_second_world([m[12], m[13], m[14]]) {
             return false;
         }
         self.tornado_event([m[12], m[13], m[14]]);

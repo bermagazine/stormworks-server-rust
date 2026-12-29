@@ -1601,3 +1601,10 @@ pub fn write_slot(state: &mut [u8], at: usize, slot: &Slot) {
         state[at + 4 + 4 * i..at + 8 + 4 * i].copy_from_slice(&value.to_le_bytes());
     }
 }
+
+/// The other way about: the slot as a state has it.
+pub fn read_slot(state: &[u8], at: usize, slot: Option<&mut Slot>) {
+    let (Some(slot), Some(place)) = (slot, state.get(at + 4..at + 24)) else { return };
+    let value = |i: usize| crate::state::f32_at(place, 4 * i);
+    (slot.mass, slot.demand, slot.flow, slot.factor, slot.ratio) = (value(0), value(1), value(2), value(3), value(4));
+}

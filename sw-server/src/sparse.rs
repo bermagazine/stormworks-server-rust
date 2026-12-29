@@ -22,8 +22,11 @@
 //! 5 when nothing was. The recordings of the original agree with it run
 //! for run (`the_recorded_runs_of_the_original_follow`).
 
+use std::collections::HashMap;
+
 use sw_proto::Event;
 
+use crate::log::{brief, Entry, Level};
 use crate::vehicle::Vehicle;
 
 /// Where a player is who may be told: its peer and its place.
@@ -372,26 +375,48 @@ fn script_state_budget() -> i64 {
     *BUDGET.get_or_init(|| std::env::var("SW_SCRIPT_STATE_BUDGET").ok().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).unwrap_or(24) * 1024)
 }
 
-/// Logs, once each, the scripts of the vehicles' microprocessors that have
-/// stopped on an error (a Lua error or the 1000 ms limit latches it, and
-/// `onTick` is never called again for that script), with the vehicle and
-/// the message: with `--client-no-scripts` the server's run is the only one.
-pub fn log_script_errors(vehicles: &[Vehicle]) {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u32, usize, usize)>>> = std::sync::Mutex::new(None);
-    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = guard.get_or_insert_with(Default::default);
-    for v in vehicles {
-        let Some(logic) = &v.logic else { continue };
-        for (c, chip) in logic.chips().iter().enumerate() {
-            for (s, script) in chip.scripts().iter().enumerate() {
-                if let Some(error) = script.error() {
-                    if seen.insert((v.id, c, s)) {
-                        let error: String = error.chars().take(300).collect();
-                        crate::log_warn!("vehicle {} ({:?}): script {s} of microprocessor {c} stopped: {error}", v.id, v.name);
-                    }
+/// The scripts of the vehicles' microprocessors whose stopping has been
+/// written down: (microprocessor, script), by vehicle.
+#[derive(Debug, Default)]
+pub struct Stopped(HashMap<u32, Vec<(usize, usize)>>);
+
+/// Stopped scripts of one vehicle that are written down.
+const STOPPED_SHOWN: usize = 10;
+
+impl Stopped {
+    /// A line for each script that has stopped on an error since the last
+    /// time (a Lua error or the 1000 ms limit latches it, and `onTick` is
+    /// never called again for that script), with the vehicle and the
+    /// message: with `--client-no-scripts` the server's run is the only one.
+    pub fn look(&mut self, vehicles: &[Vehicle]) -> Vec<Entry> {
+        let mut lines = Vec::new();
+        if self.0.len() > 4096 {
+            self.0.retain(|id, _| vehicles.iter().any(|v| v.id == *id));
+        }
+        for v in vehicles {
+            let Some(logic) = &v.logic else { continue };
+            let stopped = logic.chips().iter().enumerate().flat_map(|(c, chip)| {
+                chip.scripts().iter().enumerate().filter_map(move |(s, script)| Some((c, s, script.error()?)))
+            });
+            for (c, s, error) in stopped {
+                let known = self.0.entry(v.id).or_default();
+                if known.len() > STOPPED_SHOWN {
+                    break;
                 }
+                if known.contains(&(c, s)) {
+                    continue;
+                }
+                known.push((c, s));
+                let name = brief(v.name.as_bytes(), 64);
+                lines.push(Entry::new(Level::Warn, if known.len() > STOPPED_SHOWN {
+                    format!("vehicle {} ({name}): more of its scripts stopped", v.id)
+                } else {
+                    let error: String = error.chars().take(300).collect();
+                    format!("vehicle {} ({name}): script {s} of microprocessor {c} stopped: {error}", v.id)
+                }));
             }
         }
+        lines
     }
 }
 
@@ -469,11 +494,14 @@ pub fn stripped_for(vehicle: u32) -> Vec<u16> {
 /// without its scripts and has come within the distance, or holds it with
 /// them and has gone beyond twice the distance, is given another copy of it
 /// (`crate::alias::begin_swap`); his client asks for its data (request 27,
-/// [`Vehicle::data_for_at`]) and gets the kind that fits.
-pub fn reload_by_distance(tick: u32, vehicles: &[Vehicle], watchers: &[Watcher]) {
+/// [`Vehicle::data_for_at`]) and gets the kind that fits. `ropes` gives the
+/// events of the ropes, nets and sails on a vehicle. What is to be logged of
+/// it is returned, with the peer it is about.
+pub fn reload_by_distance(tick: u32, vehicles: &[Vehicle], watchers: &[Watcher], ropes: impl Fn(u32) -> Vec<Event>) -> Vec<(u16, Entry)> {
     let near = scripts_near();
+    let mut lines = Vec::new();
     if near <= 0.0 || tick % 30 != 0 || watchers.is_empty() {
-        return;
+        return lines;
     }
     let far = near * 2.0;
     let mut guard = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -490,17 +518,13 @@ pub fn reload_by_distance(tick: u32, vehicles: &[Vehicle], watchers: &[Watcher])
             if (!full && d < near) || (full && d > far) {
                 // The new copy loads under a number of its own while the
                 // old one stays (`crate::alias`).
-                if crate::alias::begin_swap(w.peer, v.id, v.added(false)).is_none() {
+                if crate::alias::begin_swap(w.peer, v.id, v.added(false), &ropes(v.id)).is_none() {
                     continue;
                 }
                 given.remove(&(v.id, w.peer));
-                crate::log_info!(
-                    "scripts near: vehicle {} goes to peer {} {} its scripts ({:.0} m)",
-                    v.id,
-                    w.peer,
-                    if full { "without" } else { "with" },
-                    d
-                );
+                let kind = if full { "without" } else { "with" };
+                let text = format!("scripts near: vehicle {} goes to peer {} {kind} its scripts ({d:.0} m)", v.id, w.peer);
+                lines.push((w.peer, Entry::new(Level::Info, text)));
             }
         }
     }
@@ -508,6 +532,7 @@ pub fn reload_by_distance(tick: u32, vehicles: &[Vehicle], watchers: &[Watcher])
         let ids: std::collections::HashSet<u32> = vehicles.iter().map(|v| v.id).collect();
         given.retain(|(id, _), _| ids.contains(id));
     }
+    lines
 }
 
 /// Blocks and bytes [`script_driven`] has sent since this was last taken.
@@ -540,6 +565,36 @@ mod tests {
         }
         v.state = Some(state);
         v
+    }
+
+    /// The scripts of a vehicle that stop are written down once, and not
+    /// all of them when they are many: a document of 15 MB has thousands.
+    #[test]
+    fn the_first_scripts_that_stop_are_written_down_once() {
+        use sw_core::definition::{ComponentDefinition, Voxel, CLASS_MICROPROCESSOR};
+        let mut catalog = sw_core::definition::Catalog::empty();
+        let voxels = vec![Voxel { position: [0; 3], flags: 1, shape: 0 }];
+        catalog.insert("microprocessor", ComponentDefinition { class: CLASS_MICROPROCESSOR, voxels, ..Default::default() });
+        let mut with = |id: u32, scripts: u32| {
+            let parts: String = (0..scripts).map(|k| format!("<c type=\"56\"><object id=\"{}\" script=\"nothing.at = {k}\"/></c>", 10 + k)).collect();
+            let text = format!(
+                "<vehicle><bodies><body><components><c d=\"microprocessor\"><o r=\"1,0,0,0,1,0,0,0,1\"><microprocessor_definition width=\"1\" length=\"1\"><nodes/>\
+                 <group><components>{parts}</components><components_bridge/></group></microprocessor_definition><vp/></o></c></components></body></bodies><logic_node_links/></vehicle>"
+            );
+            let mut definition = crate::vehicle::Definition::parse(&text, Some(&mut catalog)).unwrap();
+            let logic = definition.logic.take();
+            Vehicle { definition, logic, name: "x".repeat(8000), ..crate::vehicle::tests::small(id) }
+        };
+        let mut vehicles = vec![with(1, 2), with(2, 30)];
+        let mut stopped = Stopped::default();
+        let lines = stopped.look(&vehicles);
+        assert_eq!(lines.len(), 2 + STOPPED_SHOWN + 1, "{lines:?}");
+        assert!(lines[1].text.contains("script 1 of microprocessor 0 stopped: "), "{lines:?}");
+        assert!(lines.last().unwrap().text.ends_with(": more of its scripts stopped"));
+        assert!(lines.iter().all(|line| line.text.len() < 500));
+        assert!(stopped.look(&vehicles).is_empty());
+        vehicles.push(with(3, 1));
+        assert_eq!(stopped.look(&vehicles).len(), 1);
     }
 
     /// Sets the first `n` bytes of a vehicle's block to `value`.
@@ -766,5 +821,22 @@ mod tests {
         assert_eq!(weights, [5, 5, 4, 4, 3, 2, 1, 1]);
         let weights = [0.0, 624.0, 625.0, 9999.0, 1.0e4, 1.59e5, 1.6e5].map(object_weight);
         assert_eq!(weights, [4, 4, 3, 3, 2, 2, 1]);
+    }
+}
+
+/// How many things each list has, for the long run.
+#[cfg(test)]
+pub(crate) fn sizes() -> Vec<(&'static str, usize)> {
+    vec![
+        ("sparse.GIVEN", GIVEN.lock().unwrap().as_ref().map_or(0, |g| g.len())),
+        ("sparse.OWNERS", OWNERS.lock().unwrap().as_ref().map_or(0, |g| g.len())),
+        ("sparse.ACCOUNTS", ACCOUNTS.lock().unwrap().as_ref().map_or(0, |g| g.len())),
+    ]
+}
+
+#[cfg(test)]
+impl Scheduler {
+    pub(crate) fn told_len(&self) -> usize {
+        self.objects_told.len()
     }
 }

@@ -19,11 +19,13 @@
 #include "LinearMath/btQuickprof.h"
 #include "trees.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,10 +37,24 @@ const double CORE_FRICTION = 0.001;
 // CF_CUSTOM_MATERIAL_CALLBACK).
 const int CUSTOM_MATERIAL = btCollisionObject::CF_CUSTOM_MATERIAL_CALLBACK;
 
+// What comes from clients, their vehicles and scripts may be no number or
+// infinite, and one such place, speed or force goes through the contacts and
+// joints into every body near it. So none gets in: what sets something leaves
+// it as it is, a ray or an overlap meets nothing, and a new body or child
+// stands unturned at the origin.
+bool numbers(const double* v, int count) {
+    for (int i = 0; i < count; i++)
+        if (!isfinite(v[i])) return false;
+    return true;
+}
+bool number(double v) { return isfinite(v); }
+
 btTransform pose_of(const double* p) {
     btTransform t;
-    t.setOrigin(btVector3(p[0], p[1], p[2]));
+    t.setOrigin(numbers(p, 3) ? btVector3(p[0], p[1], p[2]) : btVector3(0, 0, 0));
     btQuaternion q(p[3], p[4], p[5], p[6]);
+    // (No turn at all cannot be made one of length 1.)
+    if (!(q.length2() > 0) || !number(q.length2())) q = btQuaternion::getIdentity();
     q.normalize();
     t.setRotation(q);
     return t;
@@ -316,6 +332,8 @@ struct SwWorld {
     // how many times a body was held back since the world was made.
     std::vector<std::pair<btRigidBody*, std::pair<btVector3, btVector3> > > fast_held;
     long long fast_count;
+    // How many pairs were looked at for it.
+    long long fast_pairs;
     // For prints: every contact's impulses on each object over the last
     // step's sub-steps, and their moment about the world's origin.
     std::vector<SwSum> sums;
@@ -421,6 +439,7 @@ void solve_anchors(SwRope* r, btScalar kst) {
         const btVector3 vb = n.x - n.q;
         const btVector3 vr = (va - vb) + (wa - n.x) * kAHR;
         const btVector3 impulse = a.c0 * vr * a.influence;
+        if (!number(impulse.length2())) continue;
         a.impulse = impulse;
         n.x += impulse * a.c2;
         a.body->applyImpulse(-impulse, a.c1);
@@ -570,13 +589,32 @@ struct Sweep : public btCollisionWorld::ClosestConvexResultCallback {
     }
 };
 
-struct Gather : public btBroadphaseAabbCallback {
-    std::vector<btCollisionObject*>* out;
+// What the broadphase has in a box, and what of the moving ones' tree.
+struct Gather : public btBroadphaseAabbCallback, public btDbvt::ICollide {
+    std::vector<btRigidBody*> found;
     virtual bool process(const btBroadphaseProxy* proxy) {
-        out->push_back(static_cast<btCollisionObject*>(proxy->m_clientObject));
+        btRigidBody* b = btRigidBody::upcast(static_cast<btCollisionObject*>(proxy->m_clientObject));
+        if (b) found.push_back(b);
         return true;
     }
+    void Process(const btDbvtNode* leaf) { found.push_back(static_cast<btRigidBody*>(leaf->data)); }
 };
+
+// A body that goes farther than this in a sub-step (6 km/s at 60 of them a
+// second) is left to the discrete test: nothing that flies in the air is so
+// fast, only what was thrown out of the world.
+const btScalar FARTHEST = 100;
+
+// The work of a sub-step: how many pairs are looked at, and how many children
+// are cast. Hundreds of missiles, planes and pieces of wrecks about each other
+// need a few thousand of either; a heap of bodies thrown through each other
+// has as many pairs as the square of them. What is left when either is used
+// up meets as the original's bodies do. At first nobody (the owner of a body,
+// swb_body_owner, or the vehicle it is of) gets more than an EACH of it, so
+// that one heap does not use up what the others need.
+const size_t MOST_PAIRS = 40000;
+const size_t MOST_CASTS = 4000;
+const size_t EACH = 8;
 
 int children(const btCollisionObject* o) {
     const btCollisionShape* s = o->getCollisionShape();
@@ -590,14 +628,16 @@ bool overlap(const btVector3& a0, const btVector3& a1, const btVector3& b0, cons
 }
 
 // The share of `motion` that `mover` (its pose now) travels before it
-// meets `target` where that stands; 1 when it does not.
-btScalar meet(btCollisionObject* mover, btCollisionObject* target, const btVector3& motion) {
+// meets `target` where that stands; 1 when it does not. `casts` counts its
+// children cast, and a hundred only looked at as one.
+btScalar meet(btCollisionObject* mover, btCollisionObject* target, const btVector3& motion, size_t& casts) {
     btVector3 tmin, tmax;
     target->getCollisionShape()->getAabb(target->getWorldTransform(), tmin, tmax);
     btScalar best = 1;
     const btCollisionShape* s = mover->getCollisionShape();
     const btTransform& t = mover->getWorldTransform();
     const int n = children(mover);
+    casts += n / 100;
     for (int i = 0; i < n; i++) {
         const btCollisionShape* c = s;
         btTransform from = t;
@@ -613,6 +653,7 @@ btScalar meet(btCollisionObject* mover, btCollisionObject* target, const btVecto
         slo.setMin(lo + motion);
         shi.setMax(hi + motion);
         if (!overlap(slo, shi, tmin, tmax)) continue;
+        casts++;
         btTransform to = from;
         to.setOrigin(from.getOrigin() + motion);
         Sweep sweep(from.getOrigin(), to.getOrigin());
@@ -625,22 +666,35 @@ btScalar meet(btCollisionObject* mover, btCollisionObject* target, const btVecto
 
 }  // namespace fast
 
+// Which pairs are looked at: a body moving by more than half the threshold
+// (`moving`) and one that does not, of which the broadphase knows where it
+// stands; or two of `moving`, whose boxes over the sub-step overlap - found in
+// a tree of those boxes, so that each body reaches as far as itself goes and
+// not as far as the fastest one does.
 void SwDynamicsWorld::fast_meet(btScalar h) {
     SwWorld* w = owner;
     w->fast_held.clear();
     const btScalar threshold = w->fast_threshold;
-    // Bodies that can close by the threshold with some other: moving by
-    // half of it at least.
-    std::vector<btRigidBody*> moving;
-    btScalar fastest = 0;
+    struct Moving {
+        btRigidBody* body;
+        btVector3 lo, hi;    // its box
+        btVector3 slo, shi;  // and over the sub-step
+    };
+    std::vector<Moving> moving;
     for (int i = 0; i < m_nonStaticRigidBodies.size(); i++) {
         btRigidBody* b = m_nonStaticRigidBodies[i];
-        if (!b->isActive() || b->isStaticOrKinematicObject() || !b->hasContactResponse()) continue;
-        const btScalar d = b->getLinearVelocity().length() * h;
-        if (d * 2 > threshold) {
-            moving.push_back(b);
-            if (d > fastest) fastest = d;
-        }
+        if (!b->isActive() || b->isStaticOrKinematicObject() || !b->hasContactResponse() || !b->getBroadphaseHandle()) continue;
+        const btVector3 d = b->getLinearVelocity() * h;
+        const btScalar length = d.length();
+        if (!(length * 2 > threshold) || !(length < fast::FARTHEST)) continue;
+        Moving m;
+        m.body = b;
+        b->getAabb(m.lo, m.hi);
+        m.slo = m.lo;
+        m.shi = m.hi;
+        m.slo.setMin(m.lo + d);
+        m.shi.setMax(m.hi + d);
+        moving.push_back(m);
     }
     if (moving.empty()) return;
     fast::Joined joined;
@@ -648,100 +702,118 @@ void SwDynamicsWorld::fast_meet(btScalar h) {
         btTypedConstraint* c = getConstraint(i);
         if (c->isEnabled()) joined.join(&c->getRigidBodyA(), &c->getRigidBodyB());
     }
-    std::vector<btCollisionObject*> near;
-    std::vector<std::pair<btRigidBody*, btRigidBody*> > done;
-    std::vector<std::pair<btRigidBody*, btScalar> > share;
+    // Their places in `moving`: of a pair of two the earlier one asks.
+    std::unordered_map<const btRigidBody*, size_t> place;
+    btDbvt sweeps;
+    // For the rounding of the two sums above.
+    const btVector3 spare(0.01, 0.01, 0.01);
     for (size_t i = 0; i < moving.size(); i++) {
-        btRigidBody* a = moving[i];
-        btVector3 lo, hi;
-        a->getAabb(lo, hi);
-        const btVector3 da = a->getLinearVelocity() * h;
-        const btVector3 reach(fastest, fastest, fastest);
-        btVector3 slo = lo, shi = hi;
-        slo.setMin(lo + da);
-        shi.setMax(hi + da);
-        near.clear();
-        fast::Gather gather;
-        gather.out = &near;
-        getBroadphase()->aabbTest(slo - reach, shi + reach, gather);
-        for (size_t k = 0; k < near.size(); k++) {
-            btRigidBody* b = btRigidBody::upcast(near[k]);
-            if (!b || b == a || b->isStaticOrKinematicObject() || !b->hasContactResponse()) continue;
-            std::pair<btRigidBody*, btRigidBody*> key = a < b ? std::make_pair(a, b) : std::make_pair(b, a);
-            bool seen = false;
-            for (size_t e = 0; e < done.size() && !seen; e++) seen = done[e] == key;
-            if (seen) continue;
-            done.push_back(key);
-            const btBroadphaseProxy* pa = a->getBroadphaseHandle();
-            const btBroadphaseProxy* pb = b->getBroadphaseHandle();
-            if (!pa || !pb || !(pa->m_collisionFilterGroup & pb->m_collisionFilterMask) || !(pb->m_collisionFilterGroup & pa->m_collisionFilterMask)) continue;
-            // Joined with nocollide, both asleep: as the dispatcher decides.
-            if (!getDispatcher()->needsCollision(a, b)) continue;
-            if (!joined.up.empty() && joined.root(a) == joined.root(b)) continue;
+        place[moving[i].body] = i;
+        sweeps.insert(btDbvtVolume::FromMM(moving[i].slo - spare, moving[i].shi + spare), moving[i].body);
+    }
+    const btVector3 reach = btVector3(threshold, threshold, threshold) * 0.5 + spare;
+    fast::Gather near;
+    size_t pairs = 0, casts = 0;
+    // The least share for each group of joined bodies: a body held back holds
+    // back every body joined to it, directly or through others, by the same
+    // share: the vehicle moves as one, and its joints are not torn by one grid
+    // left behind (a fast plane's outer grid meeting a missile stopped metres
+    // short of the rest of it).
+    std::unordered_map<const btCollisionObject*, btScalar> share;
+    struct Used {
+        size_t pairs = 0, casts = 0;
+    };
+    std::unordered_map<uint64_t, Used> used;
+    // Those whose owner had his part: which, and from which of its pairs on.
+    std::vector<std::pair<size_t, size_t> > later;
+    size_t more = 0;
+    for (size_t t = 0; t < moving.size() + later.size() && pairs < fast::MOST_PAIRS && casts < fast::MOST_CASTS; t++) {
+        const bool first = t < moving.size();
+        const size_t i = first ? t : later[more].first, from = first ? 0 : later[more++].second;
+        btRigidBody* a = moving[i].body;
+        const int owner = a->getUserIndex2();
+        Used& mine = used[owner > 0 ? (uint64_t)owner : (uint64_t)(uintptr_t)joined.root(a)];
+        const size_t my_casts = first ? fast::MOST_CASTS / fast::EACH : fast::MOST_CASTS;
+        if (first && (mine.pairs >= fast::MOST_PAIRS / fast::EACH || mine.casts >= my_casts)) {
+            later.push_back(std::make_pair(i, (size_t)0));
+            continue;
+        }
+        const btVector3 &lo = moving[i].lo, &hi = moving[i].hi;
+        near.found.clear();
+        getBroadphase()->aabbTest(moving[i].slo - reach, moving[i].shi + reach, near);
+        const size_t standing = near.found.size();
+        sweeps.collideTV(sweeps.m_root, btDbvtVolume::FromMM(moving[i].slo, moving[i].shi), near);
+        if (!from) {
+            pairs += near.found.size();
+            mine.pairs += near.found.size();
+        }
+        for (size_t k = from; k < near.found.size() && casts < fast::MOST_CASTS; k++) {
+            if (first && mine.casts >= my_casts) {
+                later.push_back(std::make_pair(i, k));
+                break;
+            }
+            btRigidBody* b = near.found[k];
+            if (b == a || b->isStaticOrKinematicObject() || !b->hasContactResponse()) continue;
+            const std::unordered_map<const btRigidBody*, size_t>::const_iterator at = place.find(b);
+            if (k < standing ? at != place.end() : at->second < i) continue;
             const btVector3 d = (a->getLinearVelocity() - b->getLinearVelocity()) * h;
             const btScalar length = d.length();
-            if (!(length > threshold)) continue;
+            if (!(length > threshold) || !(length < 2 * fast::FARTHEST)) continue;
             btVector3 blo, bhi;
             b->getAabb(blo, bhi);
             btVector3 alo = lo, ahi = hi;
             alo.setMin(lo + d);
             ahi.setMax(hi + d);
             if (!fast::overlap(alo, ahi, blo, bhi)) continue;
+            const btBroadphaseProxy* pa = a->getBroadphaseHandle();
+            const btBroadphaseProxy* pb = b->getBroadphaseHandle();
+            if (!pb || !(pa->m_collisionFilterGroup & pb->m_collisionFilterMask) || !(pb->m_collisionFilterGroup & pa->m_collisionFilterMask)) continue;
+            // Joined with nocollide, both asleep: as the dispatcher decides.
+            if (!getDispatcher()->needsCollision(a, b)) continue;
+            if (!joined.up.empty() && joined.root(a) == joined.root(b)) continue;
             const bool a_casts = fast::children(a) <= fast::children(b);
-            const btScalar toi = a_casts ? fast::meet(a, b, d) : fast::meet(b, a, -d);
+            size_t spent = 0;
+            const btScalar toi = a_casts ? fast::meet(a, b, d, spent) : fast::meet(b, a, -d, spent);
+            mine.casts += spent;
+            casts += btMin(spent, my_casts);
             if (!(toi > 0) || !(toi < 1)) continue;
             const btScalar f = toi + fast::HOLD_INTO / length;
             if (!(f < 1)) continue;
             btRigidBody* both[2] = {a, b};
             for (int s = 0; s < 2; s++) {
-                bool kept = false;
-                for (size_t e = 0; e < share.size(); e++) {
-                    if (share[e].first == both[s]) {
-                        if (f < share[e].second) share[e].second = f;
-                        kept = true;
-                    }
-                }
-                if (!kept) share.push_back(std::make_pair(both[s], f));
+                btScalar& held = share.insert(std::make_pair(joined.root(both[s]), f)).first->second;
+                if (f < held) held = f;
             }
         }
     }
-    // A body held back holds back every body joined to it, directly or
-    // through others, by the same share: the vehicle moves as one, and its
-    // joints are not torn by one grid left behind (a fast plane's outer
-    // grid meeting a missile stopped metres short of the rest of it).
-    if (!share.empty() && !joined.up.empty()) {
-        std::unordered_map<const btCollisionObject*, btScalar> group;
-        for (size_t e = 0; e < share.size(); e++) {
-            const btCollisionObject* r = joined.root(share[e].first);
-            std::unordered_map<const btCollisionObject*, btScalar>::iterator it = group.find(r);
-            if (it == group.end() || share[e].second < it->second) group[r] = share[e].second;
-        }
-        for (int i = 0; i < m_nonStaticRigidBodies.size(); i++) {
-            btRigidBody* b = m_nonStaticRigidBodies[i];
-            if (b->isStaticOrKinematicObject()) continue;
-            std::unordered_map<const btCollisionObject*, btScalar>::const_iterator it = group.find(joined.root(b));
-            if (it == group.end()) continue;
-            bool kept = false;
-            for (size_t e = 0; e < share.size(); e++) {
-                if (share[e].first == b) {
-                    if (it->second < share[e].second) share[e].second = it->second;
-                    kept = true;
-                }
-            }
-            if (!kept) share.push_back(std::make_pair(b, it->second));
-        }
-    }
-    for (size_t e = 0; e < share.size(); e++) {
-        btRigidBody* b = share[e].first;
-        const btScalar f = share[e].second;
+    w->fast_pairs += pairs;
+    if (share.empty()) return;
+    for (int i = 0; i < m_nonStaticRigidBodies.size(); i++) {
+        btRigidBody* b = m_nonStaticRigidBodies[i];
+        if (b->isStaticOrKinematicObject()) continue;
+        const std::unordered_map<const btCollisionObject*, btScalar>::const_iterator it = share.find(joined.root(b));
+        if (it == share.end()) continue;
         w->fast_held.push_back(std::make_pair(b, std::make_pair(b->getLinearVelocity(), b->getAngularVelocity())));
-        b->setLinearVelocity(b->getLinearVelocity() * f);
-        b->setAngularVelocity(b->getAngularVelocity() * f);
+        b->setLinearVelocity(b->getLinearVelocity() * it->second);
+        b->setAngularVelocity(b->getAngularVelocity() * it->second);
         w->fast_count++;
     }
 }
 
+// Above this (squared) a speed is none: only a joint or a contact whose own
+// numbers went wild leaves such a one behind.
+static const btScalar WILD = 1e100;
+
 void SwDynamicsWorld::integrateTransforms(btScalar timeStep) {
+    // A place that is no number would take the body, and what touches it, out
+    // of the world for good: here it is stopped instead.
+    for (int i = 0; i < m_nonStaticRigidBodies.size(); i++) {
+        btRigidBody* b = m_nonStaticRigidBodies[i];
+        if (b->getLinearVelocity().length2() + b->getAngularVelocity().length2() < WILD) continue;
+        b->setLinearVelocity(btVector3(0, 0, 0));
+        b->setAngularVelocity(btVector3(0, 0, 0));
+        b->clearForces();
+    }
     const bool on = owner && owner->fast_threshold > 0;
     if (on) {
         CProfileSample zone("fast vehicles meet");
@@ -1074,6 +1146,9 @@ void swb_register_mesh_pairs(btCollisionDispatcher* dispatcher, btCollisionConfi
 btCollisionDispatcher* swb_new_dispatcher(btCollisionConfiguration* configuration);
 void swb_dispatcher_set_threads(btCollisionDispatcher* dispatcher, int threads);
 int swb_dispatcher_shared_pairs(btDispatcher* dispatcher);
+long long swb_dispatcher_children(btDispatcher* dispatcher);
+void swb_dispatcher_most_children(btDispatcher* dispatcher, int most);
+long long swb_dispatcher_children_looked_for(btDispatcher* dispatcher);
 void swb_dispatcher_new_step(btCollisionDispatcher* dispatcher);
 
 // compound.cpp: whether our compounds keep their children's poses.
@@ -1141,6 +1216,7 @@ SwWorld* swb_world_new(int rate) {
     w->substeps = 0;
     w->fast_threshold = 0;
     w->fast_count = 0;
+    w->fast_pairs = 0;
     gContactAddedCallback = contact_added;
     w->world->setInternalTickCallback(hard_contacts, w, false);
     return w;
@@ -1187,6 +1263,12 @@ void swb_world_stock_solver(SwWorld* w) { w->world->stock_solver = true; }
 // How many times the pieces of one pair were shared out (parallel.cpp).
 int swb_world_shared_pairs(SwWorld* w) { return swb_dispatcher_shared_pairs(w->world->getDispatcher()); }
 
+// How many pairs of two vehicles' pieces were collided in the last sub-step,
+// and how many are at most (parallel.cpp, thin_crowd).
+long long swb_world_children(SwWorld* w) { return swb_dispatcher_children(w->world->getDispatcher()); }
+void swb_world_most_children(SwWorld* w, int most) { swb_dispatcher_most_children(w->world->getDispatcher(), most); }
+long long swb_world_children_looked_for(SwWorld* w) { return swb_dispatcher_children_looked_for(w->world->getDispatcher()); }
+
 // How many threads collide the world's pairs and solve its islands in a
 // step (parallel.cpp, islands.cpp; 1, as made: one after the other, as
 // Bullet). The same results either way.
@@ -1208,6 +1290,9 @@ void swb_world_set_fast_contacts(SwWorld* w, double threshold) { w->fast_thresho
 
 // How many times a body was held back by it since the world was made.
 long long swb_world_fast_count(const SwWorld* w) { return w->fast_count; }
+
+// For the tests: how many pairs of bodies were looked at for it.
+long long swb_world_fast_pairs(const SwWorld* w) { return w->fast_pairs; }
 
 // One tick as the original makes it (sub_1404ED200): 1/60 s in fixed
 // sub-steps of 1/rate, both worked out in single precision first.
@@ -1297,8 +1382,9 @@ void swb_compound_free(SwShape* s) {
 static SwBody* add_body(SwWorld* w, btCollisionShape* shape, double mass, const double* inertia, const btTransform& pose, int group, int mask,
                         double friction, uint64_t user, int flags) {
     btVector3 local(0, 0, 0);
+    if (!number(mass)) mass = 1;
     if (mass > 0) {
-        if (inertia) {
+        if (inertia && numbers(inertia, 3)) {
             local = btVector3(inertia[0], inertia[1], inertia[2]);
         } else {
             shape->calculateLocalInertia(mass, local);
@@ -1503,6 +1589,7 @@ void swb_body_set_angular_factor_axes(SwBody* b, const double* f) { b->body->set
 // event_set_mass (sub_1400F8860, applied by sub_1400F2A30): the shape's
 // own inertia for the mass (calculateLocalInertia), then setMassProps.
 void swb_body_set_mass(SwBody* b, double mass) {
+    if (!number(mass)) return;
     btVector3 inertia(0, 0, 0);
     b->body->getCollisionShape()->calculateLocalInertia(mass, inertia);
     b->body->setMassProps(mass, inertia);
@@ -1514,7 +1601,9 @@ void swb_body_set_friction(SwBody* b, double friction) { b->body->setFriction(fr
 // event_set_transform for a body with mass (sub_1400F7460 -> sub_1400F1C00):
 // the world transform alone; neither the interpolation transform nor the
 // body's activation is touched.
-void swb_body_set_world_transform(SwBody* b, const double* pose) { b->body->setWorldTransform(pose_of(pose)); }
+void swb_body_set_world_transform(SwBody* b, const double* pose) {
+    if (numbers(pose, 7)) b->body->setWorldTransform(pose_of(pose));
+}
 
 // A drill rod's new length (sub_140449630 -> sub_1404016B0): the
 // cylinder's implicit half extents written as they are (the margin not
@@ -1535,6 +1624,20 @@ void swb_body_set_cylinder(SwWorld* w, SwBody* b, const double* half, double mas
 void swb_body_set_groups(SwWorld* w, SwBody* b, int group, int mask) {
     w->world->removeRigidBody(b->body);
     w->world->addRigidBody(b->body, group, mask);
+}
+
+// The pairs of all these bodies, about to be freed, in one go: Bullet looks
+// through every pair there is, twice, for each body it takes out, and a
+// thousand bodies in one place have half a million.
+void swb_world_forget_pairs(SwWorld* w, SwBody* const* bodies, int count) {
+    struct Theirs : public btOverlapCallback {
+        std::unordered_set<const btBroadphaseProxy*> gone;
+        virtual bool processOverlap(btBroadphasePair& pair) { return gone.count(pair.m_pProxy0) || gone.count(pair.m_pProxy1); }
+    } theirs;
+    for (int i = 0; i < count; i++) {
+        if (bodies[i]) theirs.gone.insert(bodies[i]->body->getBroadphaseHandle());
+    }
+    w->world->getBroadphase()->getOverlappingPairCache()->processAllOverlappingPairs(&theirs, w->world->getDispatcher());
 }
 
 void swb_body_free(SwWorld* w, SwBody* b) {
@@ -1574,9 +1677,18 @@ int swb_body_activation(const SwBody* b) { return b->body->getActivationState();
 
 void swb_body_activate(SwBody* b) { b->body->activate(true); }
 
-void swb_body_set_gravity(SwBody* b, const double* g) { b->body->setGravity(btVector3(g[0], g[1], g[2])); }
+// Whose the body is, for what is shared out among those who play (thin_crowd,
+// fast_meet): any number above 0.
+void swb_body_owner(SwBody* b, int owner) { b->body->setUserIndex2(owner); }
+int swb_body_owned_by(const SwBody* b) { return b->body->getUserIndex2(); }
 
-void swb_body_set_damping(SwBody* b, double linear, double angular) { b->body->setDamping(linear, angular); }
+void swb_body_set_gravity(SwBody* b, const double* g) {
+    if (numbers(g, 3)) b->body->setGravity(btVector3(g[0], g[1], g[2]));
+}
+
+void swb_body_set_damping(SwBody* b, double linear, double angular) {
+    if (number(linear) && number(angular)) b->body->setDamping(linear, angular);
+}
 
 // event_set_sleeping_thresholds (sub_1400F8090): the linear and angular
 // speeds under which a body may come to rest.
@@ -1586,11 +1698,13 @@ void swb_body_set_sleeping_thresholds(SwBody* b, double linear, double angular) 
 void swb_body_set_idle(SwBody* b, double seconds) { b->body->setDeactivationTime(seconds); }
 
 void swb_body_set_velocity(SwBody* b, const double* v, const double* w) {
+    if (!numbers(v, 3) || !numbers(w, 3)) return;
     b->body->setLinearVelocity(btVector3(v[0], v[1], v[2]));
     b->body->setAngularVelocity(btVector3(w[0], w[1], w[2]));
 }
 
 void swb_body_set_pose(SwBody* b, const double* pose) {
+    if (!numbers(pose, 7)) return;
     btTransform t = pose_of(pose);
     b->body->setWorldTransform(t);
     b->body->setInterpolationWorldTransform(t);
@@ -1600,6 +1714,7 @@ void swb_body_set_pose(SwBody* b, const double* pose) {
 // it (sub_1400F1C00): the world transform, then, for a body of no mass,
 // its box in the broadphase made again (updateSingleAabb, sub_140772D20).
 void swb_body_place_static(SwWorld* w, SwBody* b, const double* pose) {
+    if (!numbers(pose, 7)) return;
     b->body->setWorldTransform(pose_of(pose));
     w->world->updateSingleAabb(b->body);
 }
@@ -1607,6 +1722,7 @@ void swb_body_place_static(SwWorld* w, SwBody* b, const double* pose) {
 // Added to what acts on the body until the end of the next step (Bullet
 // clears its forces after the last sub-step of stepSimulation).
 void swb_body_force(SwBody* b, const double* force, const double* torque) {
+    if (!numbers(force, 3) || !numbers(torque, 3)) return;
     b->body->applyCentralForce(btVector3(force[0], force[1], force[2]));
     b->body->applyTorque(btVector3(torque[0], torque[1], torque[2]));
 }
@@ -1614,10 +1730,12 @@ void swb_body_force(SwBody* b, const double* force, const double* torque) {
 // A force at a point given from the centre of mass, in the world's
 // directions (btRigidBody::applyForce).
 void swb_body_force_at(SwBody* b, const double* force, const double* at) {
+    if (!numbers(force, 3) || !numbers(at, 3)) return;
     b->body->applyForce(btVector3(force[0], force[1], force[2]), btVector3(at[0], at[1], at[2]));
 }
 
 void swb_body_impulse(SwBody* b, const double* impulse, const double* at) {
+    if (!numbers(impulse, 3) || !numbers(at, 3)) return;
     b->body->applyImpulse(btVector3(impulse[0], impulse[1], impulse[2]), btVector3(at[0], at[1], at[2]));
 }
 
@@ -1760,7 +1878,7 @@ void swb_hinge_motor_state(const SwJoint* j, double* out) {
 }
 
 void swb_hinge_motor(SwJoint* j, int on, double target, double max_impulse) {
-    if (j->kind != 0) return;
+    if (j->kind != 0 || !number(target) || !number(max_impulse)) return;
     static_cast<btHingeConstraint*>(j->constraint)->enableAngularMotor(on != 0, target, max_impulse);
 }
 
@@ -1783,7 +1901,7 @@ double swb_hinge_angle(SwJoint* j) {
 }
 
 void swb_hinge_frames(SwJoint* j, const double* fa, const double* fb) {
-    if (j->kind != 0) return;
+    if (j->kind != 0 || !numbers(fa, 12) || !numbers(fb, 12)) return;
     static_cast<btHingeConstraint*>(j->constraint)->setFrames(frame_of(fa), frame_of(fb));
 }
 
@@ -1807,7 +1925,7 @@ void swb_slider_limits(SwJoint* j, double lin_low, double lin_high, double ang_l
 // sub_1400F2F90: on or off, the target speed, the force (Bullet bounds
 // the row's impulse by force / fps in each sub-step).
 void swb_slider_motor(SwJoint* j, int on, double target, double max_force) {
-    if (j->kind != 1) return;
+    if (j->kind != 1 || !number(target) || !number(max_force)) return;
     btSliderConstraint* s = static_cast<btSliderConstraint*>(j->constraint);
     s->setPoweredLinMotor(on != 0);
     s->setTargetLinMotorVelocity(target);
@@ -1817,7 +1935,7 @@ void swb_slider_motor(SwJoint* j, int on, double target, double max_force) {
 // sub_1400F2F90's angular twin sub_1400F2FE0: the powered angular motor
 // on, its force and target speed.
 void swb_slider_angular_motor(SwJoint* j, double target, double max_force) {
-    if (j->kind != 1) return;
+    if (j->kind != 1 || !number(target) || !number(max_force)) return;
     btSliderConstraint* s = static_cast<btSliderConstraint*>(j->constraint);
     s->setPoweredAngMotor(true);
     s->setTargetAngMotorVelocity(target);
@@ -1832,7 +1950,7 @@ double swb_slider_position(SwJoint* j) {
 }
 
 void swb_slider_frames(SwJoint* j, const double* fa, const double* fb) {
-    if (j->kind != 1) return;
+    if (j->kind != 1 || !numbers(fa, 12) || !numbers(fb, 12)) return;
     static_cast<btSliderConstraint*>(j->constraint)->setFrames(frame_of(fa), frame_of(fb));
 }
 
@@ -1852,14 +1970,14 @@ SwJoint* swb_point(SwWorld* w, SwBody* a, SwBody* b, const double* pa, const dou
 // entity+1512, a swimming character's crouched capsule):
 // btGeneric6DofSpring2Constraint::setFrames.
 void swb_fixed_frames(SwJoint* j, const double* fa, const double* fb) {
-    if (j->kind != 2) return;
+    if (j->kind != 2 || !numbers(fa, 12) || !numbers(fb, 12)) return;
     static_cast<btFixedConstraint*>(j->constraint)->setFrames(frame_of(fa), frame_of(fb));
 }
 
 // A ball socket's place on its first body (sub_140109DD0 of 1.15.33 on
 // entity+1504): btPoint2PointConstraint::setPivotA.
 void swb_point_pivot(SwJoint* j, const double* pa) {
-    if (j->kind != 3) return;
+    if (j->kind != 3 || !numbers(pa, 3)) return;
     static_cast<btPoint2PointConstraint*>(j->constraint)->setPivotA(btVector3(pa[0], pa[1], pa[2]));
 }
 
@@ -1951,6 +2069,7 @@ extern "C" {
 // normal (3), point (3) in `out`, the object's user value in `user`; 0 for
 // nothing.
 int swb_ray(SwWorld* w, const double* from, const double* to, const SwBody* const* skip, int count, int tag, double* out, uint64_t* user) {
+    if (!numbers(from, 3) || !numbers(to, 3)) return 0;
     const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
     Ray ray(a, b, skip, count, tag);
     sw_ray_test(w->world, w->broadphase, a, b, ray);
@@ -2068,6 +2187,7 @@ extern "C" {
 
 // As swb_ray, for a wheel (see WheelRay); `own` may be null.
 int swb_wheel_ray(SwWorld* w, const double* from, const double* to, int ball, const SwBody* own, double* out, uint64_t* user) {
+    if (!numbers(from, 3) || !numbers(to, 3)) return 0;
     const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
     WheelRay ray(a, b, ball, own ? own->body : 0);
     sw_ray_test(w->world, w->broadphase, a, b, ray);
@@ -2087,6 +2207,7 @@ int swb_wheel_ray(SwWorld* w, const double* from, const double* to, int ball, co
 // body's world transform and nothing else - its velocities, its
 // interpolation transform and its sleep stay as they are.
 void swb_body_move(SwBody* b, const double* position) {
+    if (!numbers(position, 3)) return;
     btTransform t = b->body->getWorldTransform();
     t.setOrigin(btVector3(position[0], position[1], position[2]));
     b->body->setWorldTransform(t);
@@ -2155,7 +2276,9 @@ void swb_ghost_free(SwWorld* w, SwGhost* g) {
 }
 
 // event_set_transform_ghost (sub_1400F20B0): the world transform alone.
-void swb_ghost_set_pose(SwGhost* g, const double* pose) { g->ghost->setWorldTransform(pose_of(pose)); }
+void swb_ghost_set_pose(SwGhost* g, const double* pose) {
+    if (numbers(pose, 7)) g->ghost->setWorldTransform(pose_of(pose));
+}
 
 // event_set_object_ghost_ignore_collisions (sub_1400F2E70): on the ghost's
 // side only.
@@ -2286,6 +2409,7 @@ extern "C" {
 
 // 0x140105980: swb_ray_all by the game's own callback.
 int swb_ray_solid(SwWorld* w, const double* from, const double* to, int group, int mask, SwRayHit* out, int capacity) {
+    if (!numbers(from, 3) || !numbers(to, 3)) return 0;
     const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
     if ((b - a).length2() <= 0) return 0;
     SolidRay ray(a, b, group, mask);
@@ -2298,6 +2422,7 @@ int swb_ray_solid(SwWorld* w, const double* from, const double* to, int group, i
 // sub_1400F4BF0: every hit of the segment, written up to `capacity`, the
 // count returned (unsorted: the caller sorts them by distance).
 int swb_ray_all(SwWorld* w, const double* from, const double* to, int group, int mask, SwRayHit* out, int capacity) {
+    if (!numbers(from, 3) || !numbers(to, 3)) return 0;
     const btVector3 a(from[0], from[1], from[2]), b(to[0], to[1], to[2]);
     if ((b - a).length2() <= 0) return 0;
     AllRay ray(a, b, group, mask);
@@ -2313,6 +2438,7 @@ int swb_ray_all(SwWorld* w, const double* from, const double* to, int group, int
 // what its broadphase pairs met (its box against theirs), in their order,
 // written up to `capacity`, the count returned.
 int swb_sphere_overlaps(SwWorld* w, const double* centre, double radius, int group, int mask, uint64_t* out, int capacity) {
+    if (!numbers(centre, 3) || !number(radius)) return 0;
     static btGhostPairCallback callback;
     w->world->getBroadphase()->getOverlappingPairCache()->setInternalGhostPairCallback(&callback);
     btSphereShape shape(radius);
@@ -2412,7 +2538,7 @@ int swb_rope_anchor_impulse(const SwRope* r, int i, double* out) {
 // The game's rest length (sub_1407DDF30, event apply sub_1400F2AB0):
 // every link `length / links` long, its square beside it.
 void swb_rope_rest_length(SwRope* r, double length) {
-    if (!r) return;
+    if (!r || !number(length)) return;
     const int links = (int)r->links.size();
     for (int i = 0; i < links; ++i) {
         r->links[i].rl = length / (double)links;
@@ -2429,7 +2555,7 @@ void swb_rope_damping(SwRope* r, double damping) {
 // btSoftBody::addForce(force, node) (sub_1407D69D0): only on a node of
 // mass; used up by the next step.
 void swb_rope_force(SwRope* r, int node, const double* f) {
-    if (!r || node < 0 || node >= (int)r->nodes.size()) return;
+    if (!r || node < 0 || node >= (int)r->nodes.size() || !numbers(f, 3)) return;
     SwRopeNode& n = r->nodes[node];
     if (n.im > 0) n.f += btVector3(f[0], f[1], f[2]);
 }
@@ -2437,8 +2563,33 @@ void swb_rope_force(SwRope* r, int node, const double* f) {
 // The game's event_set_object_rope_node_velocity (sub_1401095E0 of
 // v1.15.33): how fast a node goes.
 void swb_rope_velocity(SwRope* r, int node, const double* v) {
-    if (!r || node < 0 || node >= (int)r->nodes.size()) return;
+    if (!r || node < 0 || node >= (int)r->nodes.size() || !numbers(v, 3)) return;
     r->nodes[node].v = btVector3(v[0], v[1], v[2]);
+}
+
+// Where the nodes are and how fast they go, 6 doubles each, written up to
+// `capacity` nodes; the count returned.
+int swb_rope_motion(const SwRope* r, double* out, int capacity) {
+    if (!r) return 0;
+    const int n = (int)r->nodes.size();
+    for (int i = 0; i < n && i < capacity; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            out[6 * i + k] = r->nodes[i].x[k];
+            out[6 * i + 3 + k] = r->nodes[i].v[k];
+        }
+    }
+    return n;
+}
+
+// A node put where a state file has it, going as it did (sub_14019DBA0's
+// `node_i_x`, `node_i_v`; its `node_i_q` is the place again by the next
+// predictMotion).
+void swb_rope_place(SwRope* r, int node, const double* motion) {
+    if (!r || node < 0 || node >= (int)r->nodes.size()) return;
+    SwRopeNode& n = r->nodes[node];
+    n.x = btVector3(motion[0], motion[1], motion[2]);
+    n.q = n.x;
+    n.v = btVector3(motion[3], motion[4], motion[5]);
 }
 
 // The nodes' positions, 3 doubles each, written up to `capacity` nodes;

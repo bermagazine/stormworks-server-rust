@@ -122,6 +122,21 @@ pub fn write_state(s: &ParachuteState, deploy: bool, state: &mut [u8]) {
     }
 }
 
+/// The other way about; whether its deploy input is on.
+pub fn read_state(s: &mut ParachuteState, state: &[u8]) -> Option<bool> {
+    use crate::state::{f32_at, f64_at};
+    if state.len() != 55 {
+        return None;
+    }
+    s.is_open = state[9] != 0;
+    s.is_used = state[10] != 0;
+    s.parachute_factor = f32_at(state, 11);
+    s.resistance_dir = [0, 1, 2].map(|k| f32_at(state, 15 + 4 * k));
+    s.stall_tick_counter = crate::state::u32_at(state, 27);
+    s.trail_position = [0, 1, 2].map(|k| f64_at(state, 31 + 8 * k));
+    Some(state[8] != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

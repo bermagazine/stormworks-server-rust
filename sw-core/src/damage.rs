@@ -479,6 +479,11 @@ impl Damage {
         self.bodies.iter().any(|b| !b.breaches.is_empty())
     }
 
+    /// No holes in any body, as a vehicle has none that is loaded again.
+    pub fn close_breaches(&mut self) {
+        self.bodies.iter_mut().for_each(|b| b.breaches.clear());
+    }
+
     /// The box about a body's voxels in its grid (metres), a voxel's cell
     /// being its centre +-0.125 m (`body+800..+840` of v1.15.33, there less
     /// the centre of mass); `None` for a body without voxels.
@@ -504,6 +509,16 @@ impl Damage {
             if (component as usize) < b.damage.len() {
                 self.changed |= b.store(component as usize, value).1;
             }
+        }
+    }
+
+    /// A component's damage as a vehicle's state has it, which is read
+    /// past its setter: the flags stay (what a class keeps of them has a
+    /// field of its own in the state).
+    pub(crate) fn restore(&mut self, body: u32, component: u32, value: u32) {
+        if let Some(damage) = self.bodies.get_mut(body as usize).and_then(|b| b.damage.get_mut(component as usize)) {
+            self.changed |= *damage != value;
+            *damage = value;
         }
     }
 

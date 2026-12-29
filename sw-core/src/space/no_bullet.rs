@@ -36,6 +36,7 @@ impl Space {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bullet_piece(&mut self, handle: RigidBodyHandle, children: &[(Pose, SharedShape)], cores: &[([f64; 3], f64)], mass: f64, inertia: [f64; 3], fixed: bool, made: Option<Made>) {}
     pub(super) fn bullet_part(&mut self, handle: RigidBodyHandle, part: &Part) {}
+    pub(super) fn bullet_forget_pairs(&mut self, bodies: &[BodyId]) {}
     pub(super) fn bullet_remove(&mut self, handle: RigidBodyHandle) {}
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bullet_add_rope(&mut self, id: u32, ends: [BodyId; 2], anchors: [[f64; 3]; 2], line: [[f64; 3]; 2], res: u32, mass: f64, length: f64) {}
@@ -73,6 +74,10 @@ impl Space {
         Vec::new()
     }
     pub(super) fn bullet_tree_bodies(&self) -> usize {
+        0
+    }
+    pub(super) fn bullet_owner(&mut self, _: BodyId, _: u32) {}
+    pub(super) fn bullet_owned_by(&self, _: BodyId) -> u32 {
         0
     }
     pub(super) fn bullet_wide_bounds(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {

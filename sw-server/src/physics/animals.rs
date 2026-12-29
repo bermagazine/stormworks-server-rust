@@ -237,7 +237,7 @@ impl Physics {
     pub(crate) fn tie_animal_to_vehicle(&mut self, id: u32, vehicle: &crate::vehicle::Vehicle) {
         let Some(at) = self.animals.place(id) else { return };
         let (body, scale) = (self.animals[at].body, f64::from(self.animals[at].animal.scale));
-        let Some(b) = self.bodies.iter().find(|b| b.vehicle == vehicle.id) else { return };
+        let Some(b) = self.places.of(vehicle.id).map(|at| &self.bodies[at]) else { return };
         let masses = &vehicle.definition.body_masses;
         let Some(heaviest) = (0..masses.len()).reduce(|best, k| if masses[k] > masses[best] { k } else { best }) else { return };
         let Some(piece) = b.piece_of.get(heaviest).and_then(|p| b.pieces.get(*p)).map(|p| p.id) else { return };

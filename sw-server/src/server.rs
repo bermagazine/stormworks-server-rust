@@ -4,7 +4,7 @@ use sw_net::{DisconnectReason, Event, Host, Link};
 
 use crate::config::ServerConfig;
 use crate::handshake::TicketVerifier;
-use crate::log::{Entry, Level};
+use crate::log::{Entry, Level, Lines};
 use crate::record::Recorder;
 use crate::replay::Replay;
 use crate::session::{Outgoing, Sessions};
@@ -20,7 +20,7 @@ pub struct Server<L: Link, V: TicketVerifier> {
     verifier: V,
     host: Host,
     sessions: Sessions,
-    log: Vec<Entry>,
+    log: Lines,
     /// Where the packets clients send are written, if anywhere.
     recorder: Option<Recorder>,
     last_tick_ms: Option<u64>,
@@ -70,7 +70,7 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
             verifier,
             host: Host::default(),
             sessions,
-            log: Vec::new(),
+            log: Lines::default(),
             recorder: None,
             last_tick_ms: None,
             tick: 0,
@@ -119,6 +119,12 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
 
     pub fn sessions(&self) -> &Sessions {
         &self.sessions
+    }
+
+    /// For tests.
+    #[cfg(test)]
+    pub(crate) fn sessions_mut(&mut self) -> &mut Sessions {
+        &mut self.sessions
     }
 
     pub fn link(&self) -> &L {
@@ -203,7 +209,7 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
 
     /// What of the world is worth keeping between runs; see
     /// [`Sessions::world_to_keep`].
-    pub fn world_to_keep(&self, config_menu: Option<&[u8]>, leave_out: &[u32]) -> Option<crate::save::WorldSave> {
+    pub fn world_to_keep(&mut self, config_menu: Option<&[u8]>, leave_out: &[u32]) -> Option<crate::save::WorldSave> {
         self.sessions.world_to_keep(config_menu, leave_out)
     }
 
@@ -227,6 +233,11 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
     /// Whether the time of day stands, as a save had it. After `set_game`.
     pub fn set_time_stands(&mut self, stands: bool) {
         self.sessions.set_time_stands(stands);
+    }
+
+    /// [`Sessions::set_weather_clock`].
+    pub fn set_weather_clock(&mut self, elapsed: u32) {
+        self.sessions.set_weather_clock(elapsed);
     }
 
     /// The save asked for since the last call; see
@@ -293,7 +304,7 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
 
     /// Takes the log entries collected since the last call, oldest first.
     pub fn take_log(&mut self) -> Vec<Entry> {
-        std::mem::take(&mut self.log)
+        self.log.take()
     }
 
     /// Players that completed the handshake.
@@ -335,15 +346,21 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
         self.last_tick_ms = Some(now_ms);
 
         self.host.poll(&mut self.link, now_ms);
+        self.log.at(now_ms);
         self.sessions.begin_tick(now_ms, delta_ms.min(100) as u32);
+        let out = self.sessions.handle_waiting(&self.config, &self.verifier);
+        self.log.extend(self.sessions.take_log());
+        self.deliver(out);
         while let Some(event) = self.host.next_event() {
             match event {
                 Event::Ping { peer_id, ping_ms } => self.sessions.set_ping(peer_id, ping_ms),
                 Event::Connected { peer_id, account } => {
+                    self.log.speaks(account);
                     self.log.push(Entry::new(
                         Level::Info,
                         format!("peer {peer_id}: connection opened by account {account}"),
                     ));
+                    self.log.silent();
                     self.sessions.connection_opened(peer_id, account);
                 }
                 Event::Data { peer_id, data } => {
@@ -354,13 +371,16 @@ impl<L: Link, V: TicketVerifier> Server<L, V> {
                     self.deliver(out);
                 }
                 Event::Disconnected { peer_id, reason } => {
+                    let account = self.sessions.account_of(peer_id);
                     let was_player = self.sessions.connection_closed(peer_id, &self.verifier, reason);
                     self.log.extend(self.sessions.take_log());
                     if !was_player {
                         // Server-initiated closes follow something already
                         // logged (a refusal, a player leaving, a kick).
                         let level = if reason == DisconnectReason::Kicked { Level::Debug } else { Level::Info };
+                        account.into_iter().for_each(|account| self.log.speaks(account));
                         self.log.push(Entry::new(level, format!("peer {peer_id}: connection closed ({reason})")));
+                        self.log.silent();
                     }
                 }
             }

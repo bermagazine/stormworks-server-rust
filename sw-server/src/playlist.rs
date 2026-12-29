@@ -236,7 +236,8 @@ pub fn random_free_cell(tiles: &HashSet<(i32, i32)>, from: [f64; 3], min: f32, m
     if cells.is_empty() {
         return None;
     }
-    let pick = (rand() as u16) % (cells.len() as u16);
+    // All 65,536 cells free would be a division by 0.
+    let pick = (rand() as u16) % (cells.len() as u16).max(1);
     Some(cells[usize::from(pick)])
 }
 

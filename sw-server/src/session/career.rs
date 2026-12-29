@@ -412,6 +412,8 @@ pub(super) mod tests {
         let mut transform = HERE;
         transform[13] = 120.0;
         assert_eq!(s.restore_rods(&[crate::save::SavedRod { transform, segments: 2 }]), 1);
+        s.stream_now();
+        tick(&mut s, &cfg, 2, 43, &[]);
         let id = s.loose.last().unwrap().id as u32;
         let rods = |s: &Sessions| s.physics.as_ref().unwrap().rods().len();
         assert_eq!(rods(&s), 1);

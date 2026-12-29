@@ -112,6 +112,31 @@ mod tests {
         assert_eq!(s.clock_rate(), 400);
     }
 
+    /// The second value of message 9 is the weather's clock (`game+839988`,
+    /// `sub_1406EC5A0`; a client puts it into its own, `sub_1406F8030` case
+    /// 9), which a slept night puts ahead of the network's tick.
+    #[test]
+    fn a_newcomer_is_given_the_clock_the_night_ran_ahead() {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_game(None, false, 30);
+        for peer in [1, 2] {
+            tick(&mut s, &cfg, peer, 41 + u64::from(peer), &[other(peer, 51, vec![1])]);
+        }
+        for _ in 0..3 {
+            tick(&mut s, &cfg, 1, 42, &[]);
+        }
+        tick(&mut s, &cfg, 3, 44, &[Message::Handshake(good_handshake())]);
+        let out = tick(&mut s, &cfg, 3, 44, &[Message::SetLoaded]);
+        let told = out.iter().filter(|o| o.peer_id == 3).flat_map(|o| &o.messages).find_map(|m| match m {
+            Message::SetNetworkTick { tick, dword_14 } => Some((*tick, *dword_14)),
+            _ => None,
+        });
+        let (network, clock) = told.expect("a set_network_tick");
+        let ahead = s.clock_elapsed() - s.network_tick;
+        assert!(ahead > 1000);
+        assert_eq!(clock, network + ahead - 1, "the newcomer's clock is {ahead} ticks behind everybody's");
+    }
+
     /// The addons' `onTick` is given the clock's rate, and the vehicles'
     /// parts charge by it.
     #[test]

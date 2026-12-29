@@ -95,7 +95,7 @@ fn vec3d(body: &[u8], at: usize) -> Option<[f64; 3]> {
 
 fn vec3f(body: &[u8], at: usize) -> Option<[f32; 3]> {
     let b = body.get(at..at + 12)?;
-    Some(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("4 bytes")))).filter(|v: &[f32; 3]| v.iter().all(|v| v.is_finite()))
+    Some(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("4 bytes")))).filter(|v: &[f32; 3]| crate::physics::throwable(*v))
 }
 
 fn u32_at(body: &[u8], at: usize) -> Option<u32> {
@@ -143,6 +143,10 @@ impl Sessions {
     /// 57), smoke `@62`, parachute `@63`, infrared `@64`; state 2.
     pub(super) fn launch_flare(&mut self, body: &[u8]) {
         let (Some(at), Some(velocity), Some(colour), Some(flags)) = (vec3d(body, 0), vec3f(body, 24), u32_at(body, 40), body.get(44..50)) else { return };
+        // What everybody is told of its launcher.
+        if !u32_at(body, 36).is_some_and(|muzzle| f32::from_bits(muzzle).is_finite()) {
+            return;
+        }
         self.keep_fewer(&[FLARE, FLARE_LAUNCHED, FLARE_LAUNCHED_SMOKE, CHAFF]);
         let kind = match (flags[0] != 0, flags[5] != 0, flags[1] != 0) {
             (false, _, _) => FLARE,
@@ -228,6 +232,9 @@ impl Sessions {
         } else {
             local
         };
+        if !crate::physics::placeable_as(&transform) {
+            return;
+        }
         let peer = self.peers[index].peer_id;
         let Some(world) = self.world.as_mut() else { return };
         let item = Item { item: BOMB_ITEM, uses: 1, color: [0xFF; 4], ..Item::EMPTY };

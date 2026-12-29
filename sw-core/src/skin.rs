@@ -160,7 +160,7 @@ impl std::fmt::Debug for Skin {
 pub fn depths(largest: f64) -> (u32, u32) {
     let (mut least, mut most) = (7u32, 10u32);
     let mut side = largest;
-    while side > 8.0 {
+    while side > 8.0 && (least > 2 || most > 4) {
         side *= 0.5;
         if least > 2 {
             least -= 1;
@@ -345,7 +345,7 @@ impl Skin {
             let middle = c.map(|v| v as f32 * VOXEL);
             let cut = if sloped { cuts.get(c).copied() } else { None };
             for (way, step) in WAYS.iter().enumerate() {
-                let beyond = [c[0] + step[0], c[1] + step[1], c[2] + step[2]];
+                let beyond = crate::blueprint::next_cell(*c, *step);
                 if set.contains(&beyond) || !outside.as_ref().map_or(true, |o| o.reaches(beyond)) {
                     continue;
                 }
@@ -816,6 +816,13 @@ impl<S: Sea> Walk<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body thrown about until its box has no end does not hold up the
+    /// tick.
+    #[test]
+    fn the_walk_of_a_box_without_end_has_its_depths() {
+        assert_eq!([8.0, 9.0, 17.0, 300.0, 1e30, f64::INFINITY, f64::NAN].map(depths), [(7, 10), (6, 9), (5, 8), (2, 4), (2, 4), (2, 4), (7, 10)]);
+    }
 
     /// The original takes a declared face to be twice as far from the
     /// middle of its cell as it is (`crate::state::face_middle`): a thin

@@ -327,8 +327,8 @@ pub struct Fluids {
     /// Whether it has nozzles or fluid cannons.
     nozzles: bool,
     fitted: bool,
-    /// First-spawn air and fuel are initialized exactly once, whether the
-    /// tile warehouse is applied before or during the first physics add.
+    /// The tile's warehouse has given what the coming load would fill in,
+    /// which passes over its own fill once.
     air_initialized: bool,
 }
 
@@ -551,10 +551,7 @@ fn islands(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>]) ->
     let mut joined = HashMap::default();
     for (b, body) in plan.bodies.iter().enumerate() {
         let kinds = &kinds[b];
-        let turned = |c: usize, d: [i32; 3]| {
-            let (to, from) = (body.components[c].place(d), body.components[c].position);
-            [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
-        };
+        let turned = |c: usize, d: [i32; 3]| body.components[c].turn(d);
         let mut cells: HashMap<[i32; 3], u32> = HashMap::default();
         for (index, (component, kind)) in body.components.iter().zip(kinds).enumerate() {
             let Some(kind) = kind else { continue };
@@ -610,8 +607,8 @@ fn islands(plan: &Blueprint, kinds: &[Vec<Option<Arc<ComponentDefinition>>>]) ->
             pipes.clear();
             search.push_back((ports[first].0, ports[first].1));
             while let Some((from, towards)) = search.pop_front() {
-                let cell = [from[0] + towards[0], from[1] + towards[1], from[2] + towards[2]];
-                let against = towards.map(|v| -v);
+                let cell = crate::blueprint::next_cell(from, towards);
+                let against = towards.map(i32::wrapping_neg);
                 let Some(&index) = cells.get(&cell) else { continue };
                 let Some(kind) = &kinds[index as usize] else { continue };
                 if kind.class == PIPE {
@@ -905,10 +902,7 @@ impl Fluids {
                     }
                 };
                 fluids.index.insert((b as u32, c as u32), fluids.parts.len() as u32);
-                let facing = {
-                    let (to, from) = (component.place([1, 0, 0]), component.position);
-                    [(to[0] - from[0]) as f32, (to[1] - from[1]) as f32, (to[2] - from[2]) as f32]
-                };
+                let facing = component.turn([1, 0, 0]).map(|v| v as f32);
                 fluids.parts.push(Part {
                     body: b as u32,
                     component: c as u32,
@@ -1140,11 +1134,15 @@ impl Fluids {
     /// component takes only what remains; without it, the caller has the
     /// original's unlimited-fuel path. A later body tick separates air into
     /// N2/O2/CO2. Returns whether any fill exceeded the stock.
+    ///
+    /// Every load that is a first spawn does it, onto what the state file
+    /// had (0x140538AF0: `S+69` alone is asked): a vehicle that only
+    /// batches load, whose `V+212` stays, is fuelled again each time.
     pub fn initialize_air(&mut self, mut block: Option<&mut [u8]>, mut stock: Option<&mut [f32; 2]>) -> bool {
-        if self.air_initialized {
+        if std::mem::take(&mut self.air_initialized) {
             return false;
         }
-        self.air_initialized = true;
+        self.air_initialized = stock.is_some();
         let mut unlimited = [f32::INFINITY; 2];
         let stock: &mut [f32; 2] = match stock.as_deref_mut() {
             Some(stock) => stock,
@@ -1417,6 +1415,77 @@ impl Fluids {
         let (Some(slot), Some(field)) = (slot, state.get_mut(at..at.saturating_add(12))) else { return };
         field[4..8].copy_from_slice(&slot.request.to_le_bytes());
         field[8..12].copy_from_slice(&slot.granted.to_le_bytes());
+    }
+
+    /// The other way about.
+    pub(crate) fn read_slot_state(state: &[u8], at: usize, slot: Option<&mut Slot>) {
+        let (Some(slot), Some(field)) = (slot, state.get(at..at.saturating_add(12))) else { return };
+        slot.request = crate::state::f32_at(field, 4);
+        slot.granted = crate::state::f32_at(field, 8);
+    }
+
+    /// Takes everything [`Fluids::write`] writes from a block of the same
+    /// layout.
+    pub fn read(&mut self, block: &[u8]) {
+        let get = |at: usize, v: &mut Volume| {
+            if let Some(record) = block.get(at..at.saturating_add(64)) {
+                v.read(record);
+            }
+        };
+        let on = |at: usize| block.get(at).map(|b| *b != 0);
+        for part in &mut self.parts {
+            match &mut part.kind {
+                Kind::Tank { v, .. } | Kind::Radiator { v, .. } | Kind::CatalyticConverter { v } | Kind::Desalinator { v } => get(part.state, v),
+                Kind::HeatExchanger { primary, secondary, .. }
+                | Kind::SlurryFilter { primary, secondary }
+                | Kind::CentrifugalSeparator { primary, secondary, .. }
+                | Kind::CryoCooler { primary, secondary, .. }
+                | Kind::Electrolyser { v: primary, secondary, .. } => {
+                    get(part.state, primary);
+                    get(part.secondary_state, secondary);
+                }
+                Kind::FuelCell { primary, secondary, tertiary, .. } => {
+                    get(part.state, primary);
+                    get(part.secondary_state, secondary);
+                    get(part.tertiary_state, tertiary);
+                }
+                _ => {}
+            }
+            if let (Kind::Valve { kind: 21, pressed, .. } | Kind::ManualPump { pressed, .. }, Some(set)) = (&mut part.kind, on(part.interactive)) {
+                *pressed = set;
+            }
+            if let (
+                Kind::Valve { activate: is, .. }
+                | Kind::Port { activate: is, .. }
+                | Kind::Radiator { fan: is, .. }
+                | Kind::Pump { on: is, .. }
+                | Kind::Electrolyser { activate: is, .. }
+                | Kind::CryoCooler { activate: is, .. },
+                Some(set),
+            ) = (&mut part.kind, on(part.activate))
+            {
+                *is = set;
+            }
+            if let Some(field) = block.get(part.rotation..part.rotation.saturating_add(4)) {
+                let first = crate::state::f32_at(field, 0);
+                match &mut part.kind {
+                    Kind::Valve { kind: 5, wanted, .. } => *wanted = first,
+                    Kind::WaterJet { deflectors, .. } | Kind::Nozzle { rotation: deflectors, .. } => {
+                        *deflectors = [first, crate::state::f32_at(block, part.rotation + 4)];
+                    }
+                    _ => {}
+                }
+            }
+            for (slot, at) in part.fluid_slots.iter().take(2).zip(part.slot_state) {
+                Self::read_slot_state(block, at, self.slots.get_mut(*slot as usize));
+            }
+        }
+        for c in &mut self.compartments {
+            get(c.state, &mut c.v);
+        }
+        for (v, &at) in self.islands.iter_mut().zip(&self.island_state) {
+            get(at, v);
+        }
     }
 
     /// Manual valves toggle; the manual pump holds its pressed state.

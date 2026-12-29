@@ -27,6 +27,7 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "lvm.h"
+#include "swwatch.h"
 
 
 /* Maximum number of registers in a Lua function (must fit in 8 bits) */
@@ -89,6 +90,7 @@ void luaK_nil (FuncState *fs, int from, int n) {
 */
 static int getjump (FuncState *fs, int pc) {
   int offset = GETARG_sBx(fs->f->code[pc]);
+  sw_parsed(fs->ls, 1);
   if (offset == NO_JUMP)  /* point to itself represents end of list */
     return NO_JUMP;  /* end of list */
   else

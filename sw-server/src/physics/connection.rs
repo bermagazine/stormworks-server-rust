@@ -58,8 +58,11 @@ use sw_core::logic::connector::{self, Bond};
 use sw_core::space::{BodyId, BondSpec, JointId, Space, Wake};
 use sw_proto::Event;
 
-use super::{Body, Physics};
+use super::{Body, Physics, Places};
 use crate::vehicle::{rotate, Vehicle};
+
+/// How many reactor parts that meet one the clients are told of in a tick.
+const MEETINGS: usize = 16;
 
 /// The side of the cells free ends are sorted into, in metres: no less
 /// than the farthest a magnet pulls (1 m) or a connector locks (0.5 m).
@@ -92,6 +95,9 @@ pub(super) struct Connections {
     /// The vehicles that have reactor parts (class 54), in the order they
     /// came: the original's list of them (`MGR+88`) in the scan's order.
     reactors: Vec<u32>,
+    /// How many pairs of their free ends were looked at.
+    #[cfg(test)]
+    looked: usize,
     /// Reactor parts that hold each other.
     grips: Vec<Grip>,
     /// Reactor parts whose partner went with its vehicle: they let go of
@@ -596,7 +602,7 @@ fn placed(space: &Space, body: &Body, grid_body: u32) -> Option<(BodyId, usize, 
 /// `create_constraint_slider`, collisions on), event 48 (gripper, head).
 /// Event 48 goes out for each track of a passing chain within 10 m of the
 /// gripper (each axis), as the original's tree finds them.
-fn lock_grippers(space: &mut Space, bodies: &[Body], connections: &mut Connections, vehicles: &mut [Vehicle], told: &mut Vec<Event>) {
+fn lock_grippers(space: &mut Space, bodies: &[Body], places: &Places, connections: &mut Connections, vehicles: &mut [Vehicle], told: &mut Vec<Event>) {
     struct Head {
         vehicle: u32,
         connector: u32,
@@ -615,7 +621,7 @@ fn lock_grippers(space: &mut Space, bodies: &[Body], connections: &mut Connectio
     let mut heads = Vec::new();
     for fleet in &connections.fleets {
         let Some(logic) = logic_of(vehicles, fleet.vehicle) else { continue };
-        let Some(at) = bodies.iter().position(|b| b.vehicle == fleet.vehicle) else { continue };
+        let Some(at) = places.of(fleet.vehicle) else { continue };
         for (index, c) in logic.connectors().iter().enumerate() {
             let Some(chain) = c.chain else { continue };
             let Some((id, _, centre, frame)) = placed(space, &bodies[at], c.body) else { continue };
@@ -877,7 +883,7 @@ impl Physics {
         if self.connections.fleets.is_empty() {
             return told;
         }
-        let Physics { space, bodies, connections, .. } = self;
+        let Physics { space, bodies, places, connections, .. } = self;
         connections.launched.clear();
         // Pass 1: an end that no longer attracts lets go.
         let mut i = 0;
@@ -955,7 +961,7 @@ impl Physics {
         free.clear();
         for fleet in &mut connections.fleets {
             let Some(logic) = logic_of(vehicles, fleet.vehicle) else { continue };
-            let Some(at) = bodies.iter().position(|b| b.vehicle == fleet.vehicle) else { continue };
+            let Some(at) = places.of(fleet.vehicle) else { continue };
             let body: &Body = &bodies[at];
             for (index, c) in logic.connectors().iter().enumerate() {
                 let searching = c.searching();
@@ -1002,7 +1008,7 @@ impl Physics {
         }
         // The free grippers look for tracks.
         if free.iter().any(|f| f.kind == connector::types::GRIPPER) {
-            lock_grippers(space, bodies, connections, vehicles, &mut told);
+            lock_grippers(space, bodies, places, connections, vehicles, &mut told);
         }
         let free = &mut connections.free;
         if free.len() < 2 {
@@ -1016,11 +1022,12 @@ impl Physics {
                 continue;
             }
             'near: for d in 0..27i64 {
-                let cell = [free[i].cell[0] + d % 3 - 1, free[i].cell[1] + d / 3 % 3 - 1, free[i].cell[2] + d / 9 - 1];
+                let cell = [d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1];
+                let cell: [i64; 3] = std::array::from_fn(|k| free[i].cell[k].saturating_add(cell[k]));
                 let start = free.partition_point(|f| f.cell < cell);
                 let end = start + free[start..].partition_point(|f| f.cell == cell);
                 for j in start..end {
-                    let (a, b) = (free[i], free[j]);
+                    let (a, b) = (&free[i], &free[j]);
                     // A pair of two that move is looked at once.
                     if j == i || b.taken || (b.active && j < i) {
                         continue;
@@ -1028,6 +1035,7 @@ impl Physics {
                     if !connector::mates(a.kind, b.kind) || (a.vehicle == b.vehicle && a.body == b.body) {
                         continue;
                     }
+                    let (a, b) = (*a, *b);
                     // The pulls (step C): the scan records each pair as a
                     // target of both ends each time it visits either, so
                     // twice for each.
@@ -1197,7 +1205,7 @@ impl Physics {
         if self.connections.reactors.is_empty() {
             return told;
         }
-        let Physics { space, bodies, connections, .. } = self;
+        let Physics { space, bodies, places, connections, .. } = self;
         struct FreeEnd {
             vehicle: u32,
             part: u32,
@@ -1211,12 +1219,17 @@ impl Physics {
         }
         let mut free: Vec<FreeEnd> = Vec::new();
         let reactors = connections.reactors.clone();
+        let slots: HashMap<u32, usize> = vehicles.iter().enumerate().map(|(slot, v)| (v.id, slot)).collect();
+        fn part_of<'a>(vehicles: &'a [Vehicle], slots: &HashMap<u32, usize>, vehicle: u32, part: u32) -> Option<&'a sw_core::nuclear::Part> {
+            let logic = vehicles[*slots.get(&vehicle)?].logic.as_ref()?;
+            logic.nuclear().parts.get(part as usize)
+        }
         // Pass 1.
         for vehicle in reactors {
-            let Some(at) = bodies.iter().position(|b| b.vehicle == vehicle) else { continue };
-            let count = logic_of(vehicles, vehicle).map_or(0, |l| l.nuclear().parts.len());
+            let Some(at) = places.of(vehicle) else { continue };
+            let count = slots.get(&vehicle).and_then(|slot| vehicles[*slot].logic.as_ref()).map_or(0, |l| l.nuclear().parts.len());
             for part in 0..count as u32 {
-                let Some(p) = logic_of(vehicles, vehicle).and_then(|l| l.nuclear().parts.get(part as usize)).filter(|p| !p.guest) else { continue };
+                let Some(p) = part_of(vehicles, &slots, vehicle, part).filter(|p| !p.guest) else { continue };
                 let Some(m) = p.mount else { continue };
                 if p.grip && p.core == sw_core::nuclear::NONE {
                     let body: &Body = &bodies[at];
@@ -1239,15 +1252,34 @@ impl Physics {
                 }
             }
         }
-        // Pass 2.
-        let holds = |vehicles: &[Vehicle], e: &FreeEnd| logic_of(vehicles, e.vehicle).and_then(|l| l.nuclear().parts.get(e.part as usize)).map_or(true, |p| p.core != sw_core::nuclear::NONE);
+        // Pass 2: of each end those in the cells around its own, wider than
+        // two that lock are apart, in their order.
+        let holds = |vehicles: &[Vehicle], e: &FreeEnd| part_of(vehicles, &slots, e.vehicle, e.part).map_or(true, |p| p.core != sw_core::nuclear::NONE);
+        let cell = |e: &FreeEnd| e.point.map(|v| (v / 0.2).floor() as i64);
+        let mut cells: Vec<([i64; 3], usize)> = free.iter().enumerate().map(|(i, e)| (cell(e), i)).collect();
+        cells.sort_unstable();
+        let mut near = Vec::new();
         for i in 0..free.len() {
             if holds(vehicles, &free[i]) {
                 continue;
             }
-            for j in 0..free.len() {
+            let own = cell(&free[i]);
+            near.clear();
+            for d in 0..27i64 {
+                let cell = [d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1];
+                let cell: [i64; 3] = std::array::from_fn(|k| own[k].saturating_add(cell[k]));
+                let from = cells.partition_point(|c| c.0 < cell);
+                near.extend(cells[from..].iter().take_while(|c| c.0 == cell).map(|c| c.1));
+            }
+            near.sort_unstable();
+            let mut met = 0;
+            for &j in &near {
+                #[cfg(test)]
+                {
+                    connections.looked += 1;
+                }
                 let (a, b) = (&free[i], &free[j]);
-                if i == j || holds(vehicles, b) || (a.vehicle == b.vehicle && a.body == b.body) {
+                if i == j || (a.vehicle == b.vehicle && a.body == b.body) {
                     continue;
                 }
                 let dx = b.point[0] - a.point[0];
@@ -1261,8 +1293,14 @@ impl Physics {
                         d < 0.0045f32
                     })
                 });
-                if !matched {
+                if !matched || holds(vehicles, b) {
                     continue;
+                }
+                // Not the original's: more than a few in one place are the
+                // work of somebody who wants everybody told of all of them.
+                met += 1;
+                if met > MEETINGS {
+                    break;
                 }
                 let (ea, eb) = ((a.vehicle, a.part), (b.vehicle, b.part));
                 let (va, vb) = ((a.vehicle, a.voxel), (b.vehicle, b.voxel));
@@ -1521,6 +1559,30 @@ pub(super) mod tests {
         assert_eq!((vehicles[0].logic.as_ref().unwrap().nuclear().parts[0].core, rod(&vehicles).core), (1, 1));
         assert!(rod(&vehicles).temp > 0.0 && rod(&vehicles).react_next > 0.0, "{:?}", rod(&vehicles));
         assert_eq!([5, 6].map(|v| physics.connection_events(&vehicles, v).len()), [1, 1]);
+    }
+
+    /// Forty of the same, two metres apart: each rod is held by the
+    /// assembly it stands in, told in their order, and none is measured
+    /// against the parts at the others (80 x 79 pairs every tick).
+    #[test]
+    fn reactor_parts_look_only_at_those_beside_them() {
+        let Some(rom) = rom() else { return };
+        let one = |of: &str, more: &str, y: i32| {
+            format!("<vehicle{more}><bodies><body unique_id=\"1\"><components><c d=\"{of}\"><o {UP}><vp y=\"{y}\"/></o></c></components></body></bodies></vehicle>")
+        };
+        let assembly = one("steam_nuclear_fuel_assembly", " is_static=\"true\"", 10);
+        let rod = one("steam_nuclear_fuel_rod", "", 2);
+        let place = |n: u32| [f64::from(n % 8) * 2.0, 20.0, f64::from(n / 8) * 2.0];
+        let mut vehicles: Vec<Vehicle> = (0..40).map(|n| vehicle(&assembly, &rom, place(n), 100 + n)).collect();
+        vehicles.extend((0..40).rev().map(|n| vehicle(&rod, &rom, place(n), 200 + n)));
+        let mut physics = Physics::new(None, Vec::new());
+        assert!(vehicles.iter_mut().all(|v| physics.add(v)));
+        let told = physics.scan_reactors(&mut vehicles);
+        let each: Vec<Event> = (0..40).map(|n| Event::CreateConnection { vehicle_a: 100 + n, voxel_a: [0, 10, 0], vehicle_b: 200 + n, voxel_b: [0, 2, 0] }).collect();
+        assert_eq!(told, each);
+        assert!(physics.connections.looked <= 4 * 80, "{} looked at", physics.connections.looked);
+        // A tick later nothing is free.
+        assert!(physics.scan_reactors(&mut vehicles).is_empty());
     }
 
     /// A static plate with a hardpoint body under it, facing down, and a
@@ -1929,4 +1991,25 @@ pub(super) mod tests {
         assert!(at(&seen, 240).1 < 0.05 && at(&seen, 240).2 == 1, "{seen:?}");
     }
 
+}
+
+#[cfg(test)]
+impl Connections {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Connections.fleets", self.fleets.len()),
+            ("Connections.links", self.links.len()),
+            ("Connections.orphans", self.orphans.len()),
+            ("Connections.free", self.free.len()),
+            ("Connections.pools", self.pools.len()),
+            ("Connections.docks", self.docks.len()),
+            ("Connections.ropes", self.ropes.len()),
+            ("Connections.dock_orphans", self.dock_orphans.len()),
+            ("Connections.reactors", self.reactors.len()),
+            ("Connections.grips", self.grips.len()),
+            ("Connections.grip_orphans", self.grip_orphans.len()),
+            ("Connections.launched", self.launched.len()),
+        ]
+    }
 }

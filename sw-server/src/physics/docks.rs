@@ -358,7 +358,7 @@ impl Physics {
         let place = |id: u32| vehicles.iter().position(|v| v.id == id);
         let (Some(i), Some(j)) = (place(a.0), place(b.0)) else { return };
         let looking = Looking { space: &self.space, board: &self.board, own: &[], piece_of: &[], vehicle: a.0, wind_seen: Default::default(), out: Default::default() };
-        let around = Around { space: &self.space, own: &[], bodies: &self.bodies, rigid: &self.rigid, parts: &self.part_bodies, looking };
+        let around = Around { space: &self.space, own: &[], bodies: &self.bodies, rigid: &self.rigid, places: &self.places, parts: &self.part_bodies, looking };
         if i == j {
             if let Some(logic) = vehicles[i].logic.as_mut() {
                 flood_docks((logic, a.1, &frames_a), (None, b.1, &frames_b), &around);

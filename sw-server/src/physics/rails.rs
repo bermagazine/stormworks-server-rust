@@ -41,6 +41,10 @@ impl Bogies {
         self.boxes.iter().all(Option::is_none)
     }
 
+    pub(super) fn body(&self, wheel: usize) -> Option<BodyId> {
+        self.boxes.get(wheel).copied().flatten().map(|(body, _)| body)
+    }
+
     pub(super) fn bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
         self.boxes.iter().flatten().map(|(body, _)| *body)
     }

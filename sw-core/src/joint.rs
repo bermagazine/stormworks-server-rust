@@ -306,11 +306,11 @@ pub fn track(plan: &Blueprint, catalog: &mut Catalog, body: usize, component: us
     // at: a module turned half round about x belongs to the track.
     let y_of = |c: &crate::blueprint::ComponentPlan| {
         let sign = if c.mirror & 2 != 0 { -1 } else { 1 };
-        [c.rotation[3] * sign, c.rotation[4] * sign, c.rotation[5] * sign]
+        [3, 4, 5].map(|k| c.rotation[k].wrapping_mul(sign))
     };
     let z_of = |c: &crate::blueprint::ComponentPlan| [c.rotation[6], c.rotation[7], c.rotation[8]];
     let (base_y, step) = (y_of(base), z_of(base));
-    let reversed = step.map(|v| -v);
+    let reversed = step.map(i32::wrapping_neg);
     let mut cells = CellGrid::new(false);
     for c in &plan.bodies[body].components {
         let (y, z) = (y_of(c), z_of(c));
@@ -324,7 +324,7 @@ pub fn track(plan: &Blueprint, catalog: &mut Catalog, body: usize, component: us
         let mut n = 0u32;
         let mut at = base.position;
         loop {
-            at = [0, 1, 2].map(|i| at[i] + sign * step[i]);
+            at = [0, 1, 2].map(|i| at[i].wrapping_add(step[i].wrapping_mul(sign)));
             if !cells.contains(at) || n >= 4096 {
                 return n;
             }

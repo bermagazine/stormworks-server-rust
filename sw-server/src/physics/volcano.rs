@@ -82,7 +82,7 @@ impl Physics {
     /// vehicle is hit about its grid's middle, a tall one often missed.
     pub(crate) fn struck(&self, vehicle: &Vehicle, mut part: impl FnMut() -> f32) -> Option<[i32; 3]> {
         let logic = vehicle.logic.as_ref()?;
-        let at = self.bodies.iter().position(|b| b.vehicle == vehicle.id)?;
+        let at = self.places.of(vehicle.id)?;
         let hull = vehicle.definition.hull.as_ref()?;
         let voxel = f64::from(sw_core::definition::VOXEL);
         let low = hull.bounds.0.map(|v| f64::from(v) * voxel - voxel / 2.0);

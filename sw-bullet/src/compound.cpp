@@ -29,6 +29,9 @@
 #include "LinearMath/btAabbUtil2.h"
 #include "LinearMath/btQuickprof.h"
 
+#include <utility>
+#include <vector>
+
 extern btShapePairCallback gCompoundCompoundChildShapePairCallback;
 
 #include "compound.h"
@@ -112,6 +115,8 @@ struct LeafCallback {
           m_sharedManifold(sharedManifold),
           m_sw0(dynamic_cast<const SwCompoundShape*>(m_compound0ColObjWrap->getCollisionShape())),
           m_sw1(dynamic_cast<const SwCompoundShape*>(m_compound1ColObjWrap->getCollisionShape())) {}
+
+    bool full() const { return false; }
 
     void Process(int childIndex0, int childIndex1) {
         BT_PROFILE("btCompoundCompoundLeafCallback::Process");
@@ -236,7 +241,8 @@ struct Pair {
     int a, b;
 };
 
-void collide_flat(const SwCompoundShape* s0, const SwCompoundShape* s1, const btTransform& xform, LeafCallback* callback, btScalar distanceThreshold) {
+template <class Callback>
+void collide_flat(const SwCompoundShape* s0, const SwCompoundShape* s1, const btTransform& xform, Callback* callback, btScalar distanceThreshold) {
     const btAlignedObjectArray<FlatNode>& t0 = s0->flat_tree();
     const btAlignedObjectArray<FlatNode>& t1 = s1->flat_tree();
     if (t0.size() == 0 || t1.size() == 0) return;
@@ -274,6 +280,7 @@ void collide_flat(const SwCompoundShape* s0, const SwCompoundShape* s1, const bt
                     stack[depth].a = p.a, stack[depth++].b = b.child1;
                 } else {
                     callback->Process(a.data, b.data);
+                    if (callback->full()) return;
                 }
             }
         }
@@ -317,6 +324,15 @@ public:
         removeChildAlgorithms();
         m_childCollisionAlgorithmCache->~btHashedSimplePairCache();
         btAlignedFree(m_childCollisionAlgorithmCache);
+    }
+
+    // How many pairs of children are collided.
+    int children() const { return m_childCollisionAlgorithmCache->getNumOverlappingPairs(); }
+
+    // The first `most` of them.
+    void children(int most, std::vector<std::pair<int, int> >& into) const {
+        const btSimplePairArray& pairs = m_childCollisionAlgorithmCache->getOverlappingPairArray();
+        for (int i = 0; i < pairs.size() && i < most; i++) into.push_back(std::make_pair(pairs[i].m_indexA, pairs[i].m_indexB));
     }
 
     virtual void getAllContactManifolds(btManifoldArray& manifoldArray) {
@@ -438,7 +454,36 @@ public:
 
 SwCompoundCompoundAlgorithm::CreateFunc compound_compound;
 
+struct Count {
+    int leaves, most;
+    std::vector<std::pair<int, int> >* into;
+    bool full() const { return leaves >= most; }
+    void Process(int a, int b) {
+        leaves++;
+        if (into) into->push_back(std::make_pair(a, b));
+    }
+};
+
 }  // namespace
+
+// How many pairs of children two compounds collide: those of the last time,
+// or for a pair that has not been gone through the ones whose boxes meet now,
+// of which `most` are looked for. `into`, if given, gets the first of them.
+int swb_children_met(const btBroadphasePair& pair, int most, std::vector<std::pair<int, int> >* into) {
+    if (pair.m_algorithm) {
+        const SwCompoundCompoundAlgorithm* ours = dynamic_cast<const SwCompoundCompoundAlgorithm*>(pair.m_algorithm);
+        if (ours && into) ours->children(most, *into);
+        return ours ? ours->children() : 0;
+    }
+    const btCollisionObject* o0 = static_cast<const btCollisionObject*>(pair.m_pProxy0->m_clientObject);
+    const btCollisionObject* o1 = static_cast<const btCollisionObject*>(pair.m_pProxy1->m_clientObject);
+    const SwCompoundShape* s0 = dynamic_cast<const SwCompoundShape*>(o0->getCollisionShape());
+    const SwCompoundShape* s1 = dynamic_cast<const SwCompoundShape*>(o1->getCollisionShape());
+    if (!s0 || !s1) return 0;
+    Count count = {0, most, into};
+    collide_flat(s0, s1, o0->getWorldTransform().inverse() * o1->getWorldTransform(), &count, 0);
+    return count.leaves;
+}
 
 // A compound for a body (shim.cpp's swb_compound_new).
 btCompoundShape* swb_new_compound_shape() { return new SwCompoundShape(); }

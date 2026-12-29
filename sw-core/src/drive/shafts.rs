@@ -62,8 +62,7 @@ fn facing(orientation: u32) -> [i32; 3] {
 
 /// A direction of a component's definition in the body's grid.
 fn turned(component: &ComponentPlan, direction: [i32; 3]) -> [i32; 3] {
-    let (to, from) = (component.place(direction), component.position);
-    [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    component.turn(direction)
 }
 
 impl Shafts {
@@ -128,8 +127,8 @@ impl Shafts {
                 pipes.clear();
                 search.push_back((ports[first].0, ports[first].1));
                 while let Some((from, towards)) = search.pop_front() {
-                    let cell = [from[0] + towards[0], from[1] + towards[1], from[2] + towards[2]];
-                    let against = towards.map(|v| -v);
+                    let cell = crate::blueprint::next_cell(from, towards);
+                    let against = towards.map(i32::wrapping_neg);
                     let Some(&index) = cells.get(&cell) else { continue };
                     let (component, Some(kind)) = (&body.components[index as usize], &kinds[index as usize]) else { continue };
                     if kind.class == CLASS_PIPE {

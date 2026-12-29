@@ -42,7 +42,7 @@ use sw_proto::Event;
 /// Whether tile x is in the second world (the moon's): the original picks
 /// that world's tiles there (`sub_1405F2F60`, `sub_140492280`:
 /// `(float)(1000 x) > 156000.0f`, the product in 32 bits).
-fn in_second_world(x: i32) -> bool {
+pub(crate) fn in_second_world(x: i32) -> bool {
     x.wrapping_mul(1000) as f32 > 156_000.0
 }
 
@@ -355,7 +355,7 @@ impl Tiles {
     /// of the tile it was last counted on; for the second world, also
     /// across its edges 32 tiles away (0x140492790 .. 0x140492a2c).
     fn kept(&self, w: usize, x: i32, y: i32, players: &[Viewer], keepers: &[(u32, [f64; 3])]) -> bool {
-        let within = |t: (i32, i32), x: i32, y: i32| (x - t.0).abs() <= KEPT && (y - t.1).abs() <= KEPT;
+        let within = |t: (i32, i32), x: i32, y: i32| x.abs_diff(t.0) <= KEPT as u32 && y.abs_diff(t.1) <= KEPT as u32;
         for p in players.iter().filter(|p| p.peer_id != 0) {
             let (Some(watch), Some(at)) = (self.watched.get(&p.peer_id), p.at) else { continue };
             if GRIDS[w].4 + KEEP > at[1] && within(watch.tile, x, y) {
@@ -388,8 +388,9 @@ impl Tiles {
         }
         watch.tile = tile;
         watch.again = false;
-        for x in tile.0 - AROUND..=tile.0 + AROUND {
-            for y in tile.1 - AROUND..=tile.1 + AROUND {
+        // None around i32::MIN, the tile of a place no int holds.
+        for x in tile.0.wrapping_sub(AROUND)..=tile.0.wrapping_add(AROUND) {
+            for y in tile.1.wrapping_sub(AROUND)..=tile.1.wrapping_add(AROUND) {
                 if within && !self.is_wanted(w, x, y) {
                     self.discover(w, x, y, told);
                     self.want(w, x, y, told);
@@ -427,8 +428,8 @@ impl Tiles {
             return;
         }
         self.kept_by.insert(id, (near, tile));
-        for x in (tile.0 - AROUND).max(-256)..=(tile.0 + AROUND).min(256) {
-            for y in (tile.1 - AROUND).max(-256)..=(tile.1 + AROUND).min(256) {
+        for x in tile.0.saturating_sub(AROUND).max(-256)..=tile.0.saturating_add(AROUND).min(256) {
+            for y in tile.1.saturating_sub(AROUND).max(-256)..=tile.1.saturating_add(AROUND).min(256) {
                 for k in 0..2 {
                     if within && !self.is_wanted(k, x, y) {
                         self.discover(k, x, y, told);
@@ -444,9 +445,11 @@ impl Tiles {
         g.wanted.iter().any(|&r| (g.records[r].x, g.records[r].y) == (x, y))
     }
 
-    /// A tile discovered, and every client told so, when it was not.
+    /// A tile discovered, and every client told so, when it was not. Not the
+    /// original's: none far off the grids, which end at 248. One who is
+    /// somewhere else every tick had 1500 a second kept and told.
     fn discover(&mut self, w: usize, x: i32, y: i32, told: &mut Vec<Told>) {
-        if self.worlds[w].discovered.insert((x, y)) {
+        if x.unsigned_abs() <= 300 && y.unsigned_abs() <= 300 && self.worlds[w].discovered.insert((x, y)) {
             told.push(Told::All(Event::RevealTile { x, y }));
         }
     }
@@ -855,6 +858,29 @@ mod tests {
         Tiles::new(None, [(0, 0, "data/tiles/island12.xml".to_owned()), (0, -1, "data/tiles/island11.xml".to_owned())], [((0, 0), vec![0, 1, 0, 0, 0], false)], [(0, 0)], 0)
     }
 
+    /// Somebody flung out of the world, as far as a number goes, wants no
+    /// tiles there, nor does a no-sleep vehicle.
+    #[test]
+    fn nobody_is_near_the_tiles_of_nowhere() {
+        for far in [2_147_483_647_000.0, -2_147_483_647_000.0, 1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut tiles = world();
+            let mut told = Vec::new();
+            for at in [[far, 10.0, 0.0], [0.0, 10.0, far], [far; 3]] {
+                tiles.watch(2, at, &mut told);
+                tiles.watch_vehicle(7, at, &mut told);
+                tiles.kept(0, 5, 5, &[player(2, at)], &[(7, at)]);
+            }
+            assert!(adds(&told).iter().all(|t| on_grid(0, t.0, t.1) || on_grid(1, t.0, t.1)), "{far}: {told:?}");
+        }
+        // Nor does he discover them, one after the other.
+        let mut tiles = world();
+        let (known, mut told) = (tiles.discovered().len(), Vec::new());
+        for step in 0..1000 {
+            tiles.watch(2, [1e6 + 5000.0 * f64::from(step), 10.0, 0.0], &mut told);
+        }
+        assert_eq!((tiles.discovered().len(), told.len()), (known, 0));
+    }
+
     /// A player in the game wants the five by five around him at once,
     /// each revealed unless discovered; the tiles become active one every
     /// five ticks of the world (read on one tick, activated on the next
@@ -1180,5 +1206,24 @@ mod tests {
         let door = scene.doors.iter().find(|d| scene.objects[d.object].id == "logic3").unwrap();
         assert_eq!((door.pos_index, door.pos_factor), (1, 1.0));
         assert!(tiles.take_notes().iter().all(|(warn, _)| !warn));
+    }
+}
+
+#[cfg(test)]
+impl Tiles {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Tiles.left", self.left.len()),
+            ("Tiles.owned", self.owned.len()),
+            ("Tiles.watched", self.watched.len()),
+            ("Tiles.kept_by", self.kept_by.len()),
+            ("Tiles.made", self.made.len()),
+            ("Tiles.activated", self.activated.len()),
+            ("Tiles.let_go", self.let_go.len()),
+            ("Tiles.moved", self.moved.len()),
+            ("Tiles.ground_changes", self.ground_changes.len()),
+            ("Tiles.trades", self.trades.len()),
+        ]
     }
 }

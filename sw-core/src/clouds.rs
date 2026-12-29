@@ -259,13 +259,16 @@ fn angle(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// How many clouds the sky asks for (`sub_1404EB4A0` -> `+88`): `(int)(rain
 /// * 224 + 32)` (`sub_1404EB200`, `+48`), four times that times the first
-/// tornado's scale (`+68`) when larger, at most 256.
+/// tornado's scale (`+68`) when larger, at most 256. The original has no
+/// least: less than none (rain below nothing, which the menu's request may
+/// ask for) it takes for four thousand million and does not come back; here
+/// it is none.
 pub fn wanted(rain: f32, tornadoes: &[Tornado]) -> u32 {
     let base = (rain * 224.0 + 32.0) as i32;
     let k = tornadoes.first().map_or(0.0, |t| t.scale);
     let n = ((base as f32 * k) * 4.0) as i32;
     let n = if base > n { base } else { n };
-    n.min(MOST) as u32
+    n.clamp(0, MOST) as u32
 }
 
 /// The flash of a strike (`game+1912`: `+0` the stroke, `+4` the strokes,
@@ -439,6 +442,9 @@ mod tests {
         assert_eq!(wanted(0.5, &[]), 144);
         assert_eq!(wanted(0.5, &[Tornado::new([0.0; 3])]), 256);
         assert_eq!(wanted(0.1, &[Tornado::new([0.0; 3])]), 216);
+        for (rain, clouds) in [(-0.2, 0), (-1e30, 0), (f32::NEG_INFINITY, 0), (f32::NAN, 0), (1e30, 256)] {
+            assert_eq!((wanted(rain, &[]), wanted(rain, &[Tornado::new([0.0; 3])])), (clouds, clouds), "{rain}");
+        }
         let mut c = Clouds::new(1);
         c.wanted = 40;
         c.step(1, &[], [0.0; 3]);

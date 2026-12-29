@@ -1,10 +1,10 @@
-# lua-src 547.0.0 from crates.io (MIT), kept here for three changes: math.random
+# lua-src 547.0.0 from crates.io (MIT), kept here for a few changes: math.random
 # drawn in the server's turns (lua-5.3.6/lmathlib.c, sw-script/src/turn.rs); Lua 5.3's
 # string-hash seed is fixed (lua-5.3.6/lstate.c, `makeseed`), so a script's
-# tables are walked in the same order in every run; and the functions of the
-# string and table libraries that may take long can be stopped (`sw_lua_steps` in
-# lstrlib.c and ltablib.c, sw-script/src/component.rs). Patched in by the
-# workspace's Cargo.toml.
+# tables are walked in the same order in every run; and what may take long inside
+# one instruction or one function of the string and table libraries can be
+# stopped (lua-5.3.6/swwatch.h; ltable.c, lvm.c, lstrlib.c, ltablib.c, ldo.c), as
+# can the reading of a text (llex.c, lparser.c, lcode.c), or does not (lstring.c). Patched in by the workspace's Cargo.toml.
 [package]
 name = "lua-src"
 version = "547.0.0"

@@ -50,14 +50,17 @@ pub struct ComponentPlan {
 
 impl ComponentPlan {
     /// Where a voxel of the component's definition is in the body's grid.
+    /// A document may state any numbers: they wrap, as the original's.
     pub fn place(&self, voxel: [i32; 3]) -> [i32; 3] {
-        let [x, y, z] = self.mirrored(voxel);
-        let (m, p) = (&self.rotation, &self.position);
-        [
-            p[0] + m[0] * x + m[3] * y + m[6] * z,
-            p[1] + m[1] * x + m[4] * y + m[7] * z,
-            p[2] + m[2] * x + m[5] * y + m[8] * z,
-        ]
+        let v = self.mirrored(voxel);
+        let m = &self.rotation;
+        [0, 1, 2].map(|i| (0..3).fold(self.position[i], |sum, k| sum.wrapping_add(m[3 * k + i].wrapping_mul(v[k]))))
+    }
+
+    /// A direction of the component's definition in the body's grid.
+    pub fn turn(&self, direction: [i32; 3]) -> [i32; 3] {
+        let to = self.place(direction);
+        [0, 1, 2].map(|i| to[i].wrapping_sub(self.position[i]))
     }
 
     /// Where a point of the component's definition, in metres from the
@@ -77,8 +80,13 @@ impl ComponentPlan {
 
     fn mirrored(&self, [x, y, z]: [i32; 3]) -> [i32; 3] {
         let sign = |bit: u8| if self.mirror & bit != 0 { -1 } else { 1 };
-        [x * sign(1), y * sign(2), z * sign(4)]
+        [x.wrapping_mul(sign(1)), y.wrapping_mul(sign(2)), z.wrapping_mul(sign(4))]
     }
+}
+
+/// The cell one step on from `cell`.
+pub fn next_cell(cell: [i32; 3], step: [i32; 3]) -> [i32; 3] {
+    [0, 1, 2].map(|i| cell[i].wrapping_add(step[i]))
 }
 
 /// One body: a rigid piece of a vehicle. Bodies are joined by the parts
@@ -688,6 +696,18 @@ fn stated<T: std::str::FromStr>(tag: &xml::Tag, name: &str) -> Option<T> {
     tag.get(name).and_then(|text| text.trim().parse().ok())
 }
 
+/// A body's matrix, or none of it (the identity) when it has what is no
+/// number, or puts the body where nothing is simulated (1e6 m: Bullet's own
+/// bound of a box): the original takes what is there and tells every client.
+pub(crate) fn placed(matrix: [f32; 16]) -> [f32; 16] {
+    let sound = matrix.iter().enumerate().all(|(at, v)| v.abs() < if at < 12 { 1000.0 } else { 1e6 });
+    if sound {
+        matrix
+    } else {
+        IDENTITY
+    }
+}
+
 // A setting of a gate: one that is left out is what the original
 // takes then, and one that is no number is nothing.
 fn of_gate<T: std::str::FromStr + Default>(tag: &xml::Tag, name: &str, left_out: T) -> T {
@@ -709,7 +729,7 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
         // first element of the fourth row; those left out are the
         // identity's.
         (["vehicle", "bodies", "body"], "local_transform") => {
-            let matrix = &mut s.bodies.last_mut().expect("inside a body").local_transform;
+            let mut matrix = IDENTITY;
             for (name, value) in &tag.attributes {
                 let index = match name.as_bytes() {
                     [r @ b'0'..=b'3', c @ b'0'..=b'3'] => ((r - b'0') * 4 + (c - b'0')) as usize,
@@ -720,6 +740,7 @@ fn visit<'a>(s: &mut Parse<'a>, path: &[&'a str], tag: &xml::Tag<'a>) -> Result<
                     .parse()
                     .map_err(|_| format!("a body's local_transform has the value {value:?}"))?;
             }
+            s.bodies.last_mut().expect("inside a body").local_transform = placed(matrix);
         }
         (["vehicle", "bodies", "body", "components"], _) => {
             let name = tag.get("d").unwrap_or("01_block");
@@ -1100,6 +1121,19 @@ mod tests {
         <body unique_id=\"13\"><local_transform 02=\"0\" 30=\"1.5\" 31=\"-0.25\"/><components><c d=\"wheel\"/></components></body>\
         </bodies><logic_node_links/></vehicle>";
 
+    /// A body that is nowhere is where its vehicle is.
+    #[test]
+    fn a_matrix_of_wild_numbers_is_none() {
+        let plan = |matrix: &str| {
+            let text = format!("<vehicle><bodies><body unique_id=\"1\"><local_transform {matrix}/><components><c/></components></body></bodies></vehicle>");
+            Blueprint::parse(&text).unwrap().bodies[0].local_transform
+        };
+        assert_eq!(plan("30=\"2.5\"")[12], 2.5);
+        for wild in ["31=\"NaN\"", "32=\"3.4028235e38\"", "11=\"-3.4e38\"", "30=\"inf\""] {
+            assert_eq!(plan(wild), IDENTITY, "{wild}");
+        }
+    }
+
     #[test]
     fn a_vehicle_gives_its_bodies_and_where_their_components_are() {
         let v = Blueprint::parse(SMALL).unwrap();
@@ -1221,6 +1255,10 @@ mod tests {
         assert_eq!(c.place([1, 0, 0]), [0, 0, -1]);
         assert_eq!(c.place([0, 1, 0]), [0, 1, 0]);
         assert_eq!(c.place([0, 0, 1]), [1, 0, 0]);
+        // Any numbers a document may state are taken, and wrap.
+        c = ComponentPlan { rotation: [i32::MAX; 9], position: [i32::MAX, i32::MIN, 1], ..c };
+        assert_eq!(c.place([i32::MIN, 0, 1]), [i32::MIN, i32::MIN + 1, 2]);
+        assert_eq!((c.turn([0, 1, 0]), next_cell([i32::MAX; 3], [1, 0, -1])), ([i32::MAX; 3], [i32::MIN, i32::MAX, i32::MAX - 1]));
     }
 
     #[test]

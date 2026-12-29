@@ -52,6 +52,11 @@ impl Lab {
     /// vehicle files) and `who[name]`
     /// keeps what it made. `None` without the game's files.
     pub fn new(script: &str, vehicles: &[u32]) -> Option<Lab> {
+        Lab::of_world(script, vehicles, |_, _| ())
+    }
+
+    /// The same with something done to the world before a server has it.
+    pub fn of_world(script: &str, vehicles: &[u32], change: impl FnOnce(&mut World, &mut sw_core::definition::Catalog)) -> Option<Lab> {
         let Some(rom) = Lab::rom() else {
             println!("lab: no data/tiles/island12.xml under SW_GAME_ROM, skipped");
             return None;
@@ -61,8 +66,10 @@ impl Lab {
         let mut s = Sessions::new();
         let mut world = crate::world::tests::sample();
         world.set_settings(&cfg.game_settings(Default::default())).unwrap();
+        let mut catalog = sw_core::definition::Catalog::new(rom.join("data/definitions"));
+        change(&mut world, &mut catalog);
         s.set_world(world);
-        s.set_definitions(sw_core::definition::Catalog::new(rom.join("data/definitions")));
+        s.set_definitions(catalog);
         s.set_game(Some(&rom), false, 30);
         s.set_physics(Some(rom.clone()));
         step(&mut s, &cfg, &[Message::Handshake(good_handshake())]);
@@ -132,9 +139,14 @@ impl Lab {
         texts.collect()
     }
 
-    pub fn step(&mut self) {
+    /// One tick, whatever the script does wrong in it.
+    pub fn tick(&mut self) {
         self.told = step(&mut self.s, &self.cfg, &[]);
         self.t += 1;
+    }
+
+    pub fn step(&mut self) {
+        self.tick();
         let addon = &self.s.addons().unwrap().list()[0];
         assert!(addon.first_errors().is_empty(), "tick {}: {:?}", self.t, addon.first_errors());
     }

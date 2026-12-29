@@ -250,12 +250,7 @@ impl Sessions {
     /// (`object+1104..+1124`).
     pub(super) fn npc_sits(&mut self, id: u32, place: Option<crate::seat::SeatPlace>) {
         if let Some(Body::Character { vitals, .. } | Body::Creature { vitals, .. }) = self.loose_mut(id).map(|o| &mut o.body) {
-            vitals.attach.vehicle_seat = place.map_or_else(VehicleAttachment::default, |p| VehicleAttachment {
-                vehicle_id: p.vehicle as i32,
-                body_index: p.body as i32,
-                voxel_position: p.voxel,
-                is_attached: true,
-            });
+            vitals.attach.vehicle_seat = place.map_or_else(VehicleAttachment::default, crate::seat::SeatPlace::attachment);
         }
     }
 

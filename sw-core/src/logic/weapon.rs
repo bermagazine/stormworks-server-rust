@@ -639,8 +639,8 @@ impl Weapons {
             let gun = &self.list[g];
             let (body, class, len) = (gun.body, gun.weapon_class, gun.barrel_voxels as i32);
             let sign = if gun.mirror & 2 != 0 { -1 } else { 1 };
-            let axis = [gun.rotation[3] * sign, gun.rotation[4] * sign, gun.rotation[5] * sign];
-            let mut cell = [0, 1, 2].map(|i| gun.voxel[i] + axis[i] * (len + 1));
+            let axis = [3, 4, 5].map(|k| gun.rotation[k].wrapping_mul(sign));
+            let mut cell = [0, 1, 2].map(|i| gun.voxel[i].wrapping_add(axis[i].wrapping_mul(len + 1)));
             let mut muzzle = len as f32 * 0.25 + 0.175;
             let mut spread = 1.0f32;
             loop {
@@ -651,9 +651,9 @@ impl Weapons {
                     break;
                 }
                 let s = if part.mirror & 2 != 0 { -1 } else { 1 };
-                let their = [part.rotation[3] * s, part.rotation[4] * s, part.rotation[5] * s];
+                let their = [3, 4, 5].map(|k| part.rotation[k].wrapping_mul(s));
                 let same = their == axis;
-                let parallel = same || their == axis.map(|v| -v);
+                let parallel = same || their == axis.map(i32::wrapping_neg);
                 if part.weapon_class == class && ((part.weapon_type == 4 && parallel) || (part.weapon_type == 7 && same)) {
                     muzzle += part.barrel_voxels as f32 * 0.25;
                     if part.weapon_type != 4 {
@@ -782,6 +782,12 @@ impl Weapons {
     pub(crate) fn write_state(&self, index: u32, state: &mut [u8], bools: &[bool], numbers: &[f32]) {
         if let Some(part) = self.list.get(index as usize) {
             part.write_state(state, bools, numbers);
+        }
+    }
+
+    pub(crate) fn read_slots(&self, index: u32, state: &[u8], bools: &mut [bool], numbers: &mut [f32]) {
+        if let Some(part) = self.list.get(index as usize) {
+            part.read_slots(state, bools, numbers);
         }
     }
 
@@ -1578,6 +1584,30 @@ impl Weapon {
                     }
                     "is_detonated" => put_bool(state, at, self.state.is_detonated),
                     "rng" => put_u32(state, at, self.state.rng),
+                    _ => {}
+                }
+            }
+            at += field.kind.size();
+        }
+    }
+
+    /// The values of its slots as a state has them; its own fields are
+    /// read before every tick ([`Part::read_state`]).
+    fn read_slots(&self, state: &[u8], bools: &mut [bool], numbers: &mut [f32]) {
+        let mut at = 4;
+        for field in classes::state_fields(CLASS_WEAPON).unwrap_or_default() {
+            if let Some(slot) = field.slot.and_then(|slot| self.places.get(slot)).copied().filter(|_| at + field.kind.size() <= state.len()) {
+                match field.kind {
+                    StateKind::SlotBool => {
+                        if let Some(value) = bools.get_mut(slot as usize) {
+                            *value = state[at + 4] != 0;
+                        }
+                    }
+                    StateKind::SlotFloat => {
+                        if let Some(value) = numbers.get_mut(slot as usize) {
+                            *value = f32_at(state, at + 4);
+                        }
+                    }
                     _ => {}
                 }
             }

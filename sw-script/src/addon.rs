@@ -1760,9 +1760,10 @@ pub(crate) fn truthy(value: &Value) -> bool {
 
 /// The line of the script that called the function running: past the
 /// small function a name of `server` is here ([`sandbox`]).
-fn line(lua: &Lua) -> i32 {
+fn line(lua: &Lua) -> u32 {
     let caller = (1..=2).filter_map(|level| lua.inspect_stack(level)).find(|c| c.source().source.as_deref() != Some("=server"));
-    caller.map_or(0, |caller| caller.curr_line())
+    // `%u`: 4294967295 where a function of Lua's own called it.
+    caller.map_or(0, |caller| caller.curr_line()) as u32
 }
 
 /// An error of a function of `server`, with the line in front
@@ -1811,12 +1812,10 @@ pub(crate) fn int(lua: &Lua, value: &Value) -> i64 {
     }
 }
 
-/// The original tooltip wrapper copies a C string: keep Lua bytes and
-/// stop at the first NUL rather than replacing non-UTF8 bytes.
 /// A double cut by a 64-bit `cvttsd2si`, of which the caller keeps the
 /// low 32 bits: toward zero, and 0 (of 0x8000000000000000) for what does
 /// not fit an i64 or is NaN.
-fn cvt64(v: f64) -> u32 {
+pub fn cvt64(v: f64) -> u32 {
     if v.is_nan() || v >= 9_223_372_036_854_775_808.0 || v < -9_223_372_036_854_775_808.0 {
         0
     } else {
@@ -1834,23 +1833,23 @@ fn c_int(v: f64) -> i32 {
     }
 }
 
+/// A text as the original reads one: a string, a number written out, else
+/// nothing. It copies a C string, so what stands behind the first NUL is
+/// not there; the bytes are left as they are.
 pub(crate) fn text_bytes(lua: &Lua, value: &Value) -> Vec<u8> {
-    let raw = match value {
-        Value::String(s) => s.as_bytes().to_vec(),
-        Value::Integer(_) | Value::Number(_) => lua.coerce_string(value.clone()).ok().flatten()
-            .map_or_else(Vec::new, |s| s.as_bytes().to_vec()),
+    let before_nul = |s: mlua::String| s.as_bytes().split(|b| *b == 0).next().unwrap_or_default().to_vec();
+    match value {
+        Value::String(s) => before_nul(s.clone()),
+        Value::Integer(_) | Value::Number(_) => lua.coerce_string(value.clone()).ok().flatten().map_or_else(Vec::new, before_nul),
         _ => Vec::new(),
-    };
-    raw.into_iter().take_while(|b| *b != 0).collect()
+    }
 }
 
-/// A text as the original reads one: a string, a number written out, else
-/// nothing.
+/// [`text_bytes`] for what is kept as a `String` here.
 fn text(lua: &Lua, value: &Value) -> String {
-    match value {
-        Value::String(s) => s.to_string_lossy(),
-        Value::Integer(_) | Value::Number(_) => lua.coerce_string(value.clone()).ok().flatten().map_or_else(String::new, |s| s.to_string_lossy()),
-        _ => String::new(),
+    match String::from_utf8(text_bytes(lua, value)) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
 }
 
@@ -1860,38 +1859,51 @@ fn peer(lua: &Lua, value: &Value) -> Option<u16> {
     (id != u16::MAX).then_some(id)
 }
 
-/// A matrix argument (`sub_14011F100`): a table whose keys, written out as
-/// text, are read as whole numbers 1 to 16. The original leaves what is not
-/// there as whatever was in its memory; here it is 0.
+/// `strtoul` with base 10 of a 32-bit `unsigned long`.
+fn strtoul(text: &[u8]) -> u32 {
+    let blanks = text.iter().take_while(|b| b" \t\n\x0b\x0c\r".contains(b)).count();
+    let (negative, digits) = match &text[blanks..] {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    let value = digits.iter().take_while(|b| b.is_ascii_digit()).try_fold(0u32, |v, b| v.checked_mul(10)?.checked_add(u32::from(b - b'0')));
+    value.map_or(u32::MAX, |v| if negative { v.wrapping_neg() } else { v })
+}
+
+/// A matrix argument (`sub_14016EA40` of v1.15.33): a table whose keys,
+/// written out as text, are read as whole numbers 1 to 16 after their value
+/// was found to be a number. The original leaves what is not there as
+/// whatever was in its memory; here it is 0.
 pub(crate) fn matrix_arg(lua: &Lua, value: Option<&Value>) -> mlua::Result<Matrix> {
     let table = match value {
         Some(Value::Table(t)) => t,
-        Some(Value::Nil) => return Err(fault(lua, "matrix was nil")),
+        None | Some(Value::Nil) => return Err(fault(lua, "matrix was nil")),
         _ => return Err(fault(lua, "bad matrix input type")),
     };
     let mut m = [0.0; 16];
     table.for_each(|key: Value, value: Value| {
+        let number = match &value {
+            Value::Integer(n) => Some(*n as f64),
+            Value::Number(n) => Some(*n),
+            Value::String(_) => lua.coerce_number(value.clone()).ok().flatten(),
+            _ => None,
+        };
+        let Some(number) = number else { return Err(fault(lua, &format!("bad value in matrix: {}", text(lua, &value)))) };
         // Scripts give thousands of these in a tick: the usual keys are not
         // written out.
         let index = match key {
-            Value::Integer(k @ 1..=16) => k as u64 - 1,
+            Value::Integer(k @ 1..=16) => k as usize - 1,
             _ => {
-                let written = text(lua, &key);
-                let digits: String = written.trim_start().chars().take_while(char::is_ascii_digit).collect();
-                let index = digits.parse::<u64>().unwrap_or(0).wrapping_sub(1);
+                let written = text_bytes(lua, &key);
+                let index = strtoul(&written).wrapping_sub(1);
                 if index >= 16 {
-                    return Err(fault(lua, &format!("matrix index out of range: {written}")));
+                    return Err(fault(lua, &format!("matrix index out of range: {}", String::from_utf8_lossy(&written))));
                 }
-                index
+                index as usize
             }
         };
-        let number = match &value {
-            Value::Integer(n) => *n as f64,
-            Value::Number(n) => *n,
-            Value::String(_) => lua.coerce_number(value.clone()).ok().flatten().ok_or_else(|| fault(lua, &format!("bad value in matrix: {}", text(lua, &value))))?,
-            _ => return Err(fault(lua, "bad value in matrix")),
-        };
-        m[index as usize] = number;
+        m[index] = number;
         Ok(())
     })?;
     Ok(m)
@@ -1921,12 +1933,19 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
     let i = |k: usize| a.get(k).map_or(0, |v| int(lua, v));
     let t = |k: usize| a.get(k).map_or_else(String::new, |v| text(lua, v));
     let b = |k: usize| a.get(k).is_some_and(truthy);
-    let id32 = |k: usize| u32::try_from(i(k)).ok();
+    // The ids: the low 32 bits of a whole number.
+    let id = |k: usize| i(k) as u32;
+    // A place in a list, given as a number: cut, not refused.
+    let place = |k: usize| cvt64(n(k)) as usize;
     use Value::{Boolean as B, Integer as I, Nil, Number as N};
     match name {
         // ---- players
         "announce" => {
-            arity_range(lua, a.len(), 2, 3)?;
+            // `sub_1404FC070` (1.15.33): a wrong count is no error here, it
+            // does nothing.
+            if !matches!(a.len(), 2 | 3) {
+                return none();
+            }
             let to = if a.len() == 3 { peer(lua, &a[2]) } else { None };
             host.announce(&t(0), &t(1), to);
             // An empty line (a server's manager sends hundreds as spacing)
@@ -1979,7 +1998,9 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "setPlayerPos" => {
             arity(lua, a.len(), &[2])?;
             let mut at = position(&matrix_arg(lua, a.get(1))?);
-            at[1] = clamp_height(at[1]);
+            if !host.dlc()[2] {
+                at[1] = clamp_height(at[1]);
+            }
             let found = host.set_player_pos(int(lua, &a[0]) as u16, at);
             many(vec![B(found)])
         }
@@ -1994,9 +2015,9 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getObjectPos" => {
             // `sub_1404AFC80` -> vt+72 `sub_1405A6790`: `obj+16`, true.
             arity(lua, a.len(), &[1])?;
-            let object = id32(0);
-            let found = host.players().into_iter().find(|p| p.object_id.is_some() && p.object_id == object).and_then(|p| p.position).map(translation);
-            match found.or_else(|| object.and_then(|id| host.object(id)).map(|o| o.transform)) {
+            let object = id(0);
+            let found = host.players().into_iter().find(|p| p.object_id == Some(object)).and_then(|p| p.position).map(translation);
+            match found.or_else(|| host.object(object).map(|o| o.transform)) {
                 Some(m) => many(vec![matrix_value(lua, &m)?, B(true)]),
                 None => many(vec![matrix_value(lua, &IDENTITY)?, B(false)]),
             }
@@ -2037,7 +2058,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             arity(lua, a.len(), &[2])?;
             let mut at = position(&matrix_arg(lua, a.get(1))?);
             if !host.dlc()[2] {
-                at[1] = at[1].max(-10_000.0).min(20_000.0);
+                at[1] = clamp_height(at[1]);
             }
             many(vec![B(host.set_object_pos(i(0) as u32, at))])
         }
@@ -2064,8 +2085,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // nil, -1).
             arity(lua, a.len(), &[3])?;
             let at = matrix_arg(lua, a.first())?;
-            let addon = i(1) as i32 as u32 as usize;
-            let wanted = i(2) as i32 as u32;
+            let (addon, wanted) = (place(1), cvt64(n(2)));
             let info = ctx.infos.get(addon);
             let component = info.and_then(|info| info.locations.iter().flat_map(|l| &l.components).find(|c| c.kind == 3 && c.id == wanted));
             let file = info.and_then(|info| info.folder.as_ref()).map(|folder| folder.join(format!("vehicle_{wanted}.xml")));
@@ -2084,12 +2104,11 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         }
         "despawnVehicle" => {
             arity(lua, a.len(), &[2])?;
-            let gone = id32(0).is_some_and(|id| host.despawn_vehicle(id, b(1)));
-            many(vec![B(gone)])
+            many(vec![B(host.despawn_vehicle(id(0), b(1)))])
         }
         "despawnVehicleGroup" => {
             arity(lua, a.len(), &[2])?;
-            let ids = id32(0).map_or_else(Vec::new, |g| host.group_vehicles(g));
+            let ids = host.group_vehicles(id(0));
             let mut any = false;
             for id in ids {
                 any |= host.despawn_vehicle(id, b(1));
@@ -2099,10 +2118,10 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getVehiclePos" => {
             arity(lua, a.len(), &[1, 4])?;
             let voxel = if a.len() == 4 { Some([i(1) as i32, i(2) as i32, i(3) as i32]) } else { None };
-            let at = id32(0).and_then(|id| match voxel {
-                Some(voxel) => host.vehicle_voxel(id, voxel),
-                None => host.vehicle_transform(id),
-            });
+            let at = match voxel {
+                Some(voxel) => host.vehicle_voxel(id(0), voxel),
+                None => host.vehicle_transform(id(0)),
+            };
             match at {
                 Some(m) => many(vec![matrix_value(lua, &m)?, B(true)]),
                 None => many(vec![matrix_value(lua, &IDENTITY)?, B(false)]),
@@ -2110,8 +2129,9 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         }
         "getAstroPos" => {
             arity(lua, a.len(), &[1])?;
-            // Away from space the original gives the place as it is.
-            let m = matrix_arg(lua, a.first())?;
+            let mut m = matrix_arg(lua, a.first())?;
+            let at = astro_place(position(&m)).map(f64::from);
+            m[12..15].copy_from_slice(&at);
             many(vec![matrix_value(lua, &m)?])
         }
         "setVehiclePos" | "moveVehicle" | "setGroupPos" | "moveGroup" | "setVehiclePosSafe" | "moveVehiclePosSafe" | "moveVehicleSafe"
@@ -2128,11 +2148,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
                 at[13] = clamp_height(at[13]);
             }
             let (moving, safe) = (name.starts_with("move"), name.ends_with("Safe"));
-            let placed = match (name.contains("Group"), id32(0)) {
-                (_, None) => None,
-                (true, Some(group)) => host.place_group(group, at, moving, safe),
-                (false, Some(id)) => host.place_vehicle(id, at, moving, safe),
-            };
+            let placed = if name.contains("Group") { host.place_group(id(0), at, moving, safe) } else { host.place_vehicle(id(0), at, moving, safe) };
             if safe {
                 many(vec![B(placed.is_some()), matrix_value(lua, placed.as_ref().unwrap_or(&IDENTITY))?])
             } else {
@@ -2141,11 +2157,12 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         }
         "getVehicleGroup" => {
             arity(lua, a.len(), &[1])?;
-            let ids = id32(0).map_or_else(Vec::new, |g| host.group_vehicles(g));
+            // vt+240 `sub_1405FE990`: whole numbers, unlike `spawnVehicle`'s.
+            let ids = host.group_vehicles(id(0));
             if ids.is_empty() {
                 many(vec![Nil, B(false)])
             } else {
-                let list = lua.create_sequence_from(ids.iter().map(|id| f64::from(*id)))?;
+                let list = lua.create_sequence_from(ids.iter().map(|id| i64::from(*id)))?;
                 many(vec![Value::Table(list), B(true)])
             }
         }
@@ -2155,7 +2172,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // and (it is simulated); `getVehicleLocal` returns the first,
             // `getVehicleSimulating` the second, each with whether the
             // record is (`sub_1404C0710`, `sub_1404C0540`).
-            let found = id32(0).and_then(|id| host.vehicle_streamed(id));
+            let found = host.vehicle_streamed(id(0));
             let (local, simulating) = found.unwrap_or((false, false));
             let value = if name == "getVehicleLocal" { local } else { simulating };
             many(vec![B(value), B(found.is_some())])
@@ -2416,7 +2433,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             arity(lua, a.len(), &[5])?;
             let point = matrix_arg(lua, a.first())?;
             let area = matrix_arg(lua, a.get(1))?;
-            many(vec![B(in_box(&point, &area, [n(2), n(3), n(4)]))])
+            many(vec![B(in_box(&point, &area, [n(2), n(3), n(4)].map(|v| f64::from(v as f32))))])
         }
         "dlcWeapons" | "dlcArid" | "dlcSpace" => {
             let which = ["dlcWeapons", "dlcArid", "dlcSpace"].iter().position(|w| *w == name).unwrap_or(0);
@@ -2442,9 +2459,10 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         }
         "getPlaylistData" | "getAddonData" => {
             // `sub_1404B6180` -> host vt+336 `sub_1405ACC60`: the index as
-            // an unsigned 32-bit number below the count of addons.
+            // an unsigned 32-bit number below the count of addons. (It and
+            // those of the next three are numbers cut to whole ones.)
             arity(lua, a.len(), &[1])?;
-            let Some(info) = ctx.infos.get(i(0) as i32 as u32 as usize) else { return many(vec![Nil]) };
+            let Some(info) = ctx.infos.get(place(0)) else { return many(vec![Nil]) };
             let table = lua.create_table()?;
             table.set("name", texts(lua, &info.name)?)?;
             table.set("path_id", texts(lua, &info.path)?)?;
@@ -2455,7 +2473,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         "getLocationData" => {
             // `sub_1404B6C00` -> vt+344 `sub_1405AD5F0`.
             arity(lua, a.len(), &[2])?;
-            let location = ctx.infos.get(i(0) as i32 as u32 as usize).and_then(|info| info.locations.get(i(1) as i32 as u32 as usize));
+            let location = ctx.infos.get(place(0)).and_then(|info| info.locations.get(place(1)));
             match location {
                 Some(location) => many(vec![Value::Table(crate::playlist::location_table(lua, location)?), B(true)]),
                 None => many(vec![Nil, B(false)]),
@@ -2466,9 +2484,9 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             arity(lua, a.len(), &[3])?;
             let component = ctx
                 .infos
-                .get(i(0) as i32 as u32 as usize)
-                .and_then(|info| info.locations.get(i(1) as i32 as u32 as usize))
-                .and_then(|location| location.components.get(i(2) as i32 as u32 as usize));
+                .get(place(0))
+                .and_then(|info| info.locations.get(place(1)))
+                .and_then(|location| location.components.get(place(2)));
             match component {
                 Some(component) => many(vec![Value::Table(crate::playlist::component_table(lua, component)?), B(true)]),
                 None => many(vec![Nil, B(false)]),
@@ -2479,7 +2497,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // of the addon with that exact name.
             arity(lua, a.len(), &[2])?;
             let wanted = text_bytes(lua, &a[1]);
-            let found = ctx.infos.get(i(0) as i32 as u32 as usize).and_then(|info| info.locations.iter().position(|l| l.name.as_bytes() == wanted.as_slice()));
+            let found = ctx.infos.get(place(0)).and_then(|info| info.locations.iter().position(|l| l.name.as_bytes() == wanted.as_slice()));
             match found {
                 Some(k) => many(vec![I(k as i64), B(true)]),
                 None => many(vec![I(-1), B(false)]),
@@ -2584,11 +2602,13 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             none()
         }
         "setAudioMood" => {
-            // `sub_1404AE070`: (peer, mood) as numbers cut to whole ones;
-            // event 174 `set_audio_mood` (u32 mood) to that peer or all.
+            // `sub_140502440` (1.15.33): (peer, mood) as numbers cut to
+            // whole ones, the peer by a 32-bit `cvttsd2si`, the mood by a
+            // 64-bit one; event 174 `set_audio_mood` (u32 mood) to that peer
+            // or all.
             arity(lua, a.len(), &[2])?;
-            let to = n(0) as i32 as u16;
-            let mood = n(1) as i32;
+            let to = c_int(n(0)) as u16;
+            let mood = cvt64(n(1));
             host.tell_item((to != u16::MAX).then_some(to), 174, mood.to_le_bytes().to_vec());
             none()
         }
@@ -2615,7 +2635,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // [, int value [, float value]]); slot and equipment are
             // numbers cut to whole ones.
             arity_range(lua, a.len(), 4, 6)?;
-            let (slot, item) = (n(1) as i32 as u32, n(2) as i32 as u32);
+            let (slot, item) = (cvt64(n(1)), cvt64(n(2)));
             let int_value = if a.len() > 4 { i(4) as u32 } else { 0 };
             let float_value = if a.len() == 6 { n(5) as f32 } else { 0.0 };
             let done = host.set_character_item(i(0) as u32, slot, item, b(3), int_value, float_value);
@@ -2625,7 +2645,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // `sub_1404B1830`: (object id, slot), the type in that slot,
             // true; or -1, false.
             arity(lua, a.len(), &[2])?;
-            match host.character_item(i(0) as u32, n(1) as i32 as u32) {
+            match host.character_item(i(0) as u32, cvt64(n(1))) {
                 Some(item) => many(vec![I(i64::from(item)), B(true)]),
                 None => many(vec![I(-1), B(false)]),
             }
@@ -2715,14 +2735,14 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             }
         }
         "spawnEquipment" => {
-            // `sub_1404B09C0`: (matrix, type, int value, float value); a
-            // type from 155 up (compared as a signed int: a negative one
-            // passes) is the Lua error "Invalid equipment type"; then
+            // `sub_140504D90` (1.15.33): (matrix, type, int value, float
+            // value); a type from 155 up (compared unsigned, so a negative
+            // one too) is the Lua error "Invalid equipment type"; then
             // (what the host gave, true) - 0 for a fish.
             arity(lua, a.len(), &[4])?;
             let at = matrix_arg(lua, a.first())?;
-            let item = n(1) as i32;
-            if item >= 155 {
+            let item = cvt64(n(1)) as i32;
+            if item as u32 >= 155 {
                 return Err(mlua::Error::runtime(format!("{}: Invalid equipment type", line(lua))));
             }
             match host.spawn_equipment(at, item, i(2) as i32, n(3) as f32) {
@@ -2732,13 +2752,16 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
         }
         // ---- what is not done here: the original's answers on failure
         "httpGet" => {
-            // `sub_1404C14E0`: (port, request); the port a number cut to an
-            // int (`cvttsd2si`: out of range or NaN is 0x80000000), the
-            // request a string or a number written out (else empty), up to
-            // its first NUL; nothing comes back.
+            // `sub_1405158B0` (1.15.33): (port, request); the port a number
+            // cut to a whole one, the request a string or a number written
+            // out (else empty), up to its first NUL; nothing comes back.
+            // Only for a port from 1 to 65535 and 1 to 4000 characters, no
+            // control one among them.
             arity(lua, a.len(), &[2])?;
-            let port = c_int(n(0)) as u32;
-            host.http_get(port, text_bytes(lua, &a[1]));
+            let (port, request) = (cvt64(n(0)), text_bytes(lua, &a[1]));
+            if (1..=0xFFFF).contains(&port) && (1..=4000).contains(&request.len()) && !request.iter().any(u8::is_ascii_control) {
+                host.http_get(port, request);
+            }
             none()
         }
         "getPlaylistPath" | "getAddonPath" => {
@@ -2860,8 +2883,10 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             }
             let mut w = Bytes::default();
             w.u32(i(2) as u32).u32(i(3) as u32);
-            w.f64(n(4)).f64(50.0).f64(n(5));
-            w.f64(n(6)).f64(50.0).f64(n(7));
+            // The places go through an f32.
+            let [x, z, local_x, local_z] = [n(4), n(5), n(6), n(7)].map(|v| f64::from(v as f32));
+            w.f64(x).f64(50.0).f64(z);
+            w.f64(local_x).f64(50.0).f64(local_z);
             w.u32(i(8) as u32).u32(i(9) as u32);
             w.string(&text_bytes(lua, &a[10])).string(&text_bytes(lua, &a[12]));
             w.f32(n(11) as f32).u32(i(1) as u32).raw(&color);
@@ -2895,22 +2920,22 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // `sub_1404B2E30` -> event 75 `set_map_label` (serializer
             // `sub_140152310`, its one item `sub_140152210`): the place at
             // a height of 50, the name, the label type, the ui id, the
-            // colour of arguments 7 to 10 that are not nil, else
-            // (0, 0, 0, 255).
+            // colour (0, 0, 0, 255) or arguments 7 to 10, each read even
+            // when nil (0): `sub_140507200` (1.15.33) looks at 14 to 17
+            // for the nil, `addMapObject`'s.
             if a.len() != 6 && a.len() != 10 {
                 return Err(wrong_count(lua));
             }
             let mut color = [0u8, 0, 0, 255];
             if a.len() == 10 {
                 for (k, c) in color.iter_mut().enumerate() {
-                    if !matches!(a[6 + k], Nil) {
-                        *c = color_byte(int(lua, &a[6 + k]));
-                    }
+                    *c = color_byte(int(lua, &a[6 + k]));
                 }
             }
             let mut w = Bytes::default();
             w.u16(1);
-            w.f64(n(4)).f64(50.0).f64(n(5));
+            let [x, z] = [n(4), n(5)].map(|v| f64::from(v as f32));
+            w.f64(x).f64(50.0).f64(z);
             w.string(&text_bytes(lua, &a[3])).u32(i(2) as u32).u32(i(1) as u32).raw(&color);
             map_events(host, peer(lua, &a[0]), vec![(75, w.0)]);
             none()
@@ -3018,7 +3043,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // (identity, false).
             arity(lua, a.len(), &[3])?;
             let at = matrix_arg(lua, a.first())?;
-            let (addon, location) = (n(1) as i32 as u32 as usize, n(2) as i32 as u32 as usize);
+            let (addon, location) = (place(1), place(2));
             match spawn_location(host, ctx, addon, location, at) {
                 Some(placed) => many(vec![matrix_value(lua, &placed)?, B(true)]),
                 None => many(vec![matrix_value(lua, &IDENTITY)?, B(false)]),
@@ -3061,7 +3086,7 @@ fn server(lua: &Lua, host: &mut dyn Host, ctx: &mut Ctx, name: &'static str, arg
             // magnitude, numbers that are none being 0.
             arity(lua, a.len(), &[7])?;
             let at = matrix_arg(lua, a.first())?;
-            match host.spawn_fire(&at, n(1) as f32, n(2) as f32, b(3), b(4), n(5) as i64 as u32, n(6) as f32) {
+            match host.spawn_fire(&at, n(1) as f32, n(2) as f32, b(3), b(4), cvt64(n(5)), n(6) as f32) {
                 Some(id) => many(vec![I(id), B(true)]),
                 None => many(vec![I(-1), B(false)]),
             }
@@ -3610,20 +3635,41 @@ fn map_events(host: &mut dyn Host, to: Option<u16>, events: Vec<(u32, Vec<u8>)>)
 }
 
 /// The original keeps what scripts put somewhere between these heights.
+/// (`maxsd` and `minsd`: what is no number is at the least one.)
 fn clamp_height(y: f64) -> f64 {
-    y.clamp(-10_000.0, 20_000.0)
+    y.max(-10_000.0).min(20_000.0)
 }
 
-/// Whether the place of `point` is in the box `size` wide around `area`,
-/// turned as `area` is.
+/// Whether the place of `point` is in the box `size` wide around `area`
+/// (`sub_1406008B0` of v1.15.33): brought into its frame by the inverse of
+/// the matrix, so that one that scales makes the box larger.
 fn in_box(point: &Matrix, area: &Matrix, size: [f64; 3]) -> bool {
-    let d = [point[12] - area[12], point[13] - area[13], point[14] - area[14]];
-    (0..3).all(|axis| {
-        let column = &area[axis * 4..axis * 4 + 3];
-        let length = (column[0] * column[0] + column[1] * column[1] + column[2] * column[2]).sqrt().max(f64::MIN_POSITIVE);
-        let along = (d[0] * column[0] + d[1] * column[1] + d[2] * column[2]) / length;
-        along.abs() <= size[axis] * 0.5
-    })
+    let inv = invert(area);
+    let [x, y, z] = position(point);
+    let at = [
+        y * inv[4] + x * inv[0] + z * inv[8] + inv[12],
+        x * inv[1] + y * inv[5] + z * inv[9] + inv[13],
+        x * inv[2] + y * inv[6] + z * inv[10] + inv[14],
+    ];
+    (0..3).all(|axis| at[axis] >= size[axis] * -0.5 && size[axis] * 0.5 >= at[axis])
+}
+
+/// Where the map of space shows a place (`sub_1402441B0` of v1.15.33), as
+/// f32: above 128 km what is round (100 km, 128 km) is rolled out, on the
+/// moon's grid it is mirrored; else it is where it is.
+fn astro_place([x, y, z]: [f64; 3]) -> [f32; 3] {
+    if y > 128_000.0 {
+        let (dx, dy) = (x as f32 - 100_000.0, y as f32 - 128_000.0);
+        let r = (dy * dy + dx * dx).sqrt();
+        // The angle to (-1, 0), whose sign is dropped (`sub_1400D8B70`).
+        let dot = (dy / r) * 0.0 + (dx / r) * -1.0;
+        let dot = if dot > -1.0 { dot.min(1.0) } else { -1.0 };
+        [100_000.0 - r, (dot.acos().abs() / std::f32::consts::PI) * 314_159.28 + 128_000.0, z as f32]
+    } else if x > 156_000.0 {
+        [(200_000.0 - x) as f32, (570_159.25 - y) as f32, z as f32]
+    } else {
+        [x as f32, y as f32, z as f32]
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -4254,12 +4300,12 @@ mod tests {
         let saved = addons.savedata();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].0, "missions/test");
-        let bytes = crate::savedata::encode(&saved);
+        let bytes = crate::savedata::encode(&saved[0]);
         // The world is loaded again: the text's table is replaced by the
         // saved one before onCreate(false).
         let mut again = Addons::new();
         again.add("test", "missions/test", source.as_bytes());
-        again.set_saved(crate::savedata::decode(&bytes).unwrap());
+        again.set_saved(vec![crate::savedata::decode(&bytes).unwrap()]);
         let mut game = Game::default();
         assert_eq!(again.load(&mut game, false), []);
         assert_eq!(global(&again, "created"), Value::Boolean(false));
@@ -5150,5 +5196,238 @@ mod tests {
         assert!(notes[0].text.contains("Invalid creature type"), "{notes:?}");
         // The 64-bit cut keeps the low 32 bits.
         assert_eq!((cvt64(4_294_967_297.0), cvt64(-1.0), cvt64(f64::NAN), cvt64(1e30)), (1, u32::MAX, 0, 0));
+    }
+
+    /// `sub_1404FC070` of v1.15.33: `if (args - 2 <= 1) { .. } return 0;`,
+    /// so a wrong count says nothing and is no error.
+    #[test]
+    fn announce_with_a_wrong_count_does_nothing_and_the_script_goes_on() {
+        let (addons, game, notes) = one("server.announce() server.announce('a') server.announce('a', 'b', -1, 4) went_on = true");
+        assert_eq!(game.said, []);
+        assert_eq!(notes, []);
+        assert_eq!(global(&addons, "went_on"), Value::Boolean(true));
+    }
+
+    /// `sub_1404FD7A0` of v1.15.33 puts the height between -10 000 and
+    /// 20 000 only `if (!space || !space)`, as `setVehiclePos` and
+    /// `setObjectPos` do.
+    #[test]
+    fn with_the_space_dlc_a_player_can_be_put_on_the_moon() {
+        #[derive(Default)]
+        struct Space(bool, Vec<f64>);
+        impl Host for Space {
+            fn dlc(&self) -> [bool; 3] {
+                [false, false, self.0]
+            }
+            fn set_player_pos(&mut self, _: u16, at: [f64; 3]) -> bool {
+                self.1.push(at[1]);
+                true
+            }
+        }
+        for (space, height) in [(false, 20_000.0), (true, 80_000.0)] {
+            let mut addons = Addons::new();
+            addons.add("test", "missions/test", b"server.setPlayerPos(1, matrix.translation(0, 80000, 0))");
+            let mut host = Space(space, Vec::new());
+            assert_eq!(addons.load(&mut host, true), []);
+            assert_eq!(host.1, [height], "space {space}");
+        }
+    }
+
+    /// `sub_14050A550`, `sub_14050AFD0`, `sub_14050B170`, `sub_14050AD20` of
+    /// v1.15.33 read their numbers as doubles and cut them: `(int)1.5` is 1.
+    #[test]
+    fn the_numbers_of_addons_locations_and_components_are_cut_not_refused() {
+        use crate::playlist::{Component, Location};
+        let part = |id: u32| Component { kind: 0, id, ..Component::default() };
+        let place = |name: &str| Location { id: 1, tile: String::new(), name: name.into(), env_mod: false, env_spawn_count: 0, components: vec![part(5), part(6)] };
+        let mut addons = Addons::new();
+        for (name, places) in [("first", vec![place("a")]), ("second", vec![place("b"), place("c")])] {
+            let source: &[u8] = if name == "second" {
+                b"n = server.getAddonData(1.5).name l = server.getLocationData(1.5, 1.5) c = server.getLocationComponentData(1.5, 1.5, 1.5) i = server.getLocationIndex(1.5, 'c')"
+            } else {
+                b""
+            };
+            addons.add_playlist(AddonInfo { name: name.into(), path: name.into(), file_store: 4, locations: places, folder: None }, source);
+        }
+        assert_eq!(addons.load(&mut Game::default(), true), []);
+        let get = |name: &str| addons.list()[1].global(name).unwrap();
+        let of = |v: Value, k: &str| v.as_table().and_then(|t| t.get::<Value>(k).ok());
+        let text = |v: Option<Value>| v.and_then(|v| v.as_string().map(|s| s.to_string_lossy()));
+        assert_eq!(text(Some(get("n"))).as_deref(), Some("second"));
+        assert_eq!(text(of(get("l"), "name")).as_deref(), Some("c"));
+        assert_eq!(of(get("c"), "id"), Some(Value::Integer(6)));
+        assert_eq!(get("i"), Value::Integer(1));
+    }
+
+    /// `sub_1405158B0` of v1.15.33: asked only of a port from 1 to 65535, with
+    /// 1 to 4000 characters, none under 0x20 and no 0x7F; else nothing, and no
+    /// `httpReply` either. (Microprocessors' `async.httpGet` has it already.)
+    #[test]
+    fn http_get_leaves_out_what_the_original_does() {
+        #[derive(Default)]
+        struct Asked(Vec<(u32, usize)>);
+        impl Host for Asked {
+            fn http_get(&mut self, port: u32, request: Vec<u8>) {
+                self.0.push((port, request.len()));
+            }
+        }
+        let mut addons = Addons::new();
+        addons.add("test", "missions/test", b"server.httpGet(80, '/a') server.httpGet(80.9, 12) server.httpGet(80, string.rep('a', 4000)) server.httpGet(80, '\\200')
+            server.httpGet(0, '/x') server.httpGet(65536 + 80, '/x') server.httpGet(-1, '/x') server.httpGet(80, '') server.httpGet(80, {})
+            server.httpGet(80, '/a HTTP/1.1\\r\\nX: y') server.httpGet(80, '\\127') server.httpGet(80, string.rep('a', 4001))");
+        let mut host = Asked::default();
+        assert_eq!(addons.load(&mut host, true), []);
+        assert_eq!(host.0, [(80, 2), (80, 2), (80, 4000), (80, 1)]);
+    }
+
+    /// Notes the numbers it is handed.
+    #[derive(Default)]
+    struct Handed {
+        calls: Vec<String>,
+        told: Vec<(Option<u16>, u32, Vec<u8>)>,
+    }
+
+    impl Host for Handed {
+        fn set_player_pos(&mut self, _: u16, at: [f64; 3]) -> bool {
+            self.calls.push(format!("player {at:?}"));
+            true
+        }
+        fn place_vehicle(&mut self, id: u32, at: Matrix, _: bool, _: bool) -> Option<Matrix> {
+            self.calls.push(format!("place {id} {}", at[13]));
+            None
+        }
+        fn despawn_vehicle(&mut self, id: u32, _: bool) -> bool {
+            self.calls.push(format!("despawn {id}"));
+            true
+        }
+        fn group_vehicles(&self, group: u32) -> Vec<u32> {
+            if group == 1 { vec![3, 4] } else { Vec::new() }
+        }
+        fn spawn_equipment(&mut self, _: Matrix, kind: i32, _: i32, _: f32) -> Option<u32> {
+            self.calls.push(format!("equipment {kind}"));
+            Some(9)
+        }
+        fn set_character_item(&mut self, id: u32, slot: u32, item: u32, _: bool, _: u32, _: f32) -> bool {
+            self.calls.push(format!("item {id} {slot} {item}"));
+            true
+        }
+        fn character_item(&self, _: u32, slot: u32) -> Option<u32> {
+            Some(slot)
+        }
+        fn spawn_fire(&mut self, _: &Matrix, _: f32, _: f32, _: bool, _: bool, parent: u32, _: f32) -> Option<i64> {
+            self.calls.push(format!("fire {parent}"));
+            Some(1)
+        }
+        fn tell_item(&mut self, peer: Option<u16>, type_id: u32, body: Vec<u8>) {
+            self.told.push((peer, type_id, body));
+        }
+    }
+
+    fn handed(source: &str) -> (Addons, Handed, Vec<Note>) {
+        let mut addons = Addons::new();
+        addons.add("test", "missions/test", source.as_bytes());
+        let mut host = Handed::default();
+        let notes = addons.load(&mut host, true);
+        (addons, host, notes)
+    }
+
+    /// `cvttsd2si` of 64 bits, of which the low 32 are used, where the
+    /// original (v1.15.33) reads a number; the low 32 bits of a whole one
+    /// where it reads an id.
+    #[test]
+    fn numbers_beyond_32_bits_are_cut_as_the_original_cuts_them() {
+        let (_, host, notes) = handed("local t, nan, far = matrix.identity(), 0 / 0, 2 ^ 32
+            server.setCharacterItem(1, far + 2, far + 15.5, true) server.setCharacterItem(1, nan, -1, true)
+            server.spawnFire(t, 1, 1, true, false, far + 7, 0) server.spawnFire(t, 1, 1, true, false, 1e300, 0)
+            server.despawnVehicle((1 << 32) + 5, true) server.despawnVehicle(-1, true) server.despawnVehicle(1.5, true)
+            server.spawnEquipment(t, far + 3, 0, 0) server.spawnEquipment(t, nan, 0, 0)
+            slot = server.getCharacterItem(1, far + 1)");
+        assert_eq!(notes, []);
+        assert_eq!(host.calls, [
+            "item 1 2 15", "item 1 0 4294967295", "fire 7", "fire 0", "despawn 5", "despawn 4294967295", "despawn 0", "equipment 3", "equipment 0",
+        ]);
+        // `sub_140504D90` compares the type unsigned.
+        let (_, host, notes) = handed("server.spawnEquipment(matrix.identity(), -1, 0, 0)");
+        assert!(host.calls.is_empty() && notes[0].text.contains("Invalid equipment type"), "{notes:?}");
+        // `sub_140502440`: the peer by a 32-bit cut, so that what does not
+        // fit is peer 0 and not everybody; the mood by a 64-bit one.
+        let (_, host, _) = handed("server.setAudioMood(0 / 0, 2 ^ 32 + 3) server.setAudioMood(1e30, 1e30) server.setAudioMood(-1.5, 2.5)");
+        let mood = |to: Option<u16>, mood: u32| (to, 174, mood.to_le_bytes().to_vec());
+        assert_eq!(host.told, [mood(Some(0), 3), mood(Some(0), 0), mood(None, 2)]);
+    }
+
+    /// `maxsd`, `minsd`: a height that is no number is the least one.
+    #[test]
+    fn a_height_that_is_no_number_is_the_least_one() {
+        let (_, host, notes) = handed("local at = matrix.translation(1, 0 / 0, 2) server.setPlayerPos(1, at) server.setVehiclePos(1, at)
+            server.setVehiclePos(1, matrix.translation(0, 1 / 0, 0))");
+        assert_eq!(notes, []);
+        assert_eq!(host.calls, ["player [1.0, -10000.0, 2.0]", "place 1 -10000", "place 1 20000"]);
+    }
+
+    /// `sub_1405FE990` pushes whole numbers.
+    #[test]
+    fn a_group_lists_its_vehicles_as_whole_numbers() {
+        let (addons, _, _) = handed("local list, ok = server.getVehicleGroup(1) kind = math.type(list[2]) .. list[2] none, no = server.getVehicleGroup(2) no = no == false and none == nil");
+        assert_eq!(global(&addons, "kind").as_string().map(|s| s.to_string_lossy()).as_deref(), Some("integer4"));
+        assert_eq!(global(&addons, "no"), Value::Boolean(true));
+    }
+
+    /// `sub_140507200` (label) and `sub_140506650` (object) of v1.15.33.
+    #[test]
+    fn map_places_go_through_an_f32_and_a_labels_nil_colour_is_0() {
+        let (_, host, notes) = handed("server.addMapLabel(-1, 1, 2, 'n', 0.1, 1e300, nil, 300, nil, nil) server.addMapLabel(-1, 1, 2, 'n', 1, 2)
+            server.addMapObject(-1, 1, 0, 0, 0.1, 2, 0.3, 4, 0, 0, 'l', 5, 'h', nil, 7, nil, nil)");
+        assert_eq!(notes, []);
+        let f64_at = |k: usize, at: usize| f64::from_le_bytes(host.told[k].2[at..at + 8].try_into().unwrap());
+        assert_eq!([f64_at(0, 2), f64_at(0, 10), f64_at(0, 18)], [f64::from(0.1f32), 50.0, f64::INFINITY]);
+        assert!(host.told[0].2.ends_with(&[0, 255, 0, 0]) && host.told[1].2.ends_with(&[0, 0, 0, 255]));
+        assert_eq!([f64_at(2, 8), f64_at(2, 24), f64_at(2, 32), f64_at(2, 48)], [f64::from(0.1f32), 2.0, f64::from(0.3f32), 4.0]);
+        assert!(host.told[2].2.ends_with(&[220, 7, 0, 255]));
+    }
+
+    /// `sub_1406008B0`: the inverse of the matrix, not only its directions.
+    #[test]
+    fn a_transform_area_is_as_large_as_its_matrix_makes_it() {
+        let (addons, _, notes) = handed("local big = matrix.identity() big[1] = 2
+            local at = matrix.translation
+            a = server.isInTransformArea(at(1.5, 0, 0), big, 2, 2, 2) b = server.isInTransformArea(at(1.5, 0, 0), matrix.identity(), 2, 2, 2)
+            c = server.isInTransformArea(at(0, 0, 0), matrix.identity(), -1, 2, 2) d = server.isInTransformArea(at(0, 0, 0), at(0, 0, 0 / 0), 2, 2, 2)");
+        assert_eq!(notes, []);
+        assert_eq!(["a", "b", "c", "d"].map(|k| global(&addons, k) == Value::Boolean(true)), [true, false, false, false]);
+    }
+
+    /// `sub_1402441B0`: the place as f32, the moon's grid mirrored and what
+    /// is above 128 km rolled out.
+    #[test]
+    fn the_place_in_space_is_the_maps() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.05);
+        assert_eq!(astro_place([0.1, 5.0, -7.0]), [0.1, 5.0, -7.0]);
+        assert_eq!(astro_place([190_000.0, 80_000.0, 3.0]), [10_000.0, 490_159.25, 3.0]);
+        // Left of the middle is the start of the roll, right of it its end.
+        assert!(near(astro_place([40_000.0, 128_000.01, 1.0]), [40_000.0, 128_000.0, 1.0]));
+        assert!(near(astro_place([100_000.0, 188_000.0, 1.0]), [40_000.0, 285_079.63, 1.0]), "{:?}", astro_place([100_000.0, 188_000.0, 1.0]));
+        assert!(astro_place([f64::NAN; 3]).iter().all(|v| v.is_nan()));
+        let (addons, _, notes) = handed("x, y, z = matrix.position(server.getAstroPos(matrix.translation(190000, 80000, 3)))");
+        assert_eq!((notes, number(global(&addons, "x")), number(global(&addons, "y"))), (vec![], 10_000.0, 490_159.25));
+    }
+
+    /// `sub_14016EA40`: the value is looked at first, the key is read by
+    /// `strtoul`; a text ends at its first NUL.
+    #[test]
+    fn a_matrix_is_read_as_the_original_reads_it() {
+        for (key, number) in [("7", 7), (" +3", 3), ("-1", u32::MAX), ("-4294967295", 1), ("4294967297", u32::MAX), ("1.5", 1), ("x", 0), ("", 0), ("\x0b\t2z", 2)] {
+            assert_eq!(strtoul(key.as_bytes()), number, "{key:?}");
+        }
+        let failed = |table: &str| handed(&format!("matrix.position({table})")).2.first().map(|n| n.text.clone()).unwrap_or_default();
+        assert!(failed("{x = 'y'}").contains("bad value in matrix: y"));
+        assert!(failed("{true}").contains("bad value in matrix:"));
+        assert!(failed("{[17] = 1}").contains("matrix index out of range: 17"));
+        assert!(failed("{x = 1}").contains("matrix index out of range: x"));
+        assert!(failed("nil").contains("matrix was nil") && failed("3").contains("bad matrix input type"));
+        let (addons, _, notes) = handed("x, y, z = matrix.position({['+13'] = '4', [' 14'] = 5, ['15\\0x'] = 6})");
+        assert_eq!((notes, ["x", "y", "z"].map(|k| number(global(&addons, k)))), (vec![], [4.0, 5.0, 6.0]));
+        let (_, game, _) = one("server.announce('a\\0b', 'c\\0d')");
+        assert_eq!(game.said, [("a".into(), "c".into(), None)]);
     }
 }

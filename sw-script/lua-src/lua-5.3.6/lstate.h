@@ -144,6 +144,8 @@ typedef struct global_State {
   stringtable strt;  /* hash table for strings */
   TValue l_registry;
   unsigned int seed;  /* randomized seed for hashes */
+  lua_Unsigned swkey[2];  /* stormworks-rs: of the string table (lstring.c) */
+  lu_byte swkeyed;  /* whether it goes by them */
   lu_byte currentwhite;
   lu_byte gcstate;  /* state of garbage collector */
   lu_byte gckind;  /* kind of GC running */
@@ -199,6 +201,7 @@ struct lua_State {
   unsigned short nCcalls;  /* number of nested C calls */
   l_signalT hookmask;
   lu_byte allowhook;
+  lu_byte swfar;  /* stormworks-rs: see swwatch.h */
 };
 
 

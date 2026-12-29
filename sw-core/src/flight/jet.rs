@@ -572,8 +572,8 @@ pub fn links(fittings: &[Fitting], occupant: impl Fn([i32; 3]) -> Option<usize>)
 }
 
 fn follow(fittings: &[Fitting], occupant: &impl Fn([i32; 3]) -> Option<usize>, cell: [i32; 3], way: [i32; 3], visited: &mut Vec<usize>, found: &mut impl FnMut(usize)) {
-    let beyond = [cell[0] + way[0], cell[1] + way[1], cell[2] + way[2]];
-    let back = [-way[0], -way[1], -way[2]];
+    let beyond = crate::blueprint::next_cell(cell, way);
+    let back = way.map(i32::wrapping_neg);
     let Some(b) = occupant(beyond).filter(|b| *b < fittings.len() && !visited.contains(b)) else { return };
     let other = &fittings[b];
     if other.prev.iter().any(|face| other.face(face) == (beyond, back)) {

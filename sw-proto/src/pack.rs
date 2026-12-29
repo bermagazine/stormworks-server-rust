@@ -56,9 +56,19 @@ pub fn pack(data: &[u8]) -> Vec<u8> {
 /// short to hold a length, the stream is damaged, or what it yields is not
 /// exactly as long as the block says - or longer than [`MAX_UNPACKED`].
 pub fn unpack(block: &[u8]) -> Option<Vec<u8>> {
+    unpack_up_to(block, MAX_UNPACKED)
+}
+
+/// The same of a block this server made itself, as those of its save:
+/// [`pack`] has no limit either.
+pub fn unpack_own(block: &[u8]) -> Option<Vec<u8>> {
+    unpack_up_to(block, u32::MAX as usize)
+}
+
+fn unpack_up_to(block: &[u8], most: usize) -> Option<Vec<u8>> {
     let (len, stream) = block.split_first_chunk::<4>()?;
     let len = u32::from_le_bytes(*len) as usize;
-    if len > MAX_UNPACKED {
+    if len > most {
         return None;
     }
     let data = decompress_to_vec_zlib_with_limit(stream, len).ok()?;

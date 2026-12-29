@@ -584,6 +584,34 @@ impl Hook {
             at += size;
         }
     }
+
+    /// The other way about.
+    pub fn read_state(&mut self, state: &[u8], bools: &mut [bool], numbers: &mut [f32], composites: &mut [crate::chip::Composite]) {
+        let Some(fields) = classes::state_fields(CLASS_ROPE_HOOK) else { return };
+        if state.len() != 4 + fields.iter().map(|f| f.kind.size()).sum::<usize>() {
+            return;
+        }
+        let mut at = 4;
+        for field in fields {
+            match (field.name, field.kind) {
+                ("output_float", StateKind::SlotFloat) => self.lengths[0] = crate::state::f32_at(state, at + 4),
+                ("output_float_secondary", StateKind::SlotFloat) => self.lengths[1] = crate::state::f32_at(state, at + 4),
+                ("bool_a_to_b", StateKind::Bool) => self.a_to_b = state[at] != 0,
+                ("bool_b_to_a", StateKind::Bool) => self.b_to_a = state[at] != 0,
+                _ => {
+                    if let Some(place) = slots(self.subtype).iter().position(|s| s.2.field() == field.name).and_then(|i| self.places.get(i).copied()) {
+                        match field.kind {
+                            StateKind::SlotBool => bools[place as usize] = state[at + 4] != 0,
+                            StateKind::SlotFloat => numbers[place as usize] = crate::state::f32_at(state, at + 4),
+                            StateKind::SlotComposite => composites[place as usize] = crate::state::composite_at(state, at + 4),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            at += field.kind.size();
+        }
+    }
 }
 
 #[cfg(test)]

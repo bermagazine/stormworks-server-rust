@@ -1318,6 +1318,71 @@ impl Parts {
             _ => {}
         }
     }
+
+    /// The other way about: [`Parts::write_state`], [`Parts::write_torque`]
+    /// and [`Parts::write_pipes`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_state(&mut self, index: u32, state: &[u8], bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], power: &mut Grid, net: &mut crate::drive::torque::Net, fluids: &mut crate::fluid::net::Fluids) {
+        use crate::state::{f32_at, f64_at, u32_at};
+        self.seed(index, state);
+        let Some(p) = self.list.get_mut(index as usize) else { return };
+        let oil: [usize; 7];
+        let (at, electric, len): (&[usize], Option<usize>, usize) = if p.class == CLASS_OIL_RIG {
+            oil = OIL_SLOTS.map(|name| field_at(CLASS_OIL_RIG, name).unwrap_or(usize::MAX));
+            (&oil[..], None, state_len(CLASS_OIL_RIG))
+        } else {
+            layout(p.class)
+        };
+        if state.len() != len || at.len() != p.places.len() {
+            return;
+        }
+        for ((&at, &place), &(_, kind)) in at.iter().zip(&p.places).zip(slots(p.class, 0).unwrap_or(&[])) {
+            match kind {
+                ON_OFF => bools[place as usize] = state[at + 4] != 0,
+                NUMBER => numbers[place as usize] = f32_at(state, at + 4),
+                _ => composites[place as usize] = crate::state::composite_at(state, at + 4),
+            }
+        }
+        if let Some(at) = electric {
+            power::read_slot(state, at, power.slots.get_mut(p.electric as usize));
+        }
+        match &mut p.work {
+            Work::Heater { heat_factor, value_bool } => {
+                *heat_factor = f32_at(state, 25);
+                *value_bool = state[29] != 0;
+                p.damage_counter = u32_at(state, 30);
+            }
+            Work::Sign { value_bool } => *value_bool = state[25] != 0,
+            Work::Magall(m) => m.is_attracting = state[38] != 0,
+            Work::OilRig { rps, rig, torque, .. } => {
+                let place = |name: &str| field_at(CLASS_OIL_RIG, name).filter(|at| *at < state.len());
+                let number = |name: &str| place(name).map(|at| f32_at(state, at));
+                rig.slider = number("slider_pos").unwrap_or(rig.slider);
+                *rps = number("rps").unwrap_or(*rps);
+                rig.bore = number("well_head_bore_depth").unwrap_or(rig.bore);
+                if let Some(at) = place("well_head_anchored") {
+                    rig.anchored = state[at] != 0;
+                }
+                if let Some(at) = place("well_head_constraint_transform") {
+                    for (k, v) in rig.anchor.iter_mut().enumerate() {
+                        *v = f64_at(state, at + 8 * k);
+                    }
+                }
+                if let Some(at) = place("rps").map(|at| at + 4) {
+                    for (k, v) in rig.volumes.iter_mut().enumerate() {
+                        crate::steam::read_volume(v, state.get(at + 64 * k..at + 64 * (k + 1)));
+                    }
+                }
+                if let Some(at) = place("input_torque") {
+                    crate::drive::train::read_slot(state, at, net.slots.get_mut(*torque as usize));
+                    for (slot, at) in rig.pipes.iter().zip([at - 24, at - 12]) {
+                        crate::fluid::net::Fluids::read_slot_state(state, at, fluids.slots.get_mut(*slot as usize));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

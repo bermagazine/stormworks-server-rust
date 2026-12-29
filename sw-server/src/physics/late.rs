@@ -37,7 +37,7 @@ impl Physics {
             }
             // The handheld ones are as the players' last tick left them.
             records.append(&mut self.board.on_foot);
-            match_radios(records, &mut self.board.heard);
+            match_radios(records, &mut self.board.heard, &mut self.board.matching);
             for vehicle in vehicles.iter_mut() {
                 if let Some(logic) = vehicle.logic.as_mut().filter(|l| l.has_radios()) {
                     logic.hear_radios(vehicle.id, &self.board.heard);

@@ -1279,6 +1279,12 @@ impl Space {
     }
 
     /// Takes a vehicle out of the world.
+    /// Before many bodies are removed: Bullet looks for the pairs of each
+    /// among all there are.
+    pub fn forget_pairs(&mut self, bodies: &[BodyId]) {
+        self.bullet_forget_pairs(bodies);
+    }
+
     pub fn remove(&mut self, body: BodyId) {
         if self.bullet.is_some() {
             self.bullet_remove(body.0);
@@ -1818,6 +1824,12 @@ impl Space {
                 return Some(position);
             }
         }
+        self.joint_place(joint)
+    }
+
+    /// The same by where the joint's two bodies are now: Bullet knows a
+    /// slider's place only from its next step on.
+    pub fn joint_place(&self, joint: JointId) -> Option<f64> {
         let j = self.world.impulse_joints.get(joint.0)?;
         let (b1, b2) = (self.world.bodies.get(j.body1())?, self.world.bodies.get(j.body2())?);
         let (f1, f2) = (&j.data.local_frame1, &j.data.local_frame2);
@@ -2415,6 +2427,18 @@ impl Space {
             self.bullet_set_frame(body.0, centre, [x, y, z, w], [at_origin.x, at_origin.y, at_origin.z], spin);
         }
         self.body_seen(body.0);
+    }
+
+    /// Whose the body is, any number: what there is not enough of in a step
+    /// for a crowd of bodies is shared out by owner (sw-bullet's `set_owner`).
+    pub fn set_owner(&mut self, body: BodyId, owner: u64) {
+        self.bullet_owner(body, (owner.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33).max(1) as u32);
+    }
+
+    /// The mark of its owner, the same for all that are his; 0 for none, and
+    /// without Bullet.
+    pub fn owner_mark(&self, body: BodyId) -> u32 {
+        self.bullet_owned_by(body)
     }
 
     /// Rouses a body at rest.

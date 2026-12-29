@@ -370,7 +370,7 @@ pub mod sea_floor {
         let mut near: Vec<(f32, f32)> = Vec::new();
         let mut strongest = 0.0f32;
         for &(x, y, depth) in islands {
-            let (dx, dz) = ((4 * x - gx) as f32, (4 * y - gz) as f32);
+            let (dx, dz) = ((4 * x).wrapping_sub(gx) as f32, (4 * y).wrapping_sub(gz) as f32);
             let pull = (1.0 - ((dx * dx + dz * dz).sqrt() / REACH).powf(1.5)).clamp(0.0, 1.0);
             if pull > 0.0 {
                 strongest = strongest.max(pull);
@@ -550,15 +550,22 @@ pub mod sea_floor {
         triangles_of(&heights(islands, tile_x, tile_y), tile_x, tile_y)
     }
 
+    /// The first grid point of a tile along one axis; a tile may be as far
+    /// off as an int goes.
+    fn first_point(tile: i32) -> i32 {
+        4i32.wrapping_mul(tile).wrapping_sub(2)
+    }
+
     /// The five by five grid points of a tile, by row (z) and column (x):
     /// each worked out once, over all the world's islands.
     fn heights(islands: &[Island], tile_x: i32, tile_y: i32) -> [[f32; 5]; 5] {
-        let at = |row: usize, col: usize| height(islands, 4 * tile_x - 2 + col as i32, 4 * tile_y - 2 + row as i32);
+        let (gx0, gz0) = (first_point(tile_x), first_point(tile_y));
+        let at = |row: usize, col: usize| height(islands, gx0 + col as i32, gz0 + row as i32);
         std::array::from_fn(|row| std::array::from_fn(|col| at(row, col)))
     }
 
     fn triangles_of(heights: &[[f32; 5]; 5], tile_x: i32, tile_y: i32) -> Vec<[f64; 3]> {
-        let (gx0, gz0) = (4 * tile_x - 2, 4 * tile_y - 2);
+        let (gx0, gz0) = (first_point(tile_x), first_point(tile_y));
         let corner = |gx: i32, gz: i32| [f64::from(gx) * GRID, f64::from(heights[(gz - gz0) as usize][(gx - gx0) as usize]), f64::from(gz) * GRID];
         let mut out = Vec::with_capacity(4 * 4 * 2 * 3);
         for cell_z in 0..4 {
@@ -586,7 +593,7 @@ pub mod sea_floor {
     pub fn patches(islands: &[Island], tile_x: i32, tile_y: i32) -> Vec<(Vec<[f64; 3]>, [f64; 3])> {
         let points = heights(islands, tile_x, tile_y);
         let all = triangles_of(&points, tile_x, tile_y);
-        let (gx0, gz0) = (4 * tile_x - 2, 4 * tile_y - 2);
+        let (gx0, gz0) = (first_point(tile_x), first_point(tile_y));
         (0..4)
             .map(|k| {
                 let (px, pz) = (k % 2, k / 2);

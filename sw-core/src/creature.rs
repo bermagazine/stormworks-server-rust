@@ -1170,7 +1170,10 @@ impl Creature {
             let lost = (body.health * 100.0 + 0.5).floor() as i32;
             body.incapacitated = (body.incapacitated + lost).max(301);
         }
-        body.health = body.health.clamp(0.0, body.max_health);
+        // `maxss`, `minss`: a script's scale may leave it a most below 0, or
+        // none at all.
+        let health = body.health.max(0.0);
+        body.health = if health < body.max_health { health } else { body.max_health };
         body.oxygen = body.oxygen.clamp(0.0, 100.0);
         if body.last_health > 0.0 && body.health <= 0.0 {
             fared.died = true;
@@ -1453,6 +1456,21 @@ mod tests {
         assert_eq!((body.health, body.incapacitated), (0.0, 33_000));
         // That its time runs is not told.
         assert_eq!((c.fare(&mut body, &AIR, &mut || 4, &mut deeds, false).tell, body.incapacitated), (false, 32_999));
+    }
+
+    /// A script may spawn one of a scale below 0 or that is no number: its
+    /// most is then, as `maxss` and `minss` leave it, its health.
+    #[test]
+    fn one_of_an_odd_scale_is_dead_and_no_more() {
+        for most in [-300.0, f32::NEG_INFINITY, f32::NAN] {
+            let mut c = Creature::new(0, 1, -1.0, FRAME.at).unwrap();
+            let mut body = Body { health: most, max_health: most, last_health: most, ..whole() };
+            for _ in 0..3 {
+                c.fare(&mut body, &AIR, &mut || 4, &mut Vec::new(), true);
+            }
+            assert_eq!(body.health.to_bits(), most.to_bits());
+            assert!(!c.alive);
+        }
     }
 
     /// A bed heals, takes radiation away and brings the dead back; any other

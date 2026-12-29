@@ -31,7 +31,9 @@
 //! Each load and `onTick` call has the original's wall-clock limit: a
 //! wrapping `u32` millisecond difference greater than 1000. The hook checks
 //! every 100 Lua instructions and on function returns. Lua's C library is
-//! checked only after the call returns, as in the original.
+//! checked only after the call returns, as in the original; with a lowered
+//! limit ([`TIME_LIMIT_MS`]) also inside it. What scripts hold in memory is
+//! bounded always, which the original's is not ([`room`]).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed};
@@ -48,6 +50,8 @@ pub mod addon;
 pub mod component;
 pub mod playlist;
 pub mod requests;
+pub mod bin;
+pub mod room;
 pub mod savedata;
 pub mod turn;
 
@@ -64,6 +68,11 @@ thread_local! {
 /// The clock scripts' time is taken by: it stands while this thread waits
 /// for its turn ([`turn::waited`]).
 fn monotonic_millis() -> u32 {
+    #[cfg(test)]
+    if let Some(looks) = tests::LOOKS.get() {
+        tests::LOOKS.set(Some(looks + 1));
+        return looks;
+    }
     CLOCK_ORIGIN.with(|(origin, waited)| origin.elapsed().saturating_sub(turn::waited() - *waited).as_millis() as u32)
 }
 
@@ -72,14 +81,31 @@ fn monotonic_millis() -> u32 {
 /// "lag machine" of 1512 endless scripts froze a server for 1512 s).
 pub static TIME_LIMIT_MS: AtomicU32 = AtomicU32::new(SCRIPT_TIMEOUT_MS);
 
+fn time_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = tests::LIMIT.get() {
+        return limit;
+    }
+    TIME_LIMIT_MS.load(Relaxed)
+}
+
 fn time_limit_exceeded(now: u32, started: u32) -> bool {
-    now.wrapping_sub(started) > TIME_LIMIT_MS.load(Relaxed)
+    now.wrapping_sub(started) > time_limit()
+}
+
+/// Whether the limit is a lowered one: only then is anything stopped that
+/// the original would let go on.
+fn guarded() -> bool {
+    time_limit() < SCRIPT_TIMEOUT_MS
 }
 
 thread_local! {
     /// The shared values of the script whose text or `onTick` runs on this
     /// thread now, for [`limit_hook`].
     static RUNNING: Cell<*const Shared> = const { Cell::new(std::ptr::null()) };
+    /// Whether it was stopped for its time already: what Lua still does then
+    /// (the trace of the error) is not stopped again.
+    static STOPPED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Marks a script as the one running on this thread while it lives.
@@ -87,6 +113,7 @@ struct Running(*const Shared);
 
 impl Running {
     fn new(shared: &Arc<Shared>) -> Running {
+        STOPPED.set(false);
         Running(RUNNING.with(|r| r.replace(Arc::as_ptr(shared))))
     }
 }
@@ -112,19 +139,103 @@ unsafe extern "C-unwind" fn limit_hook(state: *mut ffi::lua_State, ar: *mut ffi:
     if unsafe { (*ar).event } == ffi::LUA_HOOKCOUNT {
         shared.instructions.fetch_add(i64::from(HOOK_EVERY), Relaxed);
     }
-    if !time_limit_exceeded(monotonic_millis(), shared.started.load(Relaxed)) {
+    // SAFETY: `ar` is the hook's own record.
+    unsafe { look(state, shared, || {
+        ffi::lua_getinfo(state, c"l".as_ptr(), ar);
+        (*ar).currentline
+    }) }
+}
+
+/// The error a script ends with when its time is over, if it is; `line`
+/// tells where it was.
+///
+/// SAFETY: `state` is the running script's, and nothing that needs dropping
+/// is alive in the caller, since `lua_error` jumps.
+unsafe fn look(state: *mut ffi::lua_State, shared: &Shared, line: impl FnOnce() -> std::ffi::c_int) {
+    if !time_limit_exceeded(monotonic_millis(), shared.started.load(Relaxed)) || STOPPED.replace(true) {
         return;
     }
-    // SAFETY: `ar` is the hook's own record; what is pushed is a string
-    // and nothing that needs dropping is alive when `lua_error` jumps.
+    let text = format!("max execution time exceeded (1000ms). stopped at line {}", line());
+    // SAFETY: what is pushed is a copy, and the text is gone then.
+    unsafe { raise(state, text) }
+}
+
+/// SAFETY: as [`look`].
+pub(crate) unsafe fn raise(state: *mut ffi::lua_State, text: String) {
+    // SAFETY: by the caller. In the middle of an instruction there is no
+    // place on the stack yet.
     unsafe {
-        ffi::lua_getinfo(state, c"l".as_ptr(), ar);
-        let text = format!("max execution time exceeded (1000ms). stopped at line {}", (*ar).currentline);
+        ffi::lua_checkstack(state, 4);
         ffi::lua_pushlstring(state, text.as_ptr().cast(), text.len());
         drop(text);
         ffi::lua_error(state);
     }
 }
+
+/// The line the innermost function of the script's own is at.
+///
+/// SAFETY: `state` is a running one.
+pub(crate) unsafe fn script_line(state: *mut ffi::lua_State) -> std::ffi::c_int {
+    // SAFETY: the record is filled by `lua_getstack` before it is read.
+    unsafe {
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        for level in 0..3 {
+            if ffi::lua_getstack(state, level, &mut ar) == 0 {
+                break;
+            }
+            ffi::lua_getinfo(state, c"l".as_ptr(), &mut ar);
+            if ar.currentline >= 0 {
+                return ar.currentline;
+            }
+        }
+        -1
+    }
+}
+
+extern "C" {
+    /// Called now and then by what may take long inside Lua
+    /// (`lua-src/lua-5.3.6/lstrlib.c`).
+    static mut sw_lua_steps: Option<unsafe extern "C-unwind" fn(*mut ffi::lua_State)>;
+    /// Asked where Lua cannot be left by an error (`ltable.c`).
+    static mut sw_lua_over: Option<extern "C" fn() -> std::ffi::c_int>;
+}
+
+/// Whether [`library_steps`] would stop the script that runs on this thread,
+/// or did.
+extern "C" fn library_over() -> std::ffi::c_int {
+    let shared = RUNNING.with(Cell::get);
+    // SAFETY: as in `limit_hook`.
+    let over = !shared.is_null() && guarded() && unsafe { &*shared }.leaves_off();
+    std::ffi::c_int::from(over || component::is_over())
+}
+
+/// The time of the script that runs on this thread, looked at inside Lua's
+/// own functions: always of a mod's part's ([`component`]), of a
+/// microprocessor's only with a lowered limit - the original looks at it
+/// between instructions, and a pattern that takes minutes holds its server.
+unsafe extern "C-unwind" fn library_steps(state: *mut ffi::lua_State) {
+    // SAFETY: Lua calls it with the running state; `RUNNING` as in
+    // `limit_hook`.
+    unsafe {
+        component::look(state);
+        let shared = RUNNING.with(Cell::get);
+        if !shared.is_null() && guarded() {
+            look(state, &*shared, || script_line(state));
+        }
+    }
+}
+
+/// Has [`library_steps`] called from now on.
+pub(crate) fn watch_library() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    // SAFETY: set once; Lua reads it on any thread, where a state that is
+    // neither's finds nothing and goes on.
+    SET.call_once(|| unsafe {
+        sw_lua_steps = Some(library_steps);
+        sw_lua_over = Some(library_over);
+    });
+}
+
 /// The longest script: the original's reader of a vehicle cuts every text
 /// off after this many bytes.
 pub const SOURCE_LIMIT: usize = 8192;
@@ -209,6 +320,8 @@ struct Shared {
     /// and the screen's width and height in pixels.
     in_draw: AtomicBool,
     screen: [AtomicU32; 2],
+    /// Whether something was left undone in an `onDraw` ([`library_over`]).
+    left_off: AtomicBool,
     input_bools: AtomicU32,
     input_numbers: [AtomicU32; CHANNELS],
     output_bools: AtomicU32,
@@ -224,9 +337,60 @@ struct Shared {
     asks: AtomicBool,
 }
 
+impl Shared {
+    fn new(properties: Arc<[Property]>, room: Arc<room::Room>) -> Shared {
+        Shared {
+            in_tick: AtomicBool::new(false),
+            in_draw: AtomicBool::new(false),
+            screen: [AtomicU32::new(0), AtomicU32::new(0)],
+            left_off: AtomicBool::new(false),
+            input_bools: AtomicU32::new(0),
+            input_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
+            output_bools: AtomicU32::new(0),
+            output_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
+            instructions: AtomicI64::new(0),
+            started: AtomicU32::new(0),
+            properties,
+            asked: requests::Asked::new(room),
+            asks: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether what cannot be stopped is to be left undone. The script goes
+    /// on after an `onDraw` that took too long, and would miss it: there it
+    /// has the same time once more, and is stopped for good after that.
+    fn leaves_off(&self) -> bool {
+        let taken = monotonic_millis().wrapping_sub(self.started.load(Relaxed));
+        if !self.in_draw.load(Relaxed) {
+            return taken > time_limit();
+        }
+        let over = taken > 2 * time_limit();
+        self.left_off.fetch_or(over, Relaxed);
+        over
+    }
+}
+
+/// A script's state, and what is looked up in it every tick.
+struct State {
+    lua: Lua,
+    globals: Table,
+    on_tick: mlua::String,
+}
+
+impl State {
+    fn new(shared: &Arc<Shared>) -> mlua::Result<State> {
+        let lua = sandbox(shared)?;
+        Ok(State { globals: lua.globals(), on_tick: lua.create_string("onTick")?, lua })
+    }
+}
+
 /// One script block.
 pub struct Script {
-    lua: Lua,
+    /// None of one that was stopped, unless it still waits for answers.
+    state: Option<State>,
+    /// What it holds of its vehicle's memory, and what its state is allowed.
+    held: room::Held,
+    limit: usize,
     shared: Arc<Shared>,
     /// The text as it was run.
     source: Arc<[u8]>,
@@ -247,6 +411,12 @@ impl std::fmt::Debug for Script {
     }
 }
 
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
 /// A copy starts anew, as the script of a vehicle that is put into the
 /// world does: the same text and properties and a state of its own, in
 /// which the text is run again. What the script had in its variables is
@@ -254,11 +424,7 @@ impl std::fmt::Debug for Script {
 /// vehicle). One that was stopped stays stopped.
 impl Clone for Script {
     fn clone(&self) -> Script {
-        let mut copy = Script::new(&self.source[..], self.shared.properties.clone());
-        if self.failed.is_some() {
-            (copy.failed, copy.stopped) = (self.failed.clone(), self.stopped);
-        }
-        copy
+        self.again(&Default::default(), &Default::default())
     }
 }
 
@@ -279,42 +445,117 @@ impl Script {
     /// that cannot be loaded is there all the same, stopped, with the
     /// reason in [`Script::error`].
     pub fn new(source: impl AsRef<[u8]>, properties: impl Into<Arc<[Property]>>) -> Script {
+        Script::within(source, properties, &Default::default(), &Default::default())
+    }
+
+    /// [`Script::new`] for one of a vehicle's scripts, which share `room`,
+    /// and of a document's, which share the time they may take to load.
+    pub fn within(source: impl AsRef<[u8]>, properties: impl Into<Arc<[Property]>>, room: &Arc<room::Room>, loading: &room::Loading) -> Script {
         let source = source.as_ref();
         let source = &source[..source.len().min(SOURCE_LIMIT)];
         let source: Arc<[u8]> = source[..source.iter().position(|b| *b == 0).unwrap_or(source.len())].into();
-        let shared = Arc::new(Shared {
-            in_tick: AtomicBool::new(false),
-            in_draw: AtomicBool::new(false),
-            screen: [AtomicU32::new(0), AtomicU32::new(0)],
-            input_bools: AtomicU32::new(0),
-            input_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
-            output_bools: AtomicU32::new(0),
-            output_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
-            instructions: AtomicI64::new(0),
-            started: AtomicU32::new(0),
-            properties: properties.into(),
-            asked: Default::default(),
-            asks: AtomicBool::new(false),
-        });
-        let lua = match sandbox(&shared) {
-            Ok(lua) => lua,
+        let mut script = Script::unborn(source, properties.into(), room);
+        if !script.held.has_room() {
+            script.fail("not enough memory for another script".into(), STOPPED_AT_LOAD);
+            return script;
+        }
+        if guarded() && loading.is_over() {
+            script.fail("stopped: the scripts of this vehicle take too long to load".into(), STOPPED_AT_LOAD);
+            return script;
+        }
+        match State::new(&script.shared) {
+            Ok(state) => script.state = Some(state),
             Err(e) => {
-                let failed = Some(format!("the script's state could not be made: {e}"));
-                return Script { lua: Lua::new(), shared, source, failed, stopped: STOPPED_AT_LOAD, worst: 0, draw_failed: None, under_way: Default::default() };
+                script.fail(format!("the script's state could not be made: {e}"), STOPPED_AT_LOAD);
+                return script;
             }
-        };
-        let mut script = Script { lua, shared, source, failed: None, stopped: 0, worst: 0, draw_failed: None, under_way: Default::default() };
+        }
+        let (started, waited) = (Instant::now(), turn::waited());
         // Text only: a compiled chunk can be made to do anything.
-        script.shared.started.store(monotonic_millis(), Relaxed);
-        script.shared.instructions.store(0, Relaxed);
-        let running = Running::new(&script.shared);
-        let loaded = script.lua.load(&script.source[..]).set_name("=script").set_mode(ChunkMode::Text).exec();
-        drop(running);
-        script.worst = script.shared.instructions.load(Relaxed);
+        let loaded = script.run(|state, source| state.lua.load(source).set_name("=script").set_mode(ChunkMode::Text).exec());
         if let Err(e) = loaded {
-            (script.failed, script.stopped) = (Some(reason(&e)), STOPPED_AT_LOAD);
+            script.fail(reason(&e), STOPPED_AT_LOAD);
+        }
+        loading.took(started.elapsed().saturating_sub(turn::waited() - waited), script.timed_out());
+        // However little it is: there may be thousands of them.
+        if let Some(state) = &script.state {
+            script.held.hold(state.lua.used_memory());
         }
         script
+    }
+
+    /// Without a state yet.
+    fn unborn(source: Arc<[u8]>, properties: Arc<[Property]>, room: &Arc<room::Room>) -> Script {
+        Script {
+            state: None,
+            held: room::Held::none(room.clone()),
+            limit: 0,
+            shared: Arc::new(Shared::new(properties, room.clone())),
+            source,
+            failed: None,
+            stopped: 0,
+            worst: 0,
+            draw_failed: None,
+            under_way: Default::default(),
+        }
+    }
+
+    /// A copy of it (see [`Clone`]) for another vehicle, whose scripts
+    /// share `room`. The text of one that was stopped is not run again,
+    /// unless it asks for something as it is.
+    pub fn again(&self, room: &Arc<room::Room>, loading: &room::Loading) -> Script {
+        let properties = self.shared.properties.clone();
+        let mut copy = if self.failed.is_none() || self.shared.asks.load(Relaxed) && !self.timed_out() {
+            Script::within(&self.source[..], properties, room, loading)
+        } else {
+            Script::unborn(self.source.clone(), properties, room)
+        };
+        if let Some(why) = &self.failed {
+            copy.fail(why.clone(), self.stopped);
+        }
+        copy
+    }
+
+    /// Runs something of the script with its bounds: its time runs from now
+    /// on.
+    fn run<R>(&mut self, work: impl FnOnce(&State, &[u8]) -> mlua::Result<R>) -> mlua::Result<R> {
+        self.shared.started.store(monotonic_millis(), Relaxed);
+        self.go_on(work)
+    }
+
+    /// The same without its time beginning anew.
+    fn go_on<R>(&mut self, work: impl FnOnce(&State, &[u8]) -> mlua::Result<R>) -> mlua::Result<R> {
+        let Some(state) = &self.state else { return Err(mlua::Error::runtime("no script")) };
+        let limit = self.held.limit();
+        if limit != self.limit {
+            let _ = state.lua.set_memory_limit(limit);
+            self.limit = limit;
+        }
+        self.shared.instructions.store(0, Relaxed);
+        let running = Running::new(&self.shared);
+        let result = work(state, &self.source);
+        drop(running);
+        self.held.hold_about(state.lua.used_memory());
+        self.worst = self.worst.max(self.shared.instructions.load(Relaxed));
+        result
+    }
+
+    /// It is stopped for good, and what it holds goes, unless answers to
+    /// its requests may still come.
+    fn fail(&mut self, why: String, stopped: u32) {
+        (self.failed, self.stopped) = (Some(why), stopped);
+        if !self.shared.asks.load(Relaxed) {
+            self.let_go();
+        }
+    }
+
+    /// Its state goes, with what it holds.
+    fn let_go(&mut self) {
+        let none = room::Held::none(self.held.room().clone());
+        let held = std::mem::replace(&mut self.held, none);
+        if let Some(state) = self.state.take() {
+            bin::close(state, held);
+        }
     }
 
     /// Why the script does not run any more, if it does not.
@@ -338,7 +579,7 @@ impl Script {
     /// microcontroller had a script that ran too long).
     pub fn stop(&mut self, why: &str) {
         if self.failed.is_none() {
-            (self.failed, self.stopped) = (Some(why.to_owned()), STOPPED_IN_TICK);
+            self.fail(why.to_owned(), STOPPED_IN_TICK);
         }
     }
 
@@ -371,12 +612,10 @@ impl Script {
         self.under_way.start(&self.shared.asked);
         while let Some((port, request, reply)) = self.under_way.answered() {
             // One without `httpReply` is not told.
-            let Ok(Value::Function(told)) = self.lua.globals().get::<Value>("httpReply") else { continue };
-            let running = Running::new(&self.shared);
-            let called = self.lua.create_string(&request).and_then(|request| told.call::<()>((port, request, self.lua.create_string(&reply)?)));
-            drop(running);
+            let Some(Ok(Value::Function(told))) = self.state.as_ref().map(|state| state.globals.get::<Value>("httpReply")) else { continue };
+            let called = self.go_on(|State { lua, .. }, _| told.call::<()>((port, lua.create_string(&request)?, lua.create_string(&reply)?)));
             if let Err(e) = called {
-                (self.failed, self.stopped) = (Some(reason(&e)), STOPPED_IN_REPLY);
+                self.fail(reason(&e), STOPPED_IN_REPLY);
             }
         }
     }
@@ -388,8 +627,8 @@ impl Script {
         self.shared.started.store(monotonic_millis(), Relaxed);
         // Looked up by its name every tick: a script may define it late,
         // or put something else in its place.
-        let on_tick = match self.lua.globals().get::<Value>("onTick") {
-            Ok(Value::Function(on_tick)) => on_tick,
+        let on_tick = match self.state.as_ref().map(|state| state.globals.get::<Value>(&state.on_tick)) {
+            Some(Ok(Value::Function(on_tick))) => on_tick,
             _ => return,
         };
         let shared = &self.shared;
@@ -399,20 +638,16 @@ impl Script {
             shared.input_numbers[channel].store(input.numbers[channel].to_bits(), Relaxed);
             shared.output_numbers[channel].store(output.numbers[channel].to_bits(), Relaxed);
         }
-        shared.instructions.store(0, Relaxed);
         shared.in_tick.store(true, Relaxed);
-        let running = Running::new(shared);
-        let called = on_tick.call::<()>(());
-        drop(running);
+        let called = self.run(|_, _| on_tick.call::<()>(()));
+        let shared = &self.shared;
         shared.in_tick.store(false, Relaxed);
-        let used = shared.instructions.load(Relaxed);
-        self.worst = self.worst.max(used);
         output.bools = shared.output_bools.load(Relaxed);
         for channel in 0..CHANNELS {
             output.numbers[channel] = f32::from_bits(shared.output_numbers[channel].load(Relaxed));
         }
         if let Err(e) = called {
-            (self.failed, self.stopped) = (Some(reason(&e)), STOPPED_IN_TICK);
+            self.fail(reason(&e), STOPPED_IN_TICK);
         }
     }
 
@@ -428,23 +663,21 @@ impl Script {
         if self.failed.is_some() || self.draw_failed.is_some() {
             return;
         }
-        let on_draw = match self.lua.globals().get::<Value>("onDraw") {
-            Ok(Value::Function(on_draw)) => on_draw,
+        let on_draw = match self.state.as_ref().map(|state| state.globals.get::<Value>("onDraw")) {
+            Some(Ok(Value::Function(on_draw))) => on_draw,
             _ => return,
         };
         let shared = &self.shared;
         shared.screen[0].store(width, Relaxed);
         shared.screen[1].store(height, Relaxed);
-        shared.instructions.store(0, Relaxed);
-        shared.started.store(monotonic_millis(), Relaxed);
         shared.in_draw.store(true, Relaxed);
-        let running = Running::new(shared);
-        let called = on_draw.call::<()>(());
-        drop(running);
-        shared.in_draw.store(false, Relaxed);
-        self.worst = self.worst.max(shared.instructions.load(Relaxed));
+        let called = self.run(|_, _| on_draw.call::<()>(()));
+        self.shared.in_draw.store(false, Relaxed);
         if let Err(e) = called {
             self.draw_failed = Some(reason(&e));
+            if self.shared.left_off.load(Relaxed) {
+                self.fail(reason(&e), STOPPED_IN_TICK);
+            }
         }
     }
 
@@ -461,6 +694,7 @@ impl Script {
 
 /// A Lua state with what a script block's script may see.
 fn sandbox(shared: &Arc<Shared>) -> mlua::Result<Lua> {
+    watch_library();
     let lua = Lua::new_with(StdLib::MATH | StdLib::STRING | StdLib::TABLE, LuaOptions::new())?;
     // SAFETY: the hook is a plain function of the interpreter's own kind.
     unsafe {
@@ -513,7 +747,7 @@ fn sandbox(shared: &Arc<Shared>) -> mlua::Result<Lua> {
                 inside_tick(lua, &io, "output")?;
                 // In Lua only nil and false are not true.
                 let on = !matches!(args[1], Value::Nil | Value::Boolean(false));
-                if let Some(n) = channel_wide(number(lua, &args[0])) {
+                if let Some(n) = channel(number(lua, &args[0])) {
                     let bools = io.output_bools.load(Relaxed);
                     io.output_bools.store(bools & !(1 << n) | u32::from(on) << n, Relaxed);
                 }
@@ -632,7 +866,7 @@ fn sandbox(shared: &Arc<Shared>) -> mlua::Result<Lua> {
                     _ => None,
                 };
                 if let Some(request) = request {
-                    io.asked.ask(whole(number(lua, &args[0])), &request.as_bytes());
+                    io.asked.ask(addon::cvt64(number(lua, &args[0])), &request.as_bytes());
                     io.asks.store(true, Relaxed);
                 }
             }
@@ -674,7 +908,8 @@ fn one(value: Value) -> MultiValue {
 /// The error of a function used where it does not work, with the line of
 /// the script that called it in front, as the original words it.
 fn outside(lua: &Lua, what: &str) -> mlua::Error {
-    let line = lua.inspect_stack(1).map_or(0, |caller| caller.curr_line());
+    // `%u`: 4294967295 where a function of Lua's own called it.
+    let line = lua.inspect_stack(1).map_or(0, |caller| caller.curr_line()) as u32;
     mlua::Error::runtime(format!("{line}: {what}"))
 }
 
@@ -698,23 +933,10 @@ fn number(lua: &Lua, value: &Value) -> f64 {
 }
 
 /// A channel number a script gave, as a place in a signal: 1 to 32, cut
-/// to a whole number towards 0. The original converts to 32 bits, which
-/// makes of what does not fit a number that is no channel.
+/// to a whole number towards 0. The original (v1.15.33, all four functions)
+/// converts to 64 bits and looks at the lower half: 2^32 + 1 is channel 1.
 fn channel(index: f64) -> Option<usize> {
-    let place = whole(index).wrapping_sub(1) as u32;
-    (place < CHANNELS as u32).then_some(place as usize)
-}
-
-/// `cvttsd2si` to 32 bits.
-fn whole(value: f64) -> i32 {
-    if value > -2_147_483_649.0 && value < 2_147_483_648.0 { value as i32 } else { i32::MIN }
-}
-
-/// The same for `output.setBool`, which converts to 64 bits and looks at
-/// the lower half: 2^32 + 1 is channel 1 there.
-fn channel_wide(index: f64) -> Option<usize> {
-    let whole = if index > -9_223_372_036_854_777_856.0 && index < 9_223_372_036_854_775_808.0 { index as i64 } else { i64::MIN };
-    let place = (whole as u32).wrapping_sub(1);
+    let place = addon::cvt64(index).wrapping_sub(1);
     (place < CHANNELS as u32).then_some(place as usize)
 }
 
@@ -744,11 +966,13 @@ fn map_arguments(lua: &Lua, args: &MultiValue) -> Option<([f32; 7], [f32; 4])> {
     }
     let given: [f32; 7] = std::array::from_fn(|at| number(lua, &args[at]) as f32);
     let zoom = match given[2] {
-        zoom if zoom <= 0.1 => 0.1,
         zoom if zoom >= 50.0 => 50.0,
-        zoom => zoom,
+        zoom if zoom > 0.1 => zoom,
+        // What is no number too.
+        _ => 0.1,
     };
-    let at_least_one = |v: f32| if v > 1.0 { v } else { 1.0 };
+    // `maxss`: what is no number stays so.
+    let at_least_one = |v: f32| if v < 1.0 { 1.0 } else { v };
     let (w, h) = (at_least_one(given[3]), at_least_one(given[4]));
     let k = zoom * 1000.0;
     Some((given, [w, h, k, k / (w / h)]))
@@ -810,22 +1034,7 @@ mod bench {
         let text = std::fs::read_to_string(&path).unwrap();
         let scripts: Vec<String> = text.split("script=\"").skip(1).map(|s| unescape(&s[..s.find('"').unwrap_or(0)])).collect();
         let bytes: usize = scripts.iter().map(String::len).sum();
-        let shared = || {
-            Arc::new(Shared {
-                in_tick: AtomicBool::new(false),
-                in_draw: AtomicBool::new(false),
-                screen: [AtomicU32::new(0), AtomicU32::new(0)],
-                input_bools: AtomicU32::new(0),
-                input_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
-                output_bools: AtomicU32::new(0),
-                output_numbers: std::array::from_fn(|_| AtomicU32::new(0)),
-                instructions: AtomicI64::new(0),
-                started: AtomicU32::new(0),
-                properties: Arc::from(Vec::new()),
-                asked: Default::default(),
-                asks: AtomicBool::new(false),
-            })
-        };
+        let shared = || Arc::new(Shared::new(Arc::from(Vec::new()), Default::default()));
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
         let started = Instant::now();
         let states: Vec<Lua> = scripts.iter().map(|_| sandbox(&shared()).unwrap()).collect();
@@ -856,6 +1065,352 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// This thread's own [`TIME_LIMIT_MS`].
+        pub(super) static LIMIT: Cell<Option<u32>> = const { Cell::new(None) };
+        /// How often the clock was looked at, which it goes by then instead
+        /// of the time.
+        pub(super) static LOOKS: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    extern "C" {
+        /// The nodes this thread went through in tables on long ways.
+        fn sw_lua_ways() -> usize;
+    }
+
+    /// One `onTick` that is stopped when the clock was looked at more than
+    /// ten times, and how far it went through tables.
+    fn looked_at_tick(load: &str, tick: &str) -> (Script, usize) {
+        let mut script = Script::new(format!("{load}\nfunction onTick()\n{tick}\nend"), Vec::new());
+        assert_eq!(script.error(), None, "{load:.200}");
+        // SAFETY: a counter of this thread's.
+        let before = unsafe { sw_lua_ways() };
+        LIMIT.set(Some(10));
+        LOOKS.set(Some(0));
+        script.tick(&Composite::default(), &mut Composite::default());
+        LOOKS.set(None);
+        LIMIT.set(None);
+        (script, unsafe { sw_lua_ways() } - before)
+    }
+
+    /// One `onTick` of a script with a limit of `limit` ms, which it is
+    /// loaded without.
+    fn guarded_tick(source: &str, limit: u32) -> Script {
+        let mut script = Script::new(source, Vec::new());
+        assert_eq!(script.error(), None, "{source:.60}");
+        LIMIT.set(Some(limit));
+        script.tick(&Composite::default(), &mut Composite::default());
+        LIMIT.set(None);
+        script
+    }
+
+    /// With `--lua-guard` a script is stopped inside Lua's own functions
+    /// too, with the words it is stopped with elsewhere. Every one of these
+    /// takes seconds.
+    #[test]
+    fn a_long_call_inside_luas_library_is_stopped_with_the_guard() {
+        for call in [
+            "string.find(('a'):rep(150), '.-.-.-.-b')",
+            "string.match(('a'):rep(150), '.-.-.-.-b')",
+            "string.gsub(('a'):rep(1500), 'a-a-b', '')",
+            "('('):rep(1 << 21):find('%b()')",
+            "table.move({}, 1, 1 << 28, 2)",
+        ] {
+            let script = guarded_tick(&format!("function onTick()\n{call}\nend"), 20);
+            assert_eq!(script.error(), Some("max execution time exceeded (1000ms). stopped at line 2"), "{call}");
+            assert!(script.timed_out() && script.stopped() == STOPPED_IN_TICK, "{call}");
+        }
+        // Nothing else of a script changes: what ends in time ends as ever.
+        let quick = guarded_tick("function onTick() a = ('a'):rep(120):find('.-b') b = ('ab'):rep(3, ',') end", 500);
+        assert_eq!(quick.error(), None);
+    }
+
+    /// So it is between the instructions of which each goes through a long
+    /// text: none of these gets to the hundredth, where the hook looks.
+    #[test]
+    fn instructions_on_long_texts_look_at_the_time_themselves() {
+        for (what, texts) in [
+            ("x = a < b", "a = ('a'):rep(1 << 24) b = a .. 'b'"),
+            ("x = a <= b", "a = ('a'):rep(1 << 24) b = a .. 'b'"),
+            ("x = a == b", "a = ('a'):rep(1 << 24) b = ('a'):rep(1 << 24)"),
+            ("x = a + 1", "a = ('0'):rep(1 << 24) .. '1'"),
+            ("x = a | 1", "a = ('0'):rep(1 << 24) .. '1'"),
+            ("x = a .. 'b'", "a = ('a'):rep(1 << 24)"),
+        ] {
+            let script = guarded_tick(&format!("{texts} function onTick() {} end", format!("{what} ").repeat(400)), 1);
+            // Its load took a few hundred instructions at the most, and is
+            // counted in the longest call.
+            assert!(script.timed_out(), "{what}: {:?}", script.error());
+            assert_eq!(script.shared.instructions.load(Relaxed), 0, "{what}");
+        }
+    }
+
+    /// A number whose hash is `u`, of 2^30 to 2^31.
+    const HASHED: &str = "function hashed(u) return (u + 0.25) / 2^31 end\n";
+
+    /// Keys that all come to one place when their table grows were put into
+    /// it by going through all of them for each: 5 s within an instruction.
+    #[test]
+    fn a_table_grows_in_as_many_steps_as_it_has_keys() {
+        // 2^n keys, each in a place of its own among as many.
+        let load = |n: u32| format!("{HASHED} t, m = {{}}, 2^{} - 1 for j = 0, 2^{} - 1 do for r = 0, 15 do t[hashed(2^30 + j * m) + r / 2^45] = r end end", n + 1, n - 4);
+        let (script, ways) = looked_at_tick(&load(16), "t[0.3] = 1");
+        assert_eq!(script.error(), None);
+        assert!((1 << 16..1 << 19).contains(&ways), "{ways}");
+        // All of them are there. (To walk through them is long in the
+        // original too.)
+        let mut script = Script::new(format!("{} function onTick() t[0.3] = 0 n, s = 0, 0 for k, v in next, t do n = n + 1 s = s + v end output.setNumber(1, n) output.setNumber(2, s) end", load(13)), Vec::new());
+        let mut output = Composite::default();
+        script.tick(&Composite::default(), &mut output);
+        assert_eq!(output.numbers[..2], [8193.0, 512.0 * 120.0], "{:?}", script.error());
+    }
+
+    /// Nor do keys that take each other's places hold it up: for each of the
+    /// second half all of the first are gone through.
+    #[test]
+    fn a_table_that_grows_too_long_is_left_off() {
+        let load = format!(
+            "{HASHED} t, m, old = {{}}, 2^15 - 1, 2^14 - 1\n\
+             -- One place in the new table, the upper half of the old one.\n\
+             base = 2^30 // m + 1\n\
+             for j = 0, 2^13 - 2 do u = (base + j) * m + 7 while (u % old) < 2^13 do u = u + m * 2^13 end t[hashed(u)] = 1 end\n\
+             -- The places those take there, the lower half.\n\
+             for q = 1, 2^13 - 1 do u = (base + 1) * m - q u = u + m * ((q - u) % old) t[hashed(u)] = 1 end\n"
+        );
+        let (script, ways) = looked_at_tick(&load, "for i = 1, 9 do t[i + 0.3] = 1 end");
+        assert!(script.timed_out(), "{ways} {:?}", script.error());
+        assert!(ways < 1 << 20, "{ways}");
+    }
+
+    /// A drawing whose time is up does not cost the script what is in a table
+    /// that grows then: its `onTick` goes on with it. Only what would take
+    /// too long all the same is left off, and the script stopped.
+    #[test]
+    fn a_table_that_grows_in_a_drawing_stays_whole() {
+        // It is full, with 2^15 keys.
+        let source = "t = {} for i = 1, 1 << 15 do t['k' .. i] = i end
+            function onDraw() t.one = 1 end
+            function onTick() local n = 0 for i = 1, 1 << 15 do if t['k' .. i] == i then n = n + 1 end end output.setNumber(1, n) end";
+        let (mut stopped, mut drawn) = (0, 0);
+        for limit in 0..12 {
+            let mut script = Script::new(source, Vec::new());
+            LIMIT.set(Some(limit));
+            LOOKS.set(Some(0));
+            script.draw(32, 32);
+            LOOKS.set(None);
+            LIMIT.set(None);
+            if script.error().is_some() {
+                stopped += 1;
+                continue;
+            }
+            drawn += u32::from(script.draw_error().is_none());
+            let mut output = Composite::default();
+            script.tick(&Composite::default(), &mut output);
+            assert_eq!((script.error(), output.numbers[0]), (None, 32768.0), "a limit of {limit}, {:?}", script.draw_error());
+        }
+        assert!(stopped < 4 && (1..12 - stopped).contains(&drawn), "{stopped} stopped, {drawn} drawn");
+    }
+
+    /// And every way through a chain of keys is seen before the next
+    /// instruction, or the next element in a library: none of these comes to
+    /// its hundredth.
+    #[test]
+    fn long_ways_through_a_table_are_looked_at() {
+        let numbers = "t = {} for i = 1, 1 << 14 do t[i << 32] = i end ";
+        let long = "t = {} a = ('a'):rep(1 << 16) for i = 1, 400 do t[a .. (' '):rep(31) .. i // 100 .. i // 10 % 10 .. i % 10 .. (' '):rep(31)] = i end \
+                    b = a .. ('b'):rep(65)";
+        for (what, load, tick) in [
+            ("a number", numbers, "x = t[1 << 50] ".repeat(16)),
+            ("a new number", numbers, (0..16).map(|i| format!("t[{}] = 1 ", (100_000u64 + i) << 32)).collect()),
+            ("text", long, "x = t[b] ".repeat(16)),
+            ("unpack", numbers, "table.unpack(t, 101, 200)".into()),
+            ("move", numbers, "table.move(t, 101, 200, 1, {})".into()),
+            ("gsub", numbers, "string.gsub(s, '.', t)".into()),
+            ("the end", "t = {} for i = 1, 1 << 16 do t[i + 0.5] = i end for i = 1, 1 << 16 do t[i + 0.5] = nil end", "x = next(t) ".repeat(16)),
+            ("all arguments", &format!("t = {{}} for i = 1, 4000 do t[i] = i end function f(...) local x {} end", "x = {...} ".repeat(16)), "f(table.unpack(t))".into()),
+        ] {
+            let (script, ways) = looked_at_tick(&format!("{load} s = ('x'):rep(100)"), &tick);
+            assert!(script.timed_out(), "{what}: {ways} {:?}", script.error());
+        }
+        // What every script does is not concerned.
+        let honest = "t = {} for i = 1, 2000 do t[i] = i t['k' .. i] = i t[i + 0.5] = i end";
+        let (script, ways) = looked_at_tick(honest, "for i = 1, 20 do x = t[i] + t['k' .. i] + t[i + 0.5] end");
+        assert_eq!((script.error(), ways), (None, 0));
+    }
+
+    /// Short texts of the same hash are one list in Lua's own table, gone
+    /// through for each new one and for each that is freed.
+    #[test]
+    fn texts_of_one_hash_are_not_one_list() {
+        // Pieces of three letters that lead from one hash to the same other.
+        let step = |mut h: u32, piece: [u8; 3]| {
+            for c in piece.into_iter().rev() {
+                h ^= (h << 5).wrapping_add(h >> 2).wrapping_add(u32::from(c));
+            }
+            h
+        };
+        let mut h = 0x5753 ^ 39;
+        let mut pieces = Vec::new();
+        for _ in 0..13 {
+            let mut seen = std::collections::HashMap::new();
+            let (a, b, next) = (0u32..)
+                .find_map(|i| {
+                    let piece = [i, i / 60, i / 3600].map(|k| b'0' + (k % 60) as u8);
+                    let after = step(h, piece);
+                    seen.insert(after, piece).filter(|p| *p != piece).map(|p| (p, piece, after))
+                })
+                .unwrap();
+            pieces.insert(0, format!("{{[[{}]],[[{}]]}}", String::from_utf8_lossy(&a), String::from_utf8_lossy(&b)));
+            h = next;
+        }
+        let load = format!(
+            "p, all = {{{}}}, {{}} function text(n) local q = {{}} for i = 1, 13 do q[i] = p[i][1 + (n >> i - 1 & 1)] end return table.concat(q) end",
+            pieces.join(",")
+        );
+        // SAFETY: a counter of this thread's.
+        let before = unsafe { sw_lua_ways() };
+        let script = Script::new(format!("{load} for n = 1, 8000 do all[n] = text(n) end"), Vec::new());
+        assert_eq!(script.error(), None);
+        let ways = unsafe { sw_lua_ways() } - before;
+        assert!((1..100_000).contains(&ways), "{ways}");
+        // They are the same texts still, and walked in the same order.
+        let same = "for n = 1, 8000 do assert(all[n] == text(n)) end";
+        assert_eq!(Script::new(format!("assert = function(x) if not x then x() end end {load} for n = 1, 8000 do all[n] = text(n) end {same}"), Vec::new()).error(), None);
+    }
+
+    /// 844 bytes of a vehicle held 953 MB for as long as it was there.
+    #[test]
+    fn a_scripts_memory_has_an_end() {
+        // Of the memory only: on a busy machine its scripts take their second.
+        LIMIT.set(Some(60_000));
+        let room = Arc::new(room::Room::default());
+        let new = |source: &str| Script::within(source, Vec::new(), &room, &Default::default());
+        let at_once = new("s = string.rep('x', 1000000000)");
+        let out = |script: &Script| script.error().is_some_and(|why| why.contains("not enough memory"));
+        assert!(out(&at_once), "{:?}", at_once.error());
+        assert_eq!((at_once.stopped(), room.held()), (STOPPED_AT_LOAD, 0));
+        let mut slowly = new("t = {} function onTick() t[#t + 1] = string.rep('x', 1000000) end");
+        let ticks = (1..200).find(|_| {
+            slowly.tick(&Composite::default(), &mut Composite::default());
+            assert!(room.held() <= room::CHIPS.script);
+            slowly.error().is_some()
+        });
+        assert!(ticks.is_some_and(|n| (100..=135).contains(&n)), "{ticks:?}");
+        assert!(out(&slowly), "{:?}", slowly.error());
+        bin::emptied();
+        assert_eq!((slowly.stopped(), room.held()), (STOPPED_IN_TICK, 0));
+        // What is thrown away does not count.
+        let mut wasteful = new("function onTick() for i = 1, 100 do s = string.rep('x', 1000000 + i) end end");
+        for _ in 0..3 {
+            wasteful.tick(&Composite::default(), &mut Composite::default());
+        }
+        assert_eq!(wasteful.error(), None);
+        // One that keeps nearly all it may would collect the whole of it
+        // again for every little it throws away.
+        let mut full = new("s = 'x' for i = 1, 26 do s = s .. s end t = s:sub(1, 52 << 20) function onTick() for i = 1, 100 do x = string.rep('x', 3000000 + i) end end");
+        assert_eq!(full.error(), None);
+        full.tick(&Composite::default(), &mut Composite::default());
+        assert!(out(&full), "{:?}", full.error());
+    }
+
+    #[test]
+    fn a_vehicles_scripts_share_their_memory() {
+        let room = Arc::new(room::Room::default());
+        let source = "s = string.rep('x', 50 << 20)";
+        let all: Vec<Script> = (0..10).map(|_| Script::within(source, Vec::new(), &room, &Default::default())).collect();
+        assert_eq!(all.iter().filter(|s| s.error().is_none()).count(), 4);
+        assert!(room.held() <= 256 << 20 && room.held() >= 200 << 20);
+        // Another vehicle's are not concerned.
+        assert_eq!(Script::new(source, Vec::new()).error(), None);
+        let copies = Arc::new(room::Room::default());
+        assert_eq!(all[0].again(&copies, &Default::default()).error(), None);
+        drop(all);
+        bin::emptied();
+        assert_eq!((room.held(), copies.held()), (0, 0));
+        // Nor is there no end of scripts that hold nothing.
+        let small: Vec<Script> = (0..200).map(|_| Script::within("", Vec::new(), &room, &Default::default())).collect();
+        assert!(room.held() >= 200 * 10_000, "{}", room.held());
+        drop(small);
+    }
+
+    /// The scripts of a document whose texts do not end cost a few limits,
+    /// not one each; and none of them costs one again in a copy.
+    #[test]
+    fn endless_texts_share_the_time_to_load() {
+        LIMIT.set(Some(5));
+        let loading = room::Loading::default();
+        let load = |text: &str| Script::within(text, Vec::new(), &Default::default(), &loading);
+        let honest = load("function onTick() end");
+        let all: Vec<Script> = (0..40).map(|_| load("while true do end")).collect();
+        let late = load("function onTick() end");
+        LIMIT.set(None);
+        assert_eq!(honest.error(), None);
+        let ran = all.iter().filter(|s| s.timed_out()).count();
+        assert!((1..=8).contains(&ran), "{ran}");
+        let why = Some("stopped: the scripts of this vehicle take too long to load");
+        assert!(all[ran..].iter().all(|s| s.error() == why && s.stopped() == STOPPED_AT_LOAD && s.worst_call() == 0));
+        assert_eq!(late.error(), why);
+        let copy = all[0].clone();
+        assert!(copy.timed_out() && copy.worst_call() == 0 && copy == all[0]);
+        // Without the guard every one of them has the original's second.
+        let loading = room::Loading::default();
+        (0..9).for_each(|_| loading.took(std::time::Duration::ZERO, true));
+        assert_eq!(Script::within("", Vec::new(), &Default::default(), &loading).error(), None);
+    }
+
+    /// `luaL_traceback` walks to the last calls in its own way
+    /// (`lua-src/lua-5.3.6/lauxlib.c`): what it says is as before.
+    #[test]
+    fn a_trace_has_the_first_and_the_last_calls() {
+        // SAFETY: the test's own text.
+        let lua = unsafe { Lua::unsafe_new_with(StdLib::ALL, LuaOptions::new()) };
+        let lines: mlua::Function = lua
+            .load(
+                "local function both()
+                    local trace, there = {}, {}
+                    for line in debug.traceback('', 1):gmatch('\\n\\t([^\\n]*)') do trace[#trace + 1] = line:match('^.-:%d*:?') or line end
+                    local level = 1
+                    while true do
+                        local at = debug.getinfo(level, 'Sl')
+                        if not at then break end
+                        there[level] = at.short_src .. ':' .. (at.currentline > 0 and at.currentline .. ':' or '')
+                        level = level + 1
+                    end
+                    return trace, there
+                end
+                local function deep(n)
+                    local a, b
+                    if n == 0 then
+                        a, b = both()
+                        return a, b
+                    end
+                    if n % 2 == 0 then
+                        a, b = deep(n - 1)
+                    else
+                        a, b = deep(n - 1)
+                    end
+                    return a, b
+                end
+                return deep",
+            )
+            .set_name("=trace")
+            .eval()
+            .unwrap();
+        for depth in [0, 1, 5, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 50, 1001] {
+            let (trace, there): (Vec<String>, Vec<String>) = lines.call(depth).unwrap();
+            let expected = if there.len() > 22 {
+                let mut some = there[..10].to_vec();
+                some.push("...".into());
+                some.extend_from_slice(&there[there.len() - 11..]);
+                some
+            } else {
+                there.clone()
+            };
+            // The first is where each of the two was asked for.
+            assert_eq!(trace[1..], expected[1..], "{depth}");
+        }
+    }
 
     #[test]
     fn the_original_clock_checks_more_than_1000_wrapping_milliseconds() {
@@ -1051,6 +1606,7 @@ mod tests {
                output.setNumber(1, input.getNumber(0) + input.getNumber(99) + 1)\n\
                output.setNumber(2, 1 / 0) output.setNumber(3, 'text') output.setNumber(4.9, 8) output.setNumber('6', '2.5')\n\
                output.setBool(1, input.getBool(-1)) output.setBool(2, 0) output.setBool(2 ^ 32 + 3, true)\n\
+               output.setNumber(11, input.getNumber(2 ^ 32 + 1)) output.setBool(12, input.getBool(2 ^ 32 + 1))\n\
                output.setNumber(2 ^ 32 + 7, 1) output.setBool(0 / 0, true) output.setBool(nil, true)\n\
                output.setNumber(5, property.getNumber('missing')) output.setNumber(8, #property.getText(nil))\n\
                output.setNumber(9) output.setBool(9) output.setNumber(9, 1, 2)\n\
@@ -1059,13 +1615,14 @@ mod tests {
              function onDraw() screen.drawClear() end\n\
              function httpReply(port, request, reply) output.setNumber(10, 1) end",
         );
-        let out = run(&mut script);
+        let mut out = Composite::default();
+        script.tick(&signal(1, &[(1, 7.0)]), &mut out);
         assert_eq!(script.error(), None);
-        // A number that is not finite goes out as it is.
-        assert_eq!(out.numbers[..10], [1.0, f32::INFINITY, 0.0, 8.0, 0.0, 2.5, 0.0, 0.0, 0.0, 0.0]);
-        // In Lua only nil and false are not true; a channel number is
-        // taken modulo 2^32 where a switch is set, and nowhere else.
-        assert_eq!(out.bools, 1 << 1 | 1 << 2);
+        // A number that is not finite goes out as it is; a channel number
+        // is taken modulo 2^32.
+        assert_eq!(out.numbers[..11], [1.0, f32::INFINITY, 0.0, 8.0, 0.0, 2.5, 1.0, 0.0, 0.0, 0.0, 7.0]);
+        // In Lua only nil and false are not true.
+        assert_eq!(out.bools, 1 << 1 | 1 << 2 | 1 << 11);
         // A script that defines no onTick is quiet, and so is none at all.
         for source in ["x = 1", "", "onTick = 5"] {
             let mut idle = plain(source);
@@ -1177,10 +1734,14 @@ mod tests {
                output.setNumber(3, px) output.setNumber(4, py)\n\
                local far = map.screenToMap(0, 0, 900, 0, 0, 0.5, 0)\n\
                output.setNumber(5, far)\n\
+               output.setNumber(6, (map.screenToMap(0, 0, 0 / 0, 1, 1, 0, 0)))\n\
+               output.setNumber(7, (map.screenToMap(0, 0, 1, 0 / 0, 1, 0, 0)))\n\
              end",
         );
         let out = run(&mut script);
         assert_eq!(script.error(), None);
+        // No number is a zoom of 0.1, but a width of none.
+        assert_eq!((out.numbers[5], out.numbers[6].is_nan()), (-50.0, true));
         // Two kilometres across 64 pixels, one down 32: a quarter in from
         // the left and a quarter down from the top.
         assert_eq!(out.numbers[..4], [500.0, 2250.0, 16.0, 8.0]);
@@ -1297,7 +1858,7 @@ mod tests {
         );
         assert_eq!(run(&mut quick_failure).bools, 0);
         assert_eq!(quick_failure.error(), None);
-        // The original has no Lua allocator cap.
+        // The original has no Lua allocator cap, and the one here is far off.
         let mut large = plain("local data = string.rep('x', 40 * 1024 * 1024) function onTick() output.setNumber(1, #data) end");
         assert_eq!(large.error(), None);
         assert_eq!(run(&mut large).numbers[0], (40 * 1024 * 1024) as f32);

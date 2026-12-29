@@ -600,3 +600,10 @@ mod tests {
         assert!(i.iter().zip(IDENTITY).all(|(a, b)| (a - b).abs() < 1e-6), "{i:?}");
     }
 }
+
+#[cfg(test)]
+impl Records {
+    pub(crate) fn told_len(&self) -> usize {
+        self.peers.len()
+    }
+}

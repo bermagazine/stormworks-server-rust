@@ -718,6 +718,14 @@ pub fn write_slot(state: &mut [u8], at: usize, slot: Option<&ESlot>) {
     place[8..12].copy_from_slice(&slot.p_capacity.to_le_bytes());
 }
 
+/// The other way about: the slot as a state has it.
+pub fn read_slot(state: &[u8], at: usize, slot: Option<&mut ESlot>) {
+    let (Some(slot), Some(place)) = (slot, state.get(at + 4..at + 16)) else { return };
+    slot.emp = crate::state::i32_at(place, 0);
+    slot.p_charge = crate::state::f32_at(place, 4);
+    slot.p_capacity = crate::state::f32_at(place, 8);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::motor::{self, MotorParams, MotorState};

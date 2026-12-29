@@ -755,7 +755,7 @@ impl Physics {
     pub(in crate::physics) fn seat_frame_on(&self, vehicles: &[Vehicle], seat: &SeatAt, by: [f32; 3], own_turn: &[f32; 9]) -> Option<(BodyId, Mat64)> {
         let v = vehicles.iter().find(|v| v.id == seat.vehicle)?;
         let centre = *v.definition.centres.get(seat.body as usize)?;
-        let b = self.bodies.iter().find(|b| b.vehicle == seat.vehicle)?;
+        let b = self.places.of(seat.vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(seat.body as usize)?)?;
         let (offset, own) = seat_frame(seat);
         let orient = seat.rotation.map(|v| v as f32);
@@ -799,7 +799,7 @@ impl Physics {
     fn body_frame(&self, vehicles: &[Vehicle], vehicle: u32, body: u32) -> Option<([f64; 3], [f64; 4])> {
         let v = vehicles.iter().find(|v| v.id == vehicle)?;
         let centre = *v.definition.centres.get(body as usize)?;
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let b = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(body as usize)?)?;
         let (at, turn) = self.space.pose64(p.id)?;
         let w = turn64(turn, [0, 1, 2].map(|k| f64::from(centre[k]) - p.centre[k]));
@@ -1279,7 +1279,7 @@ impl Physics {
         }
         let v = vehicles.iter().find(|v| v.id == place.vehicle)?;
         let centre = *v.definition.centres.get(place.body as usize)?;
-        let b = self.bodies.iter().find(|b| b.vehicle == place.vehicle)?;
+        let b = self.places.of(place.vehicle).map(|at| &self.bodies[at])?;
         let p = b.pieces.get(*b.piece_of.get(place.body as usize)?)?;
         let (at, turn) = self.space.pose64(p.id)?;
         let grid = [0, 1, 2].map(|k| place.position[k] + f64::from(centre[k]) - p.centre[k]);
@@ -2077,5 +2077,17 @@ mod tests {
             let met = physics.space.sphere_overlaps([10.0, 20.0, 30.0], 1.5, 127, 255);
             assert!(met.iter().flatten().all(|b| physics.character_of_body(*b).is_none()));
         });
+    }
+}
+
+#[cfg(test)]
+impl Characters {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Characters.list", self.list.len()),
+            ("Characters.carries", self.carries.len()),
+            ("Characters.trails", self.trails.len()),
+        ]
     }
 }

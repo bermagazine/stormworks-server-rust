@@ -6,12 +6,35 @@
 
 use sw_core::space::Space;
 use sw_proto::ropes::{Corner, RopeRecord, RopesBlob};
+use sw_proto::Event;
 
 use super::{Rope, Ropes, Waiting};
 use crate::save::KeptRopes;
 use crate::vehicle::Vehicle;
 
 impl Ropes {
+    /// Events 184, 187 and 191 for those with an end on `vehicle`, as at the
+    /// spawn, for a client that takes the vehicle anew (`crate::alias`). Not
+    /// a rope in somebody's hand, nor one that is parted.
+    pub(in crate::physics) fn tell_again(&self, vehicle: u32) -> Vec<Event> {
+        let on = |ends: &[Corner]| ends.iter().any(|c| c.vehicle == vehicle);
+        let waiting = self.waiting.iter().filter(|w| !w.away).map(|w| (w.ends, w.kind, w.flags));
+        let made = self.ropes.iter().filter(|r| r.character.is_none()).map(|r| (r.corners(), r.kind, [r.winch, r.pulley, r.hose, r.cable]));
+        let ropes = waiting.chain(made).filter(|(ends, ..)| on(ends)).map(|([a, b], kind, flags)| Event::CreateRope {
+            vehicle_a: a.vehicle,
+            body_a: a.body,
+            voxel_a: a.voxel,
+            vehicle_b: b.vehicle,
+            body_b: b.body,
+            voxel_b: b.voxel,
+            kind,
+            flags,
+        });
+        let nets = self.nets.records().into_iter().flatten().filter(|n| on(&n.corners)).map(|n| Event::CreateNet { corners: n.corners });
+        let sails = self.sails.records().into_iter().flatten().filter(|s| on(&s.corners)).map(|s| Event::CreateSail { corners: s.corners, color: s.color });
+        ropes.chain(nets).chain(sails).collect()
+    }
+
     /// `peer_of` gives the player of a character by its object id.
     pub(in crate::physics) fn blob(&self, space: &Space, peer_of: impl Fn(u32) -> Option<u16>) -> RopesBlob {
         RopesBlob {

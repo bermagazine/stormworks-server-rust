@@ -690,7 +690,7 @@ impl TrackPlace {
     pub fn new(voxel: [i32; 3], rotation: [i32; 9], mirror: u8, wheel_type: u32) -> TrackPlace {
         let axis = |k: usize| {
             let sign = if mirror & (1 << k) != 0 { -1 } else { 1 };
-            [rotation[3 * k] * sign, rotation[3 * k + 1] * sign, rotation[3 * k + 2] * sign]
+            [0, 1, 2].map(|i| rotation[3 * k + i].wrapping_mul(sign))
         };
         TrackPlace { voxel, axes: [axis(0), axis(1), axis(2)], wheel_type }
     }

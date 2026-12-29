@@ -379,8 +379,7 @@ fn facing(orientation: u32) -> [i32; 3] {
 }
 
 fn turned(component: &ComponentPlan, direction: [i32; 3]) -> [i32; 3] {
-    let (to, from) = (component.place(direction), component.position);
-    [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    component.turn(direction)
 }
 
 impl Engines {
@@ -409,7 +408,7 @@ impl Engines {
                 let at = component.place(c.position);
                 let aligned = if c.alignment_required { turned(component, facing(c.alignment)) } else { [0; 3] };
                 let d = turned(component, facing(c.orientation));
-                (at, [at[0] + d[0], at[1] + d[1], at[2] + d[2]], aligned)
+                (at, crate::blueprint::next_cell(at, d), aligned)
             };
             // Couplings that face each other and fit are joined, each once.
             let mut joined: Vec<Vec<Option<usize>>> = (0..kinds.len()).map(|i| vec![None; couplings(i).len()]).collect();
@@ -433,7 +432,7 @@ impl Engines {
                         let turned_right = match (mine.alignment_required || c.alignment_required, mine.allow_bipolar_alignment || c.allow_bipolar_alignment) {
                             (false, _) => true,
                             (true, false) => their_aligned == aligned,
-                            (true, true) => their_aligned == aligned || their_aligned == aligned.map(|v| -v),
+                            (true, true) => their_aligned == aligned || their_aligned == aligned.map(i32::wrapping_neg),
                         };
                         joined[other][t].is_none()
                             && c.kind == mine.kind

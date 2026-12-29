@@ -18,12 +18,18 @@ const double SQUARE = 16.0;
 const int SQUARES = 32;
 // More than any tree reaches out of its cell.
 const double OUT = 10.0;
+// No cell is this many from the middle of the world.
+const double FARTHEST = 1e9;
 
 // Over what a body moves in a step, for what the step itself gives it.
 const double SPARE = 1.0;
 // How far about that a body's surroundings are looked at: while it stays
 // within and no tree is there, they need not be looked at again.
 const double AHEAD = 2.0;
+// Nor is it looked for farther than this about a body: one that goes 6 km in
+// a second is past a tree between two sub-steps, and at a thousand times that
+// every tree of the world would be near it.
+const double FASTEST = 100.0;
 // A tree keeps its body while something that is not static is this near;
 // each is looked at every so many steps.
 const double KEPT = 3.0;
@@ -31,12 +37,15 @@ const uint32_t LOOK = 64;
 
 uint64_t key_of(int x, int z) { return ((uint64_t)(uint32_t)x << 32) | (uint32_t)z; }
 
-int cell_of(double v) { return (int)floor(v / CELL + 0.5); }
+// Not cast to int: a place may be anything, no number and infinity included.
+double cell_of(double v) { return floor(v / CELL + 0.5); }
 
 int square_of(double from_edge) {
     const double s = floor(from_edge / SQUARE);
-    return s < 0 ? 0 : s >= SQUARES ? SQUARES - 1 : (int)s;
+    return s >= SQUARES ? SQUARES - 1 : s > 0 ? (int)s : 0;
 }
+
+bool numbers(const btVector3& v) { return isfinite(v.x()) && isfinite(v.y()) && isfinite(v.z()); }
 
 // The part of the segment within the box, cut from t0..t1.
 bool cut(const btVector3& from, const btVector3& along, const btVector3& low, const btVector3& high, double& t0, double& t1) {
@@ -199,7 +208,9 @@ void SwTrees::drop(btRigidBody* body) {
 template <class F>
 void SwTrees::cells_over(const btVector3& low, const btVector3& high, F f) const {
     const double x0 = cell_of(low.x() - OUT), x1 = cell_of(high.x() + OUT), z0 = cell_of(low.z() - OUT), z1 = cell_of(high.z() + OUT);
-    if (!((x1 - x0 + 1) * (z1 - z0 + 1) <= (double)m_cells.size())) {
+    // Past what the loop below can count, too.
+    const bool far = !(x0 > -FARTHEST && x1 < FARTHEST && z0 > -FARTHEST && z1 < FARTHEST);
+    if (far || !((x1 - x0 + 1) * (z1 - z0 + 1) <= (double)m_cells.size())) {
         for (std::unordered_map<uint64_t, Cell*>::const_iterator i = m_cells.begin(); i != m_cells.end(); ++i) f(*i->second);
         return;
     }
@@ -212,8 +223,10 @@ void SwTrees::cells_over(const btVector3& low, const btVector3& high, F f) const
 }
 
 // Gives the standing trees in the box their bodies. `clear` (or 0) becomes
-// the box grown by AHEAD if no other tree in that is without one.
+// the box grown by AHEAD if no other tree in that is without one. A box that
+// is no box (a body whose place is no number) is beside no tree.
 void SwTrees::near(const btVector3& inner_low, const btVector3& inner_high, Clear* clear) {
+    if (!numbers(inner_low) || !numbers(inner_high)) return;
     btVector3 low = inner_low, high = inner_high;
     bool others = false;
     if (clear) {
@@ -270,7 +283,7 @@ void SwTrees::prepare(const btAlignedObjectArray<btRigidBody*>& moving, const st
         const btBroadphaseProxy* p = b->getBroadphaseHandle();
         if (!b->isActive() || !p || !(p->m_collisionFilterGroup & MASK) || !(p->m_collisionFilterMask & GROUP)) continue;
         b->getAabb(low, high);
-        const double far = SPARE + (b->getLinearVelocity().length() + b->getAngularVelocity().length() * (high - low).length() * 0.5) / 60;
+        const double far = SPARE + btMin(FASTEST, (b->getLinearVelocity().length() + b->getAngularVelocity().length() * (high - low).length() * 0.5) / 60);
         const btVector3 margin(far, far, far);
         low -= margin;
         high += margin;
@@ -300,7 +313,7 @@ void SwTrees::prepare(const btAlignedObjectArray<btRigidBody*>& moving, const st
 }
 
 void SwTrees::ray(const btVector3& from, const btVector3& to, btCollisionWorld::RayResultCallback& result, uint64_t& tree) const {
-    if (m_cells.empty() || !result.needsCollision(const_cast<btBroadphaseProxy*>(&m_proxy))) return;
+    if (m_cells.empty() || !numbers(from) || !numbers(to) || !result.needsCollision(const_cast<btBroadphaseProxy*>(&m_proxy))) return;
     btVector3 low = from, high = from;
     low.setMin(to);
     high.setMax(to);

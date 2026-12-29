@@ -226,7 +226,13 @@ fn sends(r: &RadioRecord) -> bool {
 }
 
 /// How well `i` hears `j` (2.4); not more than 0 for not at all.
+#[cfg(test)]
 pub fn strength(i: &RadioRecord, j: &RadioRecord) -> f32 {
+    strength_in((i, air(i.position[1])), (j, air(j.position[1])))
+}
+
+/// The same with the [`air`] at each.
+fn strength_in((i, air_i): (&RadioRecord, f32), (j, air_j): (&RadioRecord, f32)) -> f32 {
     let d = [0, 1, 2].map(|k| j.position[k] - i.position[k]);
     let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let cone = |from: &RadioRecord, toward: [f64; 3]| -> f32 {
@@ -241,8 +247,7 @@ pub fn strength(i: &RadioRecord, j: &RadioRecord) -> f32 {
     };
     let ci = cone(i, d);
     let cj = cone(j, d.map(|v| -v));
-    let a = (1.0 - (air(j.position[1]) * 0.5 + air(i.position[1]))).clamp(0.0, 1.0);
-    let mut r = ((a * a * 128000.0 + j.range) + (a * a * 128000.0 + i.range)) * i.power * j.power;
+    let mut r = reach(air_i, air_j, i.range, j.range, i.power, j.power);
     let (low, high) = (i.position[1].min(j.position[1]) as f32, i.position[1].max(j.position[1]) as f32);
     let wet = ((0.0 - low) / (high - low).max(1.0)).clamp(0.0, 1.0);
     r += (r * 0.25 - r) * wet;
@@ -253,39 +258,192 @@ pub fn strength(i: &RadioRecord, j: &RadioRecord) -> f32 {
     }
 }
 
+/// How far apart two radios hear each other where it is dry.
+fn reach(air_i: f32, air_j: f32, range_i: f32, range_j: f32, power_i: f32, power_j: f32) -> f32 {
+    let a = (1.0 - (air_j * 0.5 + air_i)).clamp(0.0, 1.0);
+    ((a * a * 128000.0 + range_j) + (a * a * 128000.0 + range_i)) * power_i * power_j
+}
+
+/// The room [`match_radios`] works in, kept from tick to tick.
+#[derive(Debug, Default)]
+pub struct Matching {
+    airs: Vec<f32>,
+    /// The transmitters of a frequency by what they send, video or data or
+    /// both: a receiver hears those that differ from it in one at most.
+    /// Their places in the run.
+    senders: [Vec<u32>; 4],
+    trees: [Vec<Node>; 4],
+    /// How many pairs the last matching looked at.
+    pub pairs: usize,
+}
+
+/// Transmitters near each other: the box they are in, the most that one of
+/// them reaches with, and the first of them.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    air: f32,
+    range: f32,
+    power: f32,
+    first: u32,
+}
+
+/// From how many transmitters of a frequency on they are searched by where
+/// they are, and how many a [`Node`] without halves has at most.
+const SEARCHED: usize = 32;
+const LEAF: usize = 8;
+
+/// What each of these radios sends, as [`Matching::senders`] has them.
+fn class(flags: u8) -> usize {
+    usize::from(flags & REC_VIDEO != 0) | usize::from(flags & REC_DATA != 0) << 1
+}
+
+/// The nodes of these transmitters, `at` theirs, its halves at `2 at + 1`
+/// and `2 at + 2`; the transmitters are put in the order of the halves.
+fn grow(run: &[RadioRecord], airs: &[f32], senders: &mut [u32], nodes: &mut Vec<Node>, at: usize) {
+    let mut node = Node { lo: [f64::MAX; 3], hi: [-f64::MAX; 3], air: f32::MAX, range: 0.0, power: 0.0, first: u32::MAX };
+    for &s in senders.iter() {
+        let r = &run[s as usize];
+        for k in 0..3 {
+            node.lo[k] = node.lo[k].min(r.position[k]);
+            node.hi[k] = node.hi[k].max(r.position[k]);
+        }
+        node.air = node.air.min(airs[s as usize]);
+        node.range = node.range.max(r.range);
+        node.power = node.power.max(r.power);
+        node.first = node.first.min(s);
+    }
+    if nodes.len() <= at {
+        nodes.resize(at + 1, node);
+    }
+    nodes[at] = node;
+    if senders.len() > LEAF {
+        let wide = |k: usize| node.hi[k] - node.lo[k];
+        let axis = (1..3).fold(0, |best, k| if wide(k) > wide(best) { k } else { best });
+        let half = senders.len() / 2;
+        senders.select_nth_unstable_by(half, |a, b| run[*a as usize].position[axis].total_cmp(&run[*b as usize].position[axis]).then(a.cmp(b)));
+        let (left, right) = senders.split_at_mut(half);
+        grow(run, airs, left, nodes, 2 * at + 1);
+        grow(run, airs, right, nodes, 2 * at + 2);
+    }
+}
+
+/// The search of [`match_radios`] for one receiver.
+struct Search<'a> {
+    run: &'a [RadioRecord],
+    airs: &'a [f32],
+    own: usize,
+    /// The best so far: the first of the strongest.
+    best: Option<(usize, f32)>,
+    pairs: usize,
+}
+
+impl Search<'_> {
+    fn look_at(&mut self, b: usize) {
+        if b == self.own {
+            return;
+        }
+        self.pairs += 1;
+        let s = strength_in((&self.run[self.own], self.airs[self.own]), (&self.run[b], self.airs[b]));
+        if self.betters(s, b) {
+            self.best = Some((b, s));
+        }
+    }
+
+    fn betters(&self, s: f32, b: usize) -> bool {
+        s > 0.0 && self.best.map_or(true, |(at, best)| s > best || (s == best && b < at))
+    }
+
+    /// No transmitter of the node is heard better than this: every step of
+    /// [`strength_in`] rounds the same way or not at all, and what it takes
+    /// off for water and dishes only makes it less.
+    fn at_most(&self, node: &Node) -> f32 {
+        let i = &self.run[self.own];
+        let d = [0, 1, 2].map(|k| (node.lo[k] - i.position[k]).max(i.position[k] - node.hi[k]).max(0.0));
+        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let r = reach(self.airs[self.own], node.air, i.range, node.range, i.power, node.power);
+        if r > 0.0 {
+            1.0 - distance as f32 / r
+        } else {
+            0.0
+        }
+    }
+
+    fn look_in(&mut self, nodes: &[Node], senders: &[u32], at: usize) {
+        if senders.len() <= LEAF {
+            senders.iter().for_each(|b| self.look_at(*b as usize));
+            return;
+        }
+        let half = senders.len() / 2;
+        let halves = [(2 * at + 1, &senders[..half]), (2 * at + 2, &senders[half..])].map(|(at, senders)| (at, senders, self.at_most(&nodes[at])));
+        let key = |(at, _, most): &(usize, &[u32], f32)| (*most, std::cmp::Reverse(nodes[*at].first));
+        let second_first = key(&halves[1]) > key(&halves[0]);
+        for k in if second_first { [1, 0] } else { [0, 1] } {
+            let (at, senders, most) = halves[k];
+            if self.betters(most, nodes[at].first as usize) {
+                self.look_in(nodes, senders, at);
+            }
+        }
+    }
+}
+
 /// The matching of 2.4 over one tick's records: each receiver gets the
-/// best transmitter of its frequency. `records` are sorted here (by
-/// frequency, then key); `heard` is cleared and filled, sorted by key, for
-/// [`find`]. Allocates nothing once the lists have grown.
-pub fn match_radios(records: &mut [RadioRecord], heard: &mut Vec<(RadioKey, Heard)>) {
+/// best transmitter of its frequency, the first of equal ones. `records`
+/// are sorted here (by frequency, then key); `heard` is cleared and filled,
+/// sorted by key, for [`find`]. Allocates nothing once the lists have
+/// grown. Of many transmitters only those are looked at that may be the
+/// best: a build may have thousands.
+pub fn match_radios(records: &mut [RadioRecord], heard: &mut Vec<(RadioKey, Heard)>, room: &mut Matching) {
     heard.clear();
     records.sort_unstable_by_key(|r| (r.frequency, r.key));
+    let Matching { airs, senders, trees, pairs } = room;
     let mut start = 0;
+    *pairs = 0;
     while start < records.len() {
         let frequency = records[start].frequency;
         let end = start + records[start..].iter().take_while(|r| r.frequency == frequency).count();
         let run = &records[start..end];
+        start = end;
+        senders.iter_mut().for_each(Vec::clear);
+        run.iter().enumerate().filter(|(_, r)| sends(r)).for_each(|(b, r)| senders[class(r.flags)].push(b as u32));
+        let count: usize = senders.iter().map(Vec::len).sum();
+        if count == 0 {
+            continue;
+        }
+        airs.clear();
+        airs.extend(run.iter().map(|r| air(r.position[1])));
+        // (No power is below nothing; were one, two of them would hear each
+        // other, and what is said of a node would not hold.)
+        let searched = count >= SEARCHED && run.iter().all(|r| !(r.power < 0.0));
+        if searched {
+            for (senders, nodes) in senders.iter_mut().zip(trees.iter_mut()) {
+                // One without power or a place is heard by nobody.
+                senders.retain(|b| run[*b as usize].power > 0.0 && run[*b as usize].position.iter().all(|x| x.is_finite()));
+                nodes.clear();
+                if !senders.is_empty() {
+                    grow(run, airs, senders, nodes, 0);
+                }
+            }
+        }
         for (a, i) in run.iter().enumerate() {
             if !receives(i) {
                 continue;
             }
-            let mut best: Option<(usize, f32)> = None;
-            for (b, j) in run.iter().enumerate() {
-                let x = i.flags ^ j.flags;
-                if a == b || !sends(j) || !(x & REC_VIDEO == 0 || x & REC_DATA == 0) {
-                    continue;
-                }
-                let s = strength(i, j);
-                if s > best.map_or(0.0, |(_, s)| s) {
-                    best = Some((b, s));
+            let mut search = Search { run, airs, own: a, best: None, pairs: 0 };
+            for of in (0..4).filter(|of| of ^ class(i.flags) != 3) {
+                if !searched {
+                    senders[of].iter().for_each(|b| search.look_at(*b as usize));
+                } else if !senders[of].is_empty() && i.position.iter().all(|x| x.is_finite()) {
+                    search.look_in(&trees[of], &senders[of], 0);
                 }
             }
-            if let Some((b, s)) = best {
+            *pairs += search.pairs;
+            if let Some((b, s)) = search.best {
                 let data = (i.flags & REC_DATA != 0 && run[b].flags & REC_DATA != 0).then_some(run[b].data);
                 heard.push((i.key, Heard { from: run[b].key, data, strength: s }));
             }
         }
-        start = end;
     }
     heard.sort_unstable_by_key(|(key, _)| *key);
 }
@@ -1689,6 +1847,84 @@ mod tests {
         assert_eq!(dish_axis(0.0, 0.3).map(|v| (v * 1e5).round() / 1e5), [0.0, 1.0, 0.0]);
     }
 
+    /// What [`match_radios`] did before it searched: every pair looked at.
+    fn every_pair(records: &[RadioRecord]) -> Vec<(RadioKey, Heard)> {
+        let mut run = records.to_vec();
+        run.sort_by_key(|r| (r.frequency, r.key));
+        let mut heard = Vec::new();
+        for i in run.iter().filter(|r| receives(r)) {
+            let mut best: Option<(&RadioRecord, f32)> = None;
+            for j in run.iter().filter(|j| j.frequency == i.frequency && j.key != i.key && sends(j)) {
+                let x = i.flags ^ j.flags;
+                let s = strength(i, j);
+                if (x & REC_VIDEO == 0 || x & REC_DATA == 0) && s > best.map_or(0.0, |(_, s)| s) {
+                    best = Some((j, s));
+                }
+            }
+            if let Some((j, s)) = best {
+                heard.push((i.key, Heard { from: j.key, data: (i.flags & j.flags & REC_DATA != 0).then_some(j.data), strength: s }));
+            }
+        }
+        heard.sort_by_key(|(key, _)| *key);
+        heard
+    }
+
+    /// Radios thrown about as builds and hostile documents have them: the
+    /// search finds what looking at every pair finds, and of thousands in
+    /// one place looks at a few each.
+    #[test]
+    fn many_radios_hear_whom_they_heard_when_every_pair_was_looked_at() {
+        let mut state = 0x9e37_79b9u64;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let mut thrown = |count: u32, wide: u64, odd: bool| -> Vec<RadioRecord> {
+            (0..count)
+                .map(|key| {
+                    let kinds = [V2, 1 | REC_VIDEO, 1 | REC_RECEIVES | REC_SENDS, 1 | REC_SENDS | REC_DATA | REC_VIDEO, V2 | REC_DISH];
+                    let flags = kinds[next(if odd { 5 } else { 1 }) as usize];
+                    let at = [0; 3].map(|_| next(wide) as f64 * 0.25 - 20.0);
+                    let range = [50.0, 300.0, 5000.0][next(3) as usize];
+                    let mut r = record(key, flags, next(if odd { 2 } else { 1 }) as i32, range, at, next(2) == 0, key as f32);
+                    if odd {
+                        r.power = [1.0, 0.37, 1e-3, 0.0, f32::NAN][next(5) as usize];
+                        r.dish = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]][next(2) as usize];
+                        match next(60) {
+                            0 => r.position[1] = f64::NAN,
+                            1 => r.position[0] = f64::INFINITY,
+                            2 => r.position[1] = -1e30,
+                            3 => r.position[2] = 1e12,
+                            _ => {}
+                        }
+                    }
+                    r
+                })
+                .collect()
+        };
+        let mut room = Matching::default();
+        for round in 0..60 {
+            for wide in [1, 30, 4000, 4_000_000] {
+                let mut records = thrown(20 + round * 7, wide, round % 4 != 0);
+                if round % 10 == 9 {
+                    records[3].power = -0.5;
+                    records[8].power = -1.0;
+                }
+                let every = every_pair(&records);
+                let mut heard = Vec::new();
+                match_radios(&mut records, &mut heard, &mut room);
+                assert_eq!(format!("{heard:?}"), format!("{every:?}"), "round {round}, {wide}");
+            }
+        }
+        // Ten thousand on one frequency, half of them receivers: of 50
+        // million pairs hardly any.
+        for wide in [60, 1] {
+            let mut records = thrown(10_000, wide, false);
+            match_radios(&mut records, &mut Vec::new(), &mut room);
+            assert!(room.pairs < 2_500_000, "{} pairs", room.pairs);
+        }
+    }
+
     #[test]
     fn a_receiver_hears_the_strongest_sender_of_its_frequency_within_the_sum_of_the_ranges() {
         let mut records = vec![
@@ -1700,7 +1936,7 @@ mod tests {
             record(5, V2, 7, 1000.0, [-500.0, 10.0, 0.0], true, 2.5),
         ];
         let mut heard = Vec::new();
-        match_radios(&mut records, &mut heard);
+        match_radios(&mut records, &mut heard, &mut Matching::default());
         // 2 hears 1 at 100 m of 200: 0.5; 5 at 600 of 1100: 0.4545.
         let h = find(&heard, (2, 0)).expect("2 hears");
         assert!((h.strength - 0.5).abs() < 1e-4 && h.data.unwrap().numbers[0] == 1.5, "{h:?}");
@@ -1713,12 +1949,12 @@ mod tests {
         assert_eq!(find(&heard, (1, 0)), None);
         // A video radio does not carry data to a v2 one.
         let mut records = vec![record(1, 1 | REC_SENDS | REC_VIDEO, 3, 10000.0, [0.0; 3], false, 1.0), record(2, V2, 3, 100.0, [5.0, 0.0, 0.0], false, 0.0)];
-        match_radios(&mut records, &mut heard);
+        match_radios(&mut records, &mut heard, &mut Matching::default());
         assert!(heard.is_empty());
         // An old radio (receives and sends) hears another but gets no data.
         let old = 1 | REC_RECEIVES | REC_SENDS;
         let mut records = vec![record(1, old, 3, 100.0, [0.0; 3], false, 1.0), record(2, old, 3, 100.0, [50.0, 0.0, 0.0], false, 0.0)];
-        match_radios(&mut records, &mut heard);
+        match_radios(&mut records, &mut heard, &mut Matching::default());
         assert_eq!(heard.len(), 2);
         assert!(heard.iter().all(|(_, h)| h.data.is_none() && (h.strength - 0.75).abs() < 1e-4));
     }

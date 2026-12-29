@@ -15,6 +15,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::room::{Held, Room};
+
 /// Requests of one script under way at most.
 pub const MOST_UNDER_WAY: usize = 4;
 /// The longest request.
@@ -38,14 +40,12 @@ pub fn serve(maker: Maker) {
 }
 
 /// What a script asked for and was not set off yet: written by its
-/// `async.httpGet`.
-#[derive(Default)]
+/// `async.httpGet`. It counts as memory of its vehicle's scripts.
 pub(crate) struct Asked(Mutex<Waiting>);
 
-#[derive(Default)]
 struct Waiting {
     requests: VecDeque<(u16, Vec<u8>)>,
-    bytes: usize,
+    held: Held,
 }
 
 /// What a request that waits takes, its place among them included.
@@ -54,8 +54,12 @@ fn size(request: &[u8]) -> usize {
 }
 
 impl Asked {
+    pub(crate) fn new(room: Arc<Room>) -> Asked {
+        Asked(Mutex::new(Waiting { requests: VecDeque::new(), held: Held::none(room) }))
+    }
+
     /// Takes a request, if it is one and somebody makes them.
-    pub(crate) fn ask(&self, port: i32, request: &[u8]) {
+    pub(crate) fn ask(&self, port: u32, request: &[u8]) {
         if MAKER.get().is_none() {
             return;
         }
@@ -63,8 +67,10 @@ impl Asked {
         let sound = (1..=LONGEST).contains(&request.len()) && request.iter().all(|b| *b >= 0x20 && *b != 127);
         if let (Ok(port @ 1..), true) = (u16::try_from(port), sound) {
             let mut waiting = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if waiting.bytes < MOST_WAITING {
-                waiting.bytes += size(request);
+            let more = size(request);
+            if waiting.held.bytes() < MOST_WAITING && waiting.held.fits(more) {
+                let held = waiting.held.bytes() + more;
+                waiting.held.hold(held);
                 waiting.requests.push_back((port, request.to_vec()));
             }
         }
@@ -73,7 +79,8 @@ impl Asked {
     pub(crate) fn take(&self) -> Option<(u16, Vec<u8>)> {
         let mut waiting = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let next = waiting.requests.pop_front()?;
-        waiting.bytes -= size(&next.1);
+        let held = waiting.held.bytes() - size(&next.1);
+        waiting.held.hold(held);
         Some(next)
     }
 }

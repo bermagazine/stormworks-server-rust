@@ -647,12 +647,24 @@ impl PhysicsRecord {
     }
 }
 
+/// What a document is of, as it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// A spawn: cut into its vehicles.
+    Spawn,
+    /// A spawn, or one of the vehicles it was cut into: a save's of before
+    /// documents were cut.
+    Either,
+    /// One vehicle.
+    Vehicle,
+}
+
 /// Which components of a document the original's loader drops
 /// ([`sw_core::mass::cleaned`]), the links it moves put into the plan;
 /// none when a component is of a kind the catalog does not have, which
-/// stops the weighing later. `whole`: whether it is all of a spawn's.
-fn left_out(plan: &mut Blueprint, catalog: &mut Catalog, whole: bool) -> Vec<Vec<bool>> {
-    let cleaned = sw_core::mass::cleaned(plan, catalog, whole).unwrap_or_else(|_| sw_core::mass::Cleaned::none(plan));
+/// stops the weighing later. Those that lead to other vehicles stay.
+fn left_out(plan: &mut Blueprint, catalog: &mut Catalog) -> Vec<Vec<bool>> {
+    let cleaned = sw_core::mass::cleaned(plan, catalog, false).unwrap_or_else(|_| sw_core::mass::Cleaned::none(plan));
     cleaned.relink(plan);
     cleaned.gone
 }
@@ -693,7 +705,7 @@ impl Definition {
     /// [`Definition::cut`], writing down how long each stage took (those
     /// of the vehicles it is cut into added up).
     pub fn cut_timed(text: &str, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
-        Definition::cut_as(text, None, true, catalog, stages)
+        Definition::cut_as(text, None, Of::Spawn, catalog, stages)
     }
 
     /// The same of a document whose first vehicle is fixed in place or not
@@ -702,36 +714,58 @@ impl Definition {
     /// `L+673`), it is weighed and joined as such. A structure it is only
     /// by its document (`L+672`, the group's `G+192`; `sub_1404B4E10`).
     pub fn cut_fixed(text: &str, fixed: Option<bool>, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
-        Definition::cut_as(text, fixed, true, catalog, stages)
+        Definition::cut_as(text, fixed, Of::Spawn, catalog, stages)
     }
 
     /// [`Definition::cut_fixed`] of a saved document, which may be one of
     /// those a spawn's was cut into: its links to the others stay.
     pub fn cut_saved(text: &str, fixed: Option<bool>, catalog: Option<&mut Catalog>) -> Result<Vec<Definition>, String> {
-        Definition::cut_as(text, fixed, false, catalog, &mut Stages::default())
+        Definition::cut_as(text, fixed, Of::Either, catalog, &mut Stages::default())
     }
 
-    fn cut_as(text: &str, fixed: Option<bool>, whole: bool, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
+    /// The vehicle of a document a spawn's was cut into, or that was never
+    /// to be cut: one, whatever joins its bodies. The original's streamer
+    /// loads a record from its own document and cuts nothing
+    /// (`sub_140420BF0`): a half of a joint left without its other half by
+    /// the cut takes no body with it.
+    pub fn of_record(text: &str, fixed: Option<bool>, catalog: Option<&mut Catalog>) -> Result<Definition, String> {
+        Definition::cut_as(text, fixed, Of::Vehicle, catalog, &mut Stages::default()).map(|mut one| one.remove(0))
+    }
+
+    fn cut_as(text: &str, fixed: Option<bool>, of: Of, catalog: Option<&mut Catalog>, stages: &mut Stages) -> Result<Vec<Definition>, String> {
         let threads = read_threads();
         let mut plan = stages.time("blueprint", || Blueprint::parse(text))?;
         let structure = plan.is_static;
         plan.is_static |= fixed == Some(true);
         let Some(catalog) = catalog else { return Ok(vec![Definition { structure, ..Definition::of_plan(text, plan, None, None, stages) }]) };
         sw_core::mass::measure(&plan, catalog)?;
-        // What the loader drops of the whole document joins nothing.
-        let gone = left_out(&mut plan, catalog, whole);
+        catalog.begin_document();
+        let definitions = Definition::cut_plan(text, plan, structure, of, catalog, stages, threads);
+        catalog.end_document();
+        definitions
+    }
+
+    /// The rest of [`Definition::cut_as`], with the document read.
+    fn cut_plan(text: &str, mut plan: Blueprint, structure: bool, of: Of, catalog: &mut Catalog, stages: &mut Stages, threads: usize) -> Result<Vec<Definition>, String> {
+        // The spawn takes the lone halves of joints out of the whole document
+        // and cuts it; the rest goes as each vehicle is loaded from its own.
+        let none = |plan: &Blueprint| sw_core::mass::Cleaned::none(plan);
+        let several = plan.bodies.len() > 1 && of != Of::Vehicle;
+        let cleaning = sw_core::mass::Cleaning::of(&plan, catalog).ok();
+        let gone = cleaning.as_ref().filter(|_| several).and_then(|c| c.before_cut().ok()).unwrap_or_default();
         let kept = gone.iter().flatten().any(|out| *out).then(|| {
             let mut kept = plan.clone();
             kept.leave_out(&gone);
             kept
         });
-        let cut = stages.time("cut", || sw_core::cut::Cut::of(kept.as_ref().unwrap_or(&plan), catalog));
-        if cut.count <= 1 {
-            return Ok(vec![Definition { structure, ..Definition::of_plan(text, plan, Some(gone), Some(catalog), stages) }]);
-        }
-        let mut gone = gone.into_iter().map(Some).collect::<Vec<_>>();
-        let gone: Vec<Vec<Vec<bool>>> =
-            (0..cut.count).map(|g| cut.bodies(g).into_iter().map(|b| gone[b].take().expect("each body in one group")).collect()).collect();
+        let cut = (of != Of::Vehicle).then(|| stages.time("cut", || sw_core::cut::Cut::of(kept.as_ref().unwrap_or(&plan), catalog)));
+        let Some(cut) = cut.filter(|cut| cut.count > 1) else {
+            let cleaned = cleaning.and_then(|c| c.done(of == Of::Spawn).ok()).unwrap_or_else(|| none(&plan));
+            drop(kept);
+            cleaned.relink(&mut plan);
+            return Ok(vec![Definition { structure, ..Definition::of_plan(text, plan, Some(cleaned.gone), Some(catalog), stages) }]);
+        };
+        drop(cleaning);
         // Each document's text, and its reading made of the whole one's:
         // what reading it again would give (`Blueprint::part`); side by
         // side when there is a thread to spare.
@@ -742,7 +776,6 @@ impl Definition {
         let no_sleep = keeps_active(kept.as_ref().unwrap_or(&plan), Some(&mut *catalog));
         drop((plan, kept));
         let mut each = Stages::default();
-        let plans = plans.into_iter().zip(gone).collect();
         let mut definitions = Definition::read_documents(&documents, plans, catalog, &mut each, threads)?;
         for definition in &mut definitions {
             definition.structure = structure;
@@ -762,25 +795,21 @@ impl Definition {
     /// document that has one. A document that holds half of all the text or
     /// more is read first, by itself, with the threads on its stages and
     /// bodies ([`Definition::of_plan`]).
-    ///
-    /// With each document's plan comes what the loader drops of it
-    /// ([`left_out`]), which only the whole document tells.
     fn read_documents(
         documents: &[String],
-        plans: Vec<(Blueprint, Vec<Vec<bool>>)>,
+        plans: Vec<Blueprint>,
         catalog: &mut Catalog,
         stages: &mut Stages,
         threads: usize,
     ) -> Result<Vec<Definition>, String> {
         let mut read: Vec<Option<Result<Definition, String>>> = (0..documents.len()).map(|_| None).collect();
-        let plans: Vec<std::sync::Mutex<Option<(Blueprint, Vec<Vec<bool>>)>>> = plans.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
+        let plans: Vec<std::sync::Mutex<Option<Blueprint>>> = plans.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
         let plan = |k: usize| plans[k].lock().ok().and_then(|mut p| p.take()).expect("each document's plan taken once");
         let total: usize = documents.iter().map(String::len).sum();
         let mut left: Vec<usize> = (0..documents.len()).collect();
         if threads > 1 {
             if let Some(big) = (0..documents.len()).find(|&k| 2 * documents[k].len() >= total) {
-                let (plan, gone) = plan(big);
-                read[big] = Some(Ok(Definition::of_plan(&documents[big], plan, Some(gone), Some(catalog), stages)));
+                read[big] = Some(Ok(Definition::of_plan(&documents[big], plan(big), None, Some(catalog), stages)));
                 left.retain(|&k| k != big);
             }
         }
@@ -790,8 +819,7 @@ impl Definition {
         let done = sw_core::par::map_with(catalog, left.len(), order, Catalog::clone, |catalog, j| {
             let k = left[j];
             let mut own = Stages::default();
-            let (plan, gone) = plan(k);
-            let definition = Ok::<_, String>(Definition::of_plan(&documents[k], plan, Some(gone), Some(catalog), &mut own));
+            let definition = Ok::<_, String>(Definition::of_plan(&documents[k], plan(k), None, Some(catalog), &mut own));
             (definition, own)
         });
         for (j, (definition, own)) in done.into_iter().enumerate() {
@@ -812,7 +840,7 @@ impl Definition {
         if let Some(catalog) = catalog.as_deref_mut() {
             voxels = sw_core::mass::voxel_count(&plan.bodies, catalog);
             if gone.is_empty() {
-                gone = left_out(&mut plan, catalog, false);
+                gone = left_out(&mut plan, catalog);
             }
             if gone.iter().flatten().any(|out| *out) {
                 plan.leave_out(&gone);
@@ -1070,6 +1098,76 @@ impl Definition {
     }
 }
 
+/// Set in [`Vehicle::payer`] of a vehicle that no player answers for.
+pub const NOBODYS: u64 = 1 << 63;
+
+/// What a vehicle's logic and state are made of again, as they were when it
+/// was spawned: its document, and what is put in by hand.
+#[derive(Debug, Clone)]
+pub struct AsBuilt {
+    vehicle: u32,
+    owner: u64,
+    packed: Arc<Vec<u8>>,
+    is_static: bool,
+    centres: Vec<[f32; 3]>,
+    signs: sw_core::drive::Signs,
+}
+
+/// What comes of it.
+#[derive(Debug)]
+pub struct Made {
+    logic: Logic,
+    state: Option<VehicleState>,
+}
+
+impl AsBuilt {
+    pub fn of(vehicle: &Vehicle, signs: sw_core::drive::Signs) -> AsBuilt {
+        let definition = &vehicle.definition;
+        AsBuilt { vehicle: vehicle.id, owner: vehicle.owner, packed: definition.document(), is_static: definition.is_static, centres: definition.centres.clone(), signs }
+    }
+
+    /// Those of one spawn, whose scripts share the time they may take to
+    /// load as they did then; none for one whose document does not read.
+    pub fn make_all(vehicles: &[AsBuilt], catalog: Option<&mut Catalog>) -> Vec<(u32, Option<Made>)> {
+        let Some(catalog) = catalog else { return vehicles.iter().map(|one| (one.vehicle, None)).collect() };
+        // The mods' parts it has are there as long as it has them.
+        catalog.see_all();
+        catalog.begin_document();
+        let mut make = |one: &AsBuilt| {
+            catalog.read_for(one.owner);
+            sw_core::caught::catch(|| one.make(catalog)).ok().flatten()
+        };
+        let made = vehicles.iter().map(|one| (one.vehicle, make(one))).collect();
+        catalog.read_for(0);
+        catalog.end_document();
+        made
+    }
+
+    fn make(&self, catalog: &mut Catalog) -> Option<Made> {
+        let text = String::from_utf8(sw_proto::pack::unpack_own(&self.packed)?).ok()?;
+        let mut plan = Blueprint::parse(&text).ok()?;
+        plan.is_static |= self.is_static;
+        let mut gone = left_out(&mut plan, catalog);
+        if gone.iter().flatten().any(|out| *out) {
+            plan.leave_out(&gone);
+        } else {
+            gone.clear();
+        }
+        let mut logic = Logic::of(&plan, catalog);
+        let layout = sw_core::state::Layout::of_kept(&text, &plan, &gone, catalog).ok();
+        if let Some(layout) = &layout {
+            logic.fit_state(layout);
+        }
+        logic.set_centres(&self.centres);
+        logic.drive_mut().set_signs(self.signs);
+        if sw_core::drive::power::FREE_POWER.load(std::sync::atomic::Ordering::Relaxed) {
+            logic.set_infinite_batteries(true);
+        }
+        let state = layout.map(|layout| VehicleState::new(layout, Some(&logic)));
+        Some(Made { logic, state })
+    }
+}
+
 /// How many bodies the document of a recorded message 12 has; `None` for
 /// one that cannot be read.
 pub fn bodies_in(packed: &[u8]) -> Option<usize> {
@@ -1241,6 +1339,9 @@ pub struct Vehicle {
     /// What one spawn made is a group: the vehicles a document is cut
     /// into ([`Definition::cut`]) share it.
     pub group_id: u32,
+    /// The account of the player who spawned it; 0 when nobody did, or a
+    /// save from before it was kept has it.
+    pub owner: u64,
     /// The original's one-time `is_first_spawn` (vehicle record+212):
     /// the loader samples ambient temperature only while this is set.
     /// It is cleared when the vehicle is first taken into physics.
@@ -1395,10 +1496,27 @@ pub struct VehicleState {
     /// empty lists of each are in the block, and its lists
     /// (`sw_core::logic::lua_part::LuaPart::write_kept`).
     lists: Vec<(usize, Vec<u8>)>,
+    /// [`StatePlaces::layout`].
+    layout: u32,
 }
 
 /// Bytes of a part's three lists when they are empty.
 const EMPTY_LISTS: usize = 6;
+
+/// A vehicle's state as a save keeps it: what the original's
+/// `<id>_state.xml` has with flag 4 (`sub_140429D70`, written by
+/// `sub_140425E60`) - every tank and compartment with its temperature, the
+/// charges, the components' own fields and damage, the scripts' kept
+/// values - as the block has it. Not in it, there nor here: fires on the
+/// bodies, holes, a script's own variables.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KeptState {
+    /// Which layout it is of ([`StatePlaces::layout`]).
+    pub layout: u32,
+    pub block: Vec<u8>,
+    /// What the scripts of mods' parts keep, part by part.
+    pub lists: Vec<Vec<u8>>,
+}
 
 /// A peer's record of a vehicle (32 bytes in the original): made empty
 /// with `add_vehicle` (`sub_1404E45B0`); the block it was last given
@@ -1422,6 +1540,9 @@ pub struct StatePlaces {
     islands: Vec<usize>,
     holders: sw_core::hash::HashMap<(u32, [i32; 3]), usize>,
     damage: Vec<(u32, u32, usize)>,
+    /// A sum over every place and length of the layout: a kept state of
+    /// another one is not read.
+    layout: u32,
 }
 
 impl StatePlaces {
@@ -1441,7 +1562,13 @@ impl StatePlaces {
         let holders = layout.holders().clone();
         let damage: Vec<(u32, u32, usize)> =
             layout.components.iter().enumerate().filter_map(|(i, p)| Some((p.body, p.component, layout.field(i, "damage")?.0))).collect();
-        StatePlaces { places, islands, holders, damage }
+        let mut sum = 0x811C_9DC5u32;
+        let mut add = |v: usize| sum = (sum ^ v as u32).wrapping_mul(0x0100_0193).rotate_left(5);
+        add(layout.block.len());
+        layout.components.iter().for_each(|c| [c.class as usize, c.at, c.len].into_iter().for_each(&mut add));
+        layout.islands.iter().for_each(|i| add(i.at));
+        layout.compartments.iter().for_each(|c| add(c.at));
+        StatePlaces { places, islands, holders, damage, layout: sum }
     }
 }
 
@@ -1459,7 +1586,7 @@ impl VehicleState {
 
     /// The same, `places` made before of the same layout and logic.
     pub fn with(layout: sw_core::state::Layout, places: Option<StatePlaces>, logic: Option<&Logic>) -> VehicleState {
-        let StatePlaces { places, islands, holders, damage } = places.unwrap_or_else(|| StatePlaces::of(&layout, logic));
+        let StatePlaces { places, islands, holders, damage, layout: sum } = places.unwrap_or_else(|| StatePlaces::of(&layout, logic));
         let lists = layout.components.iter().filter(|p| p.class == sw_core::state::CLASS_LUA).map(|p| (p.at + p.len - EMPTY_LISTS, vec![0; EMPTY_LISTS])).collect();
         let mut block = layout.block;
         if let Some(logic) = logic {
@@ -1467,7 +1594,7 @@ impl VehicleState {
             logic.write_islands(&islands, &mut block);
             logic.write_damage(&damage, &mut block);
         }
-        VehicleState { block, places, told: Vec::new(), last_told: 0, islands, holders, damage, lists }
+        VehicleState { block, places, told: Vec::new(), last_told: 0, islands, holders, damage, lists, layout: sum }
     }
 
     /// The block with what the scripts keep put in: what clients are told.
@@ -1490,7 +1617,7 @@ impl VehicleState {
     #[cfg(test)]
     pub(crate) fn for_tests(len: usize) -> VehicleState {
         let block = vec![0u8; len];
-        VehicleState { block, places: Vec::new(), told: Vec::new(), last_told: 0, islands: Vec::new(), holders: Default::default(), damage: Vec::new(), lists: Vec::new() }
+        VehicleState { block, places: Vec::new(), told: Vec::new(), last_told: 0, islands: Vec::new(), holders: Default::default(), damage: Vec::new(), lists: Vec::new(), layout: 0 }
     }
 
     /// `peer` asked for the state and was given the block as it is.
@@ -1695,6 +1822,7 @@ impl Vehicle {
             state,
             id,
             group_id,
+            owner: 0,
             first_spawn: true,
             transform,
             definition,
@@ -1716,7 +1844,12 @@ impl Vehicle {
     pub fn wake(&mut self, signs: sw_core::drive::Signs) {
         let Some(parts) = self.definition.parts.take() else { return };
         let (layout, places);
-        (self.logic, layout, places) = parts.0.lock().map(|p| p.clone()).unwrap_or_default();
+        // The last that is made of it takes it as it is: a copy runs every
+        // script's text again.
+        (self.logic, layout, places) = match Arc::try_unwrap(parts) {
+            Ok(last) => last.0.into_inner().unwrap_or_default(),
+            Err(parts) => parts.0.lock().map(|p| p.clone()).unwrap_or_default(),
+        };
         if let Some(logic) = &mut self.logic {
             logic.drive_mut().set_signs(signs);
             if sw_core::drive::power::FREE_POWER.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1724,6 +1857,39 @@ impl Vehicle {
             }
         }
         self.state = layout.map(|layout| VehicleState::with(layout, places, self.logic.as_ref()));
+    }
+
+    /// Who answers for what it takes of what the server has for all: its
+    /// spawner's account, else its group.
+    pub fn payer(&self) -> u64 {
+        if self.owner != 0 { self.owner } else { NOBODYS | u64::from(self.group_id) }
+    }
+
+    /// It is no more. Its scripts are let go apart from the tick.
+    pub fn gone(mut self) {
+        if let Some(logic) = self.logic.take().filter(|logic| logic.has_scripts()) {
+            sw_script::bin::drop_later(logic);
+        }
+    }
+
+    /// As it was spawned, from now on ([`AsBuilt`]); as it is, when that
+    /// could not be made.
+    pub fn is_made(&mut self, made: Option<Made>) {
+        (self.streamed.fresh, self.streamed.making, self.streamed.was_made) = (false, false, true);
+        if let Some(Made { logic, state }) = made {
+            if let Some(was) = self.logic.replace(logic).filter(|logic| logic.has_scripts()) {
+                sw_script::bin::drop_later(was);
+            }
+            self.state = state;
+            self.definition.parts = None;
+        }
+    }
+
+    /// Whether [`Vehicle::wake`] would run scripts' texts: that is better
+    /// done as for a vehicle to be as built.
+    pub fn wakes_scripts(&self) -> bool {
+        let scripted = |parts: &Parts| parts.0.lock().is_ok_and(|p| p.0.as_ref().is_some_and(|logic| logic.has_scripts()));
+        self.definition.parts.as_ref().is_some_and(|parts| Arc::strong_count(parts) > 1 && scripted(parts))
     }
 
     /// Whether it is still only a record: nothing of it was ever used.
@@ -1883,7 +2049,7 @@ impl Vehicle {
         if !(0..ids.len()).any(|b| fires.body(b as u32).is_some_and(sw_core::fire::BodyFire::burns)) {
             return None;
         }
-        let text = String::from_utf8(sw_proto::pack::unpack(&self.definition.packed)?).ok()?;
+        let text = String::from_utf8(sw_proto::pack::unpack_own(&self.definition.packed)?).ok()?;
         let records = |unique_id: u32| {
             let index = ids.iter().position(|id| *id == unique_id)?;
             fires.body(index as u32).map(sw_core::fire::BodyFire::to_xml)
@@ -2076,13 +2242,54 @@ impl Vehicle {
             logic.write_islands(&state.islands, &mut state.block);
             logic.write_damage(&state.damage, &mut state.block);
         }
-        if let (Some(logic), Some(state)) = (self.logic.as_mut(), self.state.as_mut()) {
-            for ((_, list), (_, _, part)) in state.lists.iter_mut().zip(logic.lua_parts()) {
-                if let Some(kept) = part.write_kept() {
-                    *list = kept;
-                }
+        self.write_lists();
+    }
+
+    /// What the scripts of mods' parts keep, as the next save has it.
+    pub fn write_lists(&mut self) {
+        let (Some(logic), Some(state)) = (self.logic.as_mut(), self.state.as_mut()) else { return };
+        if state.lists.is_empty() {
+            return;
+        }
+        for ((_, list), (_, _, part)) in state.lists.iter_mut().zip(logic.lua_parts()) {
+            if let Some(kept) = part.write_kept() {
+                *list = kept;
             }
         }
+    }
+
+    /// Its state as it is now, for a save; `None` when it has none. The
+    /// scripts' lists are those of the last [`Vehicle::write_lists`].
+    pub fn state_to_keep(&self) -> Option<KeptState> {
+        let state = self.state.as_ref()?;
+        let mut block = state.block.clone();
+        if let Some(logic) = &self.logic {
+            logic.write_state(&state.places, &mut block);
+            logic.write_islands(&state.islands, &mut block);
+            logic.write_damage(&state.damage, &mut block);
+        }
+        Some(KeptState { layout: state.layout, block, lists: state.lists.iter().map(|(_, list)| list.clone()).collect() })
+    }
+
+    /// Gives a vehicle just made of its definition the state it was saved
+    /// with, as the original reads `<id>_state.xml` into it
+    /// (`sub_140538AF0`). `false`, and nothing done, for a state of another
+    /// layout.
+    pub fn take_state(&mut self, kept: &KeptState) -> bool {
+        let Some(state) = self.state.as_mut().filter(|s| (s.layout, s.block.len(), s.lists.len()) == (kept.layout, kept.block.len(), kept.lists.len())) else {
+            return false;
+        };
+        state.block.clone_from(&kept.block);
+        for ((_, list), kept) in state.lists.iter_mut().zip(&kept.lists) {
+            list.clone_from(kept);
+        }
+        if let Some(logic) = &mut self.logic {
+            logic.read_state(sw_core::logic::state_read::Places { parts: &state.places, islands: &state.islands, damage: &state.damage }, &state.block);
+            for ((_, _, part), (_, list)) in logic.lua_parts().zip(&state.lists) {
+                part.read_kept(list);
+            }
+        }
+        true
     }
 
     /// What the scripts of its mods' parts have gone wrong with, for the
@@ -2572,7 +2779,13 @@ pub(crate) fn quaternion(m: &[f32; 16]) -> [f32; 4] {
         let s = (1.0 + r(2, 2) - r(0, 0) - r(1, 1)).sqrt() * 2.0;
         [(r(0, 2) + r(2, 0)) / s, (r(1, 2) + r(2, 1)) / s, 0.25 * s, (r(1, 0) - r(0, 1)) / s]
     };
-    q.map(|v| v as f32)
+    // A matrix that is not a turn at all.
+    let length = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    match length {
+        0.9..=1.1 => q.map(|v| v as f32),
+        1e-9..=1e30 => q.map(|v| (v / length) as f32),
+        _ => [0.0, 0.0, 0.0, 1.0],
+    }
 }
 
 /// A vehicle document's text with the fire records of each body
@@ -2678,9 +2891,9 @@ pub(crate) mod tests {
 
     /// The original's loader drops a component one of whose cells is taken
     /// (`sub_1403BA8B0`): such a vehicle has a state all the same, and no
-    /// part of it counts the component. What only the whole document tells
-    /// - a part reaching into another body - holds for each vehicle it is
-    /// cut into.
+    /// part of it counts the component. A part that reaches into another
+    /// body goes only when that body is of its own vehicle: each is loaded
+    /// from its own document, at the spawn as at a restart.
     #[test]
     fn a_component_in_a_taken_cell_is_in_no_part_of_the_vehicle() {
         use sw_core::definition::{Catalog, ComponentDefinition, Voxel};
@@ -2695,7 +2908,39 @@ pub(crate) mod tests {
         assert_eq!((one.components, one.mass, one.stateless.as_deref()), (3, 4.0, None));
         assert_eq!(one.component_plans.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
         let cut = Definition::cut(text, Some(&mut catalog)).unwrap();
-        assert_eq!(cut.iter().map(|d| (d.components, d.mass, d.state.is_some())).collect::<Vec<_>>(), [(2, 3.0, true), (1, 1.0, true)]);
+        assert_eq!(cut.iter().map(|d| (d.components, d.mass, d.state.is_some())).collect::<Vec<_>>(), [(2, 3.0, true), (2, 51.0, true)]);
+        for d in &cut {
+            let text = String::from_utf8(unpack(d.packed()).unwrap()).unwrap();
+            let again = Definition::cut_saved(&text, None, Some(&mut catalog)).unwrap();
+            assert_eq!((again.len(), again[0].components), (1, d.components));
+            let sum = |d: &Definition| StatePlaces::of(d.state.as_ref().unwrap(), None).layout;
+            assert_eq!(sum(&again[0]), sum(d));
+        }
+    }
+
+    /// Three halves of winches, each naming the next one's cell: the last
+    /// has no other half and goes before the cut, so the first two are one
+    /// vehicle and the third body another. In the first one's own document
+    /// the second half is alone now and goes as the vehicle is loaded, but
+    /// its body stays with it, at a restart too.
+    #[test]
+    fn a_vehicle_of_a_cut_document_is_one_vehicle_at_a_restart() {
+        use sw_core::definition::{Catalog, ComponentDefinition, Voxel};
+        let mut catalog = Catalog::empty();
+        let block = |class| ComponentDefinition { class, mass: 1.0, voxels: vec![Voxel { position: [0; 3], flags: 1, shape: 0 }], ..Default::default() };
+        catalog.insert("01_block", block(0));
+        catalog.insert("half", ComponentDefinition { flags: sw_core::joint::FLAG_A, voxel_location_child: [2, 0, 0], ..block(7) });
+        let body = |x: i32| format!("<body><components><c><o><vp x=\"{x}\" y=\"1\"/></o></c><c d=\"half\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\"/></o></c></components></body>");
+        let text = format!("<vehicle><bodies>{}{}{}</bodies></vehicle>", body(0), body(2), body(4));
+        let cut = Definition::cut(&text, Some(&mut catalog)).unwrap();
+        assert_eq!(cut.iter().map(|d| (d.bodies.len(), d.components, d.mass)).collect::<Vec<_>>(), [(2, 3, 3.0), (1, 1, 1.0)]);
+        let first = String::from_utf8(unpack(cut[0].packed()).unwrap()).unwrap();
+        assert_eq!(Definition::cut_saved(&first, None, Some(&mut catalog)).unwrap().len(), 2, "cut once more");
+        for d in &cut {
+            let text = String::from_utf8(unpack(d.packed()).unwrap()).unwrap();
+            let again = Definition::of_record(&text, None, Some(&mut catalog)).unwrap();
+            assert_eq!((again.bodies.len(), again.components, again.mass), (d.bodies.len(), d.components, d.mass));
+        }
     }
 
     /// The fire records of a body take the place of what follows its
@@ -2867,6 +3112,7 @@ pub(crate) mod tests {
         Vehicle {
             id,
             group_id: id,
+            owner: 0,
             first_spawn: true,
             transform: Transform { pos: [-57.25, 24.5, 0.5], rot: [0.0, 0.91355, 0.0, -0.40674] },
             definition: Definition::parse(SMALL, None).unwrap(),
@@ -3242,6 +3488,22 @@ pub(crate) mod tests {
             PhysicsRecord::of_plan(&plan, &mut catalog),
             [[PhysicsRecord::Rigid(2), PhysicsRecord::Rigid(3), PhysicsRecord::Rigid(4), PhysicsRecord::Rigid(6)]]
         );
+    }
+
+    /// What a vehicle does, made of its document again, is what it did when
+    /// it was spawned: without the parts that were left out of it then.
+    #[test]
+    fn as_built_is_as_spawned() {
+        let mut catalog = crate::session::tests::definitions();
+        let c = |d: &str, z: i32| format!("<c d=\"{d}\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp z=\"{z}\"/></o></c>");
+        let text = format!("<vehicle><bodies><body unique_id=\"1\"><components>{}{}{}{}</components></body></bodies></vehicle>", c("01_block", 0), c("seat", 0), c("seat", 1), c("01_block", 2));
+        let mut definition = Definition::parse(&text, Some(&mut catalog)).unwrap();
+        assert_eq!(definition.components, 3, "one of two in a cell");
+        let logic = definition.logic.take().unwrap();
+        let state = VehicleState::new(definition.state.take().unwrap(), Some(&logic));
+        let vehicle = Vehicle { definition, ..small(3) };
+        let made = AsBuilt::make_all(&[AsBuilt::of(&vehicle, Default::default())], Some(&mut catalog)).remove(0).1.unwrap();
+        assert!(made.logic == logic && made.state == Some(state));
     }
 
     #[test]

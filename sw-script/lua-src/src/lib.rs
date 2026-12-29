@@ -1,10 +1,73 @@
 // stormworks-rs: lua-5.3.6/lmathlib.c draws math.random through the server's
-// turns (sw-script/src/turn.rs), lstrlib.c and ltablib.c have their long
-// loops watched (sw-script/src/component.rs); these lines change with them so
-// that the library is built again.
+// turns (sw-script/src/turn.rs), what may take long inside one instruction or
+// call is watched (lua-5.3.6/swwatch.h). `_SOURCES` makes cargo build the
+// library again when one of these files changes; without it a changed .c file
+// alone went unnoticed and the old library was linked.
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const _SOURCES: &[&[u8]] = &[
+    include_bytes!("../lua-5.3.6/lapi.c"),
+    include_bytes!("../lua-5.3.6/lapi.h"),
+    include_bytes!("../lua-5.3.6/lauxlib.c"),
+    include_bytes!("../lua-5.3.6/lauxlib.h"),
+    include_bytes!("../lua-5.3.6/lbaselib.c"),
+    include_bytes!("../lua-5.3.6/lbitlib.c"),
+    include_bytes!("../lua-5.3.6/lcode.c"),
+    include_bytes!("../lua-5.3.6/lcode.h"),
+    include_bytes!("../lua-5.3.6/lcorolib.c"),
+    include_bytes!("../lua-5.3.6/lctype.c"),
+    include_bytes!("../lua-5.3.6/lctype.h"),
+    include_bytes!("../lua-5.3.6/ldblib.c"),
+    include_bytes!("../lua-5.3.6/ldebug.c"),
+    include_bytes!("../lua-5.3.6/ldebug.h"),
+    include_bytes!("../lua-5.3.6/ldo.c"),
+    include_bytes!("../lua-5.3.6/ldo.h"),
+    include_bytes!("../lua-5.3.6/ldump.c"),
+    include_bytes!("../lua-5.3.6/lfunc.c"),
+    include_bytes!("../lua-5.3.6/lfunc.h"),
+    include_bytes!("../lua-5.3.6/lgc.c"),
+    include_bytes!("../lua-5.3.6/lgc.h"),
+    include_bytes!("../lua-5.3.6/linit.c"),
+    include_bytes!("../lua-5.3.6/liolib.c"),
+    include_bytes!("../lua-5.3.6/llex.c"),
+    include_bytes!("../lua-5.3.6/llex.h"),
+    include_bytes!("../lua-5.3.6/llimits.h"),
+    include_bytes!("../lua-5.3.6/lmathlib.c"),
+    include_bytes!("../lua-5.3.6/lmem.c"),
+    include_bytes!("../lua-5.3.6/lmem.h"),
+    include_bytes!("../lua-5.3.6/loadlib.c"),
+    include_bytes!("../lua-5.3.6/lobject.c"),
+    include_bytes!("../lua-5.3.6/lobject.h"),
+    include_bytes!("../lua-5.3.6/lopcodes.c"),
+    include_bytes!("../lua-5.3.6/lopcodes.h"),
+    include_bytes!("../lua-5.3.6/loslib.c"),
+    include_bytes!("../lua-5.3.6/lparser.c"),
+    include_bytes!("../lua-5.3.6/lparser.h"),
+    include_bytes!("../lua-5.3.6/lprefix.h"),
+    include_bytes!("../lua-5.3.6/lstate.c"),
+    include_bytes!("../lua-5.3.6/lstate.h"),
+    include_bytes!("../lua-5.3.6/lstring.c"),
+    include_bytes!("../lua-5.3.6/lstring.h"),
+    include_bytes!("../lua-5.3.6/lstrlib.c"),
+    include_bytes!("../lua-5.3.6/ltable.c"),
+    include_bytes!("../lua-5.3.6/ltable.h"),
+    include_bytes!("../lua-5.3.6/ltablib.c"),
+    include_bytes!("../lua-5.3.6/ltm.c"),
+    include_bytes!("../lua-5.3.6/ltm.h"),
+    include_bytes!("../lua-5.3.6/lua.h"),
+    include_bytes!("../lua-5.3.6/luaconf.h"),
+    include_bytes!("../lua-5.3.6/lualib.h"),
+    include_bytes!("../lua-5.3.6/lundump.c"),
+    include_bytes!("../lua-5.3.6/lundump.h"),
+    include_bytes!("../lua-5.3.6/lutf8lib.c"),
+    include_bytes!("../lua-5.3.6/lvm.c"),
+    include_bytes!("../lua-5.3.6/lvm.h"),
+    include_bytes!("../lua-5.3.6/lzio.c"),
+    include_bytes!("../lua-5.3.6/lzio.h"),
+    include_bytes!("../lua-5.3.6/swwatch.h"),
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Version {

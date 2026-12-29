@@ -59,9 +59,11 @@ builds.
 - **World:** the map is made from the `seed` as the original makes it, with the
   arid and space DLC lands; terrain and collisions from the game's data, waves,
   weather, wind, time of day, tornadoes, volcanoes, buying islands. Trees stop vehicles and
-  fall when hit hard or blown up. The world is saved every 10 minutes, on `?save`
-  and at the end, with its vehicles, ropes, people and loose objects, and the next start
-  goes on from it.
+  fall when hit hard or blown up.
+- **Saves:** the world is saved every 10 minutes, on `?save` and at the end, and the next
+  start goes on from it. Vehicles come back in the state they were left in: damage, fuel,
+  charge, open doors, buttons, ammunition, ropes and what hangs on them. Every file has a
+  checksum: a damaged one is put aside and the rest of the world is loaded.
 - **NPCs and AI vehicles:** people sit, follow a player, are carried, burn, freeze,
   drown and shoot; AI drivers steer cars, boats, planes and helicopters along paths.
 - **Animals:** fish swim and are caught with a rod or a net, sharks and whales live
@@ -84,6 +86,10 @@ builds.
   while the world keeps running. Data reaches players faster thanks to a
   configurable Steam send rate.
 - **Terrain is prepared ahead** of moving vehicles.
+- **Made to stand on the open internet.** One player's vehicles, scripts or requests are not
+  to stop the server for the others: see [Limits](#limits). The checks that attack it are part
+  of the tests: on the repaired code more than ten million random requests, 43,000 damaged
+  vehicle files and 81,000 scripts written to take time and memory did not stop it.
 - **Runs natively on Linux,** without Wine. An empty server spends about 0.2 ms
   of each 16 ms tick.
 - **60, 120 or 180 physics steps per second,** as set in `server_config.xml`.
@@ -93,7 +99,7 @@ builds.
   the server runs `onDraw` for monitors with a player nearby (`--draw-scripts`).
 - **Extras the original does not have,** off by default: fast missiles no
   longer pass through each other, distant vehicles move smoothly, the Lua of
-  distant vehicles does not load the client, and a hung microcontroller script is
+  distant vehicles does not load the client, a hung microcontroller script is
   stopped after 50 ms, and a build packed with heavy Lua slows only itself down.
 - **Old recordings and saves still work:** data from versions up to v1.15.27 is
   converted to the new protocol automatically.
@@ -127,15 +133,16 @@ is the distance between the two vehicles, averaged over the whole scene:
 
 | Scenes | Median distance |
 |---|---|
-| Drops | 0.02 m |
+| Drops | 0.004 m |
 | Afloat | 0.05 m |
-| Drives | 0.23 m |
-| Short flights | 0.11 m |
-| Long flights of aircraft | 14.5 m |
+| Short flights | 0.10 m |
+| Drives | 0.18 m |
+| Take-offs, towing, storms, sinking bodies | 0.52 m |
+| Long flights of aircraft | 16.4 m |
 | **All** | **0.11 m** (0.26 m before the fixes of December 2026, measured the same way) |
 
 Half of the scenes stay within 10 cm of the original for at least 6.7 seconds and
-within a metre for at least 18.7 seconds. The *average* over all scenes is 9.9 m: a few
+within a metre for at least 20.6 seconds. The *average* over all scenes is 9.6 m: a few
 scenes end hundreds of metres apart, mostly after a crash, a touch of the ground or
 the sea floor, or a start inside the ground. There the outcome is chance: where it was
 tried, this server's own runs scattered as far when moved by a few millimetres at the
@@ -177,6 +184,11 @@ match in free flight and drift apart after touching something.
   the server for about a second, as on the original.
 - A loose drill does not fall.
 - Streams of water do not carry people and loose objects along.
+- A thousand loose bodies on the ground take 150–200 ms of a tick, much as on the original.
+- After a restart, people and AI vehicles placed by an addon have forgotten the state, target
+  and team the addon gave them, until it gives them again.
+- In long test runs an animal now and then, and once an item and a vehicle, were thrown far away
+  for no reason found yet.
 
 **Kept on purpose**
 
@@ -190,10 +202,28 @@ only runs when the game is drawn.
 - Parts of one vehicle that are stuck in each other stop colliding instead of
   being thrown apart.
 - The impulse of an explosion is shared over the whole vehicle.
-- Limits against hostile players, far beyond what honest play needs: places more than
-  a million kilometres away are refused, parts of a player's own mod heavier than a
-  million tonnes are left out, everybody has one lure, and scripts of modded parts have
-  a limit of time and memory. Builds that make the original's loader hang are loaded.
+- Builds that make the original's loader hang are loaded.
+- Everybody has one fishing lure.
+
+### Limits
+
+The original has none of these; there one player can freeze or end the server. They are far
+above what builds are known to need (the largest one tried has 65,738 components, the one
+with the most bodies 59).
+
+| What | Limit |
+|---|---|
+| One vehicle file | 1000 separate bodies, 8 million blocks and faces |
+| Vehicles loaded in one tick | 256, the rest follow in the next ticks |
+| Heaps of bodies stuck in each other | above 8000 contacts at once they pass through each other until they are apart, those of the player with the most first; they still lie on the ground |
+| Memory of scripts | 128 MB a script, 256 MB a vehicle, 512 MB a player, 2 GB in all; a player's first 64 MB are always there |
+| Time of scripts, with `--lua-guard` | 50 ms a call; 8 ms a tick on average for one vehicle, 24 ms for all vehicles of a player who has more than three with scripts; loading one vehicle file 20 s |
+| Places and speeds in requests | what is no number, or more than a million kilometres away, is refused; a body placed beyond 1000 km in a vehicle file is put at the vehicle's origin |
+| Parts of a player's own mod | a part heavier than a million tonnes is left out |
+
+One of them an honest player can meet: with `--lua-guard`, whoever has four or more
+vehicles full of heavy scripts sees those scripts miss some ticks. The limits count for one
+account, so several hostile accounts add up.
 
 ## Not implemented yet
 
@@ -206,8 +236,9 @@ played from start to end by scripted players on both servers with the same resul
 
 In a real v1.15.33 client these were looked at: joining, spawning vehicles and taking
 seats, people, AI drivers, land animals, sharks and whales, a rescue mission, a volcano,
-oil rigs, and a new world with all 28 playlists of the game. There has been no long
-session with several players on this version yet.
+oil rigs, a new world with all 28 playlists of the game, and a saved world after a restart:
+people, a driver in the seat, loose things and a rope between two vehicles were where they
+had been. There has been no long session with several players on this version yet.
 
 ## Building
 
@@ -229,7 +260,8 @@ cargo test --workspace
 
 The tests of `sw-server` build Bullet as well and so need the C++ compiler; with
 `SW_PHYSICS=bullet` they run on it, otherwise on rapier. Some tests need the game's
-files: set `SW_GAME_ROM` to the `rom` folder, or they check nothing.
+files: set `SW_GAME_ROM` to the `rom` folder, or they check nothing. The tests that attack
+the server take seconds; `SW_SOAK=1` and more lets them go on for minutes with other numbers.
 
 ## Running
 
@@ -286,7 +318,7 @@ work.
 | `--spawn-at x,y,z` | where players appear |
 | `--rom FOLDER` | the game's data |
 | `--addons` | run the addons of the playlists in the config |
-| `--no-persist` | do not save the world: time, settings, islands, vehicles are kept by default |
+| `--no-persist` | do not save the world and start a new one each time; by default everything is kept |
 | `--no-script-http` | `async.httpGet` of microcontrollers does nothing. As in the original it otherwise reaches any port of the server's own machine (`127.0.0.1`, GET only), whoever built the vehicle |
 | `--logic-threads N` | threads for vehicle logic (1 by default) |
 | `--physics-threads N` | threads for physics |
@@ -300,7 +332,7 @@ Improvements the original does not have:
 | `--fast-contacts 0.25` | fast missiles hit each other instead of passing through |
 | `--live-video` | every moving vehicle is sent to everyone every 5 ticks, whatever the distance |
 | `--scripts-near 100` | only players within 100 m receive a vehicle's Lua |
-| `--lua-guard` | 50 ms per call of a microcontroller script, and 8 ms a tick on average for all scripts of one vehicle; over it they take turns |
+| `--lua-guard` | limits the time of microcontroller scripts, see [Limits](#limits); past it they take turns |
 
 ## Code layout
 

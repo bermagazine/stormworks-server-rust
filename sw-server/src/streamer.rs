@@ -756,6 +756,56 @@ pub struct Saved {
     /// Each piece's rigid body (`physics`: place, turn, speed, spin), as
     /// read back.
     pub pieces: Vec<Piece>,
+    pub parts: Parts,
+}
+
+impl Saved {
+    /// What a file has of this: written and read back. Of a file already,
+    /// it is the same again.
+    pub fn written(&self) -> Saved {
+        Saved {
+            transform: sw_proto::Transform { pos: self.transform.pos.map(through_text), rot: self.transform.rot.map(through_text32) },
+            pieces: self.pieces.iter().map(Piece::written).collect(),
+            parts: Parts {
+                bodies: self.parts.bodies.iter().map(|(kind, index, body)| (*kind, *index, body.written())).collect(),
+                ropes: self.parts.ropes.iter().map(|(index, nodes)| (*index, nodes.iter().map(|(at, v)| (at.map(through_text), v.map(through_text32))).collect())).collect(),
+            },
+        }
+    }
+}
+
+/// What the state file has of the physics of a vehicle's parts: the rigid
+/// body of each that writes one (`sub_14019E9A0`: "body" of the wheels, the
+/// skis and the bogies, "door_physics"), by its place in the list of its
+/// kind, and the nodes of each winch's rope (`sub_14019DBA0`, "rope"): where
+/// they are and how fast they go. A rotor's blades and a pressure plate
+/// write nothing.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Parts {
+    pub bodies: Vec<(PartKind, u32, Piece)>,
+    pub ropes: Vec<(u32, Vec<RopeNode>)>,
+}
+
+pub type RopeNode = ([f64; 3], [f32; 3]);
+
+/// A kind of part with a rigid body of its own in the state file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    /// Class 4, a wheel on a hinge.
+    Disc,
+    /// Class 41, a ray-cast wheel's ball.
+    Ball,
+    /// Classes 13, 29, 50 and 51.
+    Door,
+    /// Class 40.
+    Ski,
+    /// Class 36, a train wheel assembly.
+    Bogie,
+}
+
+impl PartKind {
+    /// In their numbers' order in `world.bin`.
+    pub const ALL: [PartKind; 5] = [PartKind::Disc, PartKind::Ball, PartKind::Door, PartKind::Ski, PartKind::Bogie];
 }
 
 /// A rigid body as the state file has it: position (`f64`), quaternion,
@@ -769,14 +819,50 @@ pub struct Piece {
 }
 
 impl Piece {
-    /// A rigid body as it is now, written and read back.
-    pub fn written(centre: [f64; 3], rotation: [f32; 4], velocity: [f64; 3], spin: [f64; 3]) -> Piece {
+    /// The same, written and read back.
+    fn written(&self) -> Piece {
         Piece {
-            centre: centre.map(through_text),
-            rotation: rotation.map(through_text32),
-            velocity: velocity.map(|v| through_text32(v as f32)),
-            spin: spin.map(|v| through_text32(v as f32)),
+            centre: self.centre.map(through_text),
+            rotation: self.rotation.map(through_text32),
+            velocity: self.velocity.map(through_text32),
+            spin: self.spin.map(through_text32),
         }
+    }
+
+    /// The same moved as the vehicle was between `from` and `to` while it
+    /// was let go; its speeds stay.
+    pub fn moved(&self, from: &sw_proto::Transform, to: &sw_proto::Transform) -> Piece {
+        let turn = turn_between(from, to);
+        Piece { centre: moved(self.centre, turn, from, to), rotation: crate::vehicle::multiply(turn, self.rotation), ..*self }
+    }
+}
+
+fn turn_between(from: &sw_proto::Transform, to: &sw_proto::Transform) -> [f32; 4] {
+    let [x, y, z, w] = from.rot;
+    crate::vehicle::multiply(to.rot, [-x, -y, -z, w])
+}
+
+fn moved(at: [f64; 3], turn: [f32; 4], from: &sw_proto::Transform, to: &sw_proto::Transform) -> [f64; 3] {
+    let w = crate::vehicle::rotate(turn, [0, 1, 2].map(|k| at[k] - from.pos[k]));
+    [0, 1, 2].map(|k| to.pos[k] + w[k])
+}
+
+impl Saved {
+    /// The same moved to where the vehicle is now (`sub_140538AF0`: each
+    /// body, and by vt+808 each component's own, times the record's
+    /// transform and the inverse of the one read). As it is when the
+    /// vehicle was not moved.
+    pub fn put_at(self, now: &sw_proto::Transform) -> Saved {
+        let was = self.transform;
+        if was == *now {
+            return self;
+        }
+        let turn = turn_between(&was, now);
+        let mut to = self;
+        to.pieces.iter_mut().chain(to.parts.bodies.iter_mut().map(|(_, _, body)| body)).for_each(|p| *p = p.moved(&was, now));
+        to.parts.ropes.iter_mut().flat_map(|(_, nodes)| nodes).for_each(|(at, _)| *at = moved(*at, turn, &was, now));
+        to.transform = *now;
+        to
     }
 }
 
@@ -816,6 +902,13 @@ pub struct Kept {
     /// `sub_1405A7030`: its state file is deleted when it is let go, and the
     /// original reads the vehicle's file again).
     pub fresh: bool,
+    /// In whose turn that is done ([`crate::vehicle::Vehicle::payer`]), and
+    /// whether it is being read: it is not loaded before.
+    pub fresh_for: u64,
+    pub making: bool,
+    /// It was read since its batch began to be loaded: whoever has it read
+    /// again and again does not hold up the others of the batch.
+    pub was_made: bool,
 }
 
 #[cfg(test)]
@@ -1013,7 +1106,7 @@ mod tests {
     fn the_state_file_keeps_six_decimals() {
         assert_eq!(through_text(-57.2595714), -57.259571);
         assert_eq!(through_text(0.0000004), 0.0);
-        let p = Piece::written([1.23456789, 0.0, -2.0], [0.9135461, 0.0, 0.0, -0.4067366], [0.1234567, 0.0, 0.0], [0.0; 3]);
+        let p = Piece { centre: [1.23456789, 0.0, -2.0], rotation: [0.9135461, 0.0, 0.0, -0.4067366], velocity: [0.1234567, 0.0, 0.0], spin: [0.0; 3] }.written();
         assert_eq!(p.centre, [1.234568, 0.0, -2.0]);
         assert_eq!(p.rotation, [0.913546, 0.0, 0.0, -0.406737]);
         assert_eq!(p.velocity, [0.123457, 0.0, 0.0]);
@@ -1132,5 +1225,21 @@ mod tests {
         let containers = active(&records);
         let plan = pass(&[player(1, [0.0; 3])], &mut records, &containers);
         assert_eq!(plan, Plan::default());
+    }
+}
+
+#[cfg(test)]
+impl Streamer {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Streamer.loading", self.loading.len()),
+            ("Streamer.away", self.away.len()),
+            ("Streamer.discarded", self.discarded.len()),
+            ("Streamer.despawned", self.despawned.len()),
+            ("Streamer.object_d2", self.object_d2.len()),
+            ("Streamer.to_sit", self.to_sit.len()),
+            ("Streamer.finds", self.finds.len()),
+        ]
     }
 }

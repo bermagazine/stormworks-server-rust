@@ -1062,8 +1062,7 @@ fn facing(orientation: u32) -> [i32; 3] {
 
 /// A direction of a component's definition in the body's grid.
 fn turned(component: &ComponentPlan, direction: [i32; 3]) -> [i32; 3] {
-    let (to, from) = (component.place(direction), component.position);
-    [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    component.turn(direction)
 }
 
 fn step(from: [i32; 3], by: [i32; 3]) -> [i32; 3] {
@@ -1071,7 +1070,7 @@ fn step(from: [i32; 3], by: [i32; 3]) -> [i32; 3] {
 }
 
 fn against(direction: [i32; 3]) -> [i32; 3] {
-    direction.map(|v| -v)
+    direction.map(i32::wrapping_neg)
 }
 
 /// One body of the vehicle being laid out.
@@ -1649,6 +1648,32 @@ struct Coupled {
     coal: usize,
     pistons: usize,
     rockets: Vec<u32>,
+}
+
+/// The numbers of a state at a place in it; 0 past its end.
+pub(crate) fn u32_at(state: &[u8], at: usize) -> u32 {
+    state.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+pub(crate) fn i32_at(state: &[u8], at: usize) -> i32 {
+    u32_at(state, at) as i32
+}
+
+pub(crate) fn f32_at(state: &[u8], at: usize) -> f32 {
+    f32::from_bits(u32_at(state, at))
+}
+
+pub(crate) fn f64_at(state: &[u8], at: usize) -> f64 {
+    f64::from_bits(u64::from(u32_at(state, at)) | u64::from(u32_at(state, at + 4)) << 32)
+}
+
+/// A composite's value: its on/off channels, then its numbers.
+pub(crate) fn composite_at(state: &[u8], at: usize) -> crate::chip::Composite {
+    let mut value = crate::chip::Composite { bools: u32_at(state, at), ..Default::default() };
+    for (channel, number) in value.numbers.iter_mut().enumerate() {
+        *number = f32_at(state, at + 4 + 4 * channel);
+    }
+    value
 }
 
 #[cfg(test)]

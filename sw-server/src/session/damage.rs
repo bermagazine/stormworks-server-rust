@@ -119,6 +119,9 @@ impl Sessions {
     /// on its own.
     pub(super) fn damage_raycast(&mut self, body: &[u8]) {
         let Some(ray) = DamageRaycast::read(body) else { return };
+        if !(crate::physics::placeable(ray.from) && crate::physics::placeable(ray.to) && ray.amount.is_finite()) {
+            return;
+        }
         self.damage_along(ray.from, ray.to, ray.amount);
     }
 

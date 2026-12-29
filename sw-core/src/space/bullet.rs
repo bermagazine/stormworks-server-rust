@@ -483,6 +483,18 @@ impl Space {
         }
     }
 
+    pub(super) fn bullet_rope_motion(&self, id: u32) -> Vec<[f64; 6]> {
+        let Some(side) = self.bullet.as_deref() else { return Vec::new() };
+        side.ropes.get(&id).map_or_else(Vec::new, |&rope| side.world.rope_motion(rope))
+    }
+
+    pub(super) fn bullet_place_rope(&mut self, id: u32, nodes: &[[f64; 6]]) {
+        let Some(side) = self.bullet.as_deref_mut() else { return };
+        if let Some(&rope) = side.ropes.get(&id) {
+            nodes.iter().enumerate().for_each(|(node, motion)| side.world.place_rope_node(rope, node as u32, *motion));
+        }
+    }
+
     pub(super) fn bullet_rope_length(&mut self, id: u32, length: f64) {
         let Some(side) = self.side() else { return };
         if let Some(&rope) = side.ropes.get(&id) {
@@ -521,6 +533,12 @@ impl Space {
         }
     }
 
+    pub(super) fn bullet_forget_pairs(&mut self, bodies: &[BodyId]) {
+        let Some(side) = self.side() else { return };
+        let bodies: Vec<_> = bodies.iter().filter_map(|b| side.bodies.get(&b.0).copied()).collect();
+        side.world.forget_pairs(&bodies);
+    }
+
     pub(super) fn bullet_remove(&mut self, handle: RigidBodyHandle) {
         let Some(side) = self.side() else { return };
         side.parts.remove(&handle);
@@ -533,8 +551,10 @@ impl Space {
         }
         if let Some(body) = side.bodies.remove(&handle) {
             let gone = side.world.remove_body(body);
-            side.joints.retain(|_, j| !gone.contains(&j.joint));
-            side.seats.retain(|_, j| !gone.contains(j));
+            if !gone.is_empty() {
+                side.joints.retain(|_, j| !gone.contains(&j.joint));
+                side.seats.retain(|_, j| !gone.contains(j));
+            }
             side.limbs.remove(&handle);
         }
     }
@@ -1189,6 +1209,17 @@ impl Space {
 
     pub(super) fn bullet_tree_bodies(&self) -> usize {
         self.bullet.as_deref().map_or(0, |side| side.world.tree_bodies())
+    }
+
+    pub(super) fn bullet_owner(&mut self, body: BodyId, owner: u32) {
+        let Some(side) = self.bullet.as_deref_mut() else { return };
+        if let Some(&body) = side.bodies.get(&body.0) {
+            side.world.set_owner(body, owner);
+        }
+    }
+
+    pub(super) fn bullet_owned_by(&self, body: BodyId) -> u32 {
+        self.bullet.as_deref().and_then(|side| Some(side.world.owner(*side.bodies.get(&body.0)?))).unwrap_or(0)
     }
 
     pub(super) fn bullet_wide_bounds(&self, body: BodyId) -> Option<([f64; 3], [f64; 3])> {

@@ -13,28 +13,33 @@
 //! * There are few threads (two), each with its own copy of the game's
 //!   component definitions ([`Catalog`], which caches what it has read):
 //!   nothing slows the tick.
+//! * A player's requests are read one after the other and come back in the
+//!   order they were made. Those of several take turns, one of each, and
+//!   are given back as they are done: whoever asks for much, or for what
+//!   takes long, has one thread at most and nobody else waits for more than
+//!   what is being read.
 //! * The mods' parts that come with vehicles are shared
-//!   ([`sw_core::brought`]): they are read here, and put in in the order of
-//!   the requests ([`Turns`]), whichever thread each is on.
-//! * A player's requests all go to the same thread and come back in the
-//!   order they were made.
+//!   ([`sw_core::brought`]): they are read here, and put in in the order in
+//!   which the requests are begun ([`Turns`]), whichever thread each is on.
 //! * A player who leaves has what he asked for and was not begun dropped
 //!   ([`Preparer::cancel`]); what was begun is finished and thrown away.
+//! * What a vehicle does is also made of its document again here, for one
+//!   that is to be as it was spawned ([`AsBuilt`]): a spawn's vehicles
+//!   together, in their turn among what the player who wants it asked for.
 //! * When the preparer goes, its threads are told to stop and waited for:
 //!   none is left behind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sw_core::hash::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use sw_core::definition::Catalog;
 
 use crate::session::PeerId;
-use crate::vehicle::{Definition, Stages};
+use crate::vehicle::{AsBuilt, Definition, Made, Stages, NOBODYS};
 
 /// The most a game client sends of a vehicle from a workbench, unpacked.
 pub const CLIENT_VEHICLE_LIMIT: usize = 15 << 20;
@@ -106,8 +111,12 @@ pub fn prepare_safely(packed: &[u8], came: &Came, mut catalog: Option<&mut Catal
     passed();
     if let Some(catalog) = catalog.as_deref_mut() {
         catalog.see(came.order);
+        catalog.read_for(came.by);
     }
     let read = sw_core::caught::catch(|| prepare(packed, catalog.as_deref_mut(), stages));
+    if let Some(catalog) = catalog.as_deref_mut() {
+        catalog.read_for(0);
+    }
     let mut read = read.unwrap_or_else(|_| Err("the server failed reading it".to_owned()));
     match &mut read {
         Ok(ready) => {
@@ -154,22 +163,116 @@ impl Turns {
     }
 }
 
-/// A request to prepare, with what the tick wants back with it.
+/// Whose turn a player's requests are read in: one without an account is
+/// known by his peer's number.
+pub fn whose(account: u64, peer: PeerId) -> u64 {
+    if account != 0 { account } else { 1 << 62 | u64::from(peer) }
+}
+
+/// Something to read.
 struct Job<T> {
+    /// Its number among all, from 1, in the order they were asked for.
     order: u64,
     peer: PeerId,
-    packed: Vec<u8>,
-    came: Came,
-    /// The last request before it that came with parts, 0 for none.
-    after: u64,
-    with: T,
     asked: Instant,
+    what: What<T>,
+}
+
+enum What<T> {
+    /// A vehicle from a workbench, whose the mods' parts are that came with
+    /// it, and what the tick wants back with it.
+    Spawn { packed: Vec<u8>, packs: Vec<u8>, by: u64, with: T },
+    Again(Vec<AsBuilt>),
+}
+
+/// What waits for a thread.
+struct Queue<T> {
+    /// What each player asked for, in his order; whose turn is next first.
+    lines: VecDeque<(u64, VecDeque<Job<T>>)>,
+    /// Players, and vehicles that are nobody's any more ([`NOBODYS`]), of
+    /// which there may be many, take turns: whether it is the latter's.
+    nobodys: bool,
+    /// Whose requests the threads are at.
+    busy: Vec<u64>,
+    /// The numbers of the vehicles begun that the world does not have yet,
+    /// the last number given, and that of the last that came with parts of
+    /// mods.
+    out: BTreeSet<u64>,
+    begun: u64,
+    with_parts: u64,
+    stop: bool,
+}
+
+/// What a vehicle begun is: its number among those begun, and that of the
+/// last before it that came with parts, 0 for none.
+struct Begun {
+    order: u64,
+    after: u64,
+}
+
+impl<T> Queue<T> {
+    fn put(&mut self, whose: u64, job: Job<T>) {
+        match self.lines.iter_mut().find(|(of, _)| *of == whose) {
+            Some((_, line)) => line.push_back(job),
+            None => self.lines.push_back((whose, VecDeque::from([job]))),
+        }
+    }
+
+    /// The first of the player whose turn it is, of those no thread is at.
+    fn next(&mut self) -> Option<(u64, Job<T>, Begun)> {
+        let first = |nobodys: bool| self.lines.iter().position(|(whose, _)| (whose & NOBODYS != 0) == nobodys && !self.busy.contains(whose));
+        let at = first(self.nobodys).or_else(|| first(!self.nobodys))?;
+        let (whose, mut line) = self.lines.remove(at)?;
+        self.nobodys = whose & NOBODYS == 0;
+        let job = line.pop_front()?;
+        if !line.is_empty() {
+            self.lines.push_back((whose, line));
+        }
+        self.busy.push(whose);
+        let mut begun = Begun { order: 0, after: 0 };
+        if let What::Spawn { packs, .. } = &job.what {
+            self.begun += 1;
+            begun = Begun { order: self.begun, after: self.with_parts };
+            self.out.insert(self.begun);
+            if !packs.is_empty() {
+                self.with_parts = self.begun;
+            }
+        }
+        Some((whose, job, begun))
+    }
+}
+
+struct Shared<T> {
+    queue: Mutex<Queue<T>>,
+    more: Condvar,
+    turns: Turns,
+}
+
+impl<T> Shared<T> {
+    fn queue(&self) -> MutexGuard<'_, Queue<T>> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for something to do; none when the threads are to stop.
+    fn next(&self) -> Option<(u64, Job<T>, Begun)> {
+        let mut queue = self.queue();
+        loop {
+            if queue.stop {
+                return None;
+            }
+            if let Some(next) = queue.next() {
+                return Some(next);
+            }
+            queue = self.more.wait(queue).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// What a thread made of a request.
 #[derive(Debug)]
 pub struct Done<T> {
-    /// Its number among all requests, from 1, as [`Preparer::send`] gave it.
+    /// Its number among those begun, from 1, for [`sw_core::brought`]; 0 for
+    /// one that was not.
     pub order: u64,
     pub peer: PeerId,
     /// The vehicle as it was sent.
@@ -186,27 +289,28 @@ pub struct Done<T> {
     pub took: Duration,
 }
 
+/// What comes back from the threads: a request's number with it.
+enum Finished<T> {
+    Spawn(u64, Done<T>),
+    /// For each vehicle; none for one whose document does not read.
+    Again(Vec<(u32, Option<Made>)>),
+}
+
 /// Threads that prepare vehicles. See the module's description.
 pub struct Preparer<T> {
-    queues: Vec<Sender<Job<T>>>,
-    done: Receiver<Done<T>>,
+    shared: Arc<Shared<T>>,
+    done: Receiver<Finished<T>>,
     threads: Vec<JoinHandle<()>>,
-    /// For each player who left: the last of his requests not to begin.
-    cancelled: Arc<Mutex<HashMap<PeerId, u64>>>,
-    stop: Arc<AtomicBool>,
-    turns: Arc<Turns>,
     sent: u64,
-    /// The last request that came with parts of mods.
-    with_parts: u64,
     pending: usize,
-    /// What the threads finished ahead of an earlier request, held back
-    /// until that one is done too, and the number of the next to give
-    /// back: the tick takes vehicles in in the order they were asked for,
-    /// whichever thread was quicker (ids and the order of the spawns
-    /// then do not depend on the threads' timing).
-    /// (`None` for a request no thread took.)
-    early: BTreeMap<u64, Option<Done<T>>>,
-    next: u64,
+    /// How many of those each player asked for.
+    of: HashMap<PeerId, usize>,
+    /// What came back and was not asked for yet, the spawns by their
+    /// numbers.
+    spawns: BTreeMap<u64, Done<T>>,
+    made: Vec<(u32, Option<Made>)>,
+    /// How many requests for [`AsBuilt`] are not back.
+    making: usize,
 }
 
 impl<T> std::fmt::Debug for Preparer<T> {
@@ -215,99 +319,120 @@ impl<T> std::fmt::Debug for Preparer<T> {
     }
 }
 
+/// Reads what is asked for until there is no more to come.
+fn work<T>(shared: &Shared<T>, mut catalog: Option<Catalog>, finished: &Sender<Finished<T>>) {
+    // Below the tick, as its helpers are (`sw_core::par`).
+    sw_core::par::lower_priority();
+    while let Some((whose, job, Begun { order, after })) = shared.next() {
+        // This thread reads, and counts in the threads' budget for it
+        // (`sw_core::par`); the tick's never takes helpers.
+        let reading = sw_core::par::reading();
+        let done = match job.what {
+            What::Spawn { packed, packs, by, with } => {
+                let (waited, begun) = (job.asked.elapsed(), Instant::now());
+                let mut stages = Stages::default();
+                let came = Came { packs, by, order };
+                let turn = || shared.turns.wait(after);
+                let passed = || {
+                    if !came.packs.is_empty() {
+                        shared.turns.passed(order);
+                    }
+                };
+                let result = prepare_safely(&packed, &came, catalog.as_mut(), &mut stages, turn, passed);
+                Finished::Spawn(job.order, Done { order, peer: job.peer, packed, with, begun: true, result, stages, waited, took: begun.elapsed() })
+            }
+            What::Again(vehicles) => Finished::Again(AsBuilt::make_all(&vehicles, catalog.as_mut())),
+        };
+        drop(reading);
+        if let Some(catalog) = &mut catalog {
+            catalog.look_away();
+        }
+        let sent = finished.send(done);
+        shared.queue().busy.retain(|one| *one != whose);
+        if sent.is_err() {
+            break;
+        }
+    }
+}
+
 impl<T: Send + 'static> Preparer<T> {
     /// `threads` threads (at least one), each with a copy of `catalog`.
     pub fn new(threads: usize, catalog: Option<&Catalog>) -> std::io::Result<Preparer<T>> {
         let (finished, done) = mpsc::channel();
-        let cancelled = Arc::new(Mutex::new(HashMap::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let turns = Arc::new(Turns::default());
-        let mut queues = Vec::new();
-        let mut handles = Vec::new();
+        let queue = Queue { lines: VecDeque::new(), nobodys: false, busy: Vec::new(), out: BTreeSet::new(), begun: 0, with_parts: 0, stop: false };
+        let shared = Arc::new(Shared { queue: Mutex::new(queue), more: Condvar::new(), turns: Turns::default() });
+        let mut preparer = Preparer { shared, done, threads: Vec::new(), sent: 0, pending: 0, of: HashMap::default(), spawns: BTreeMap::new(), made: Vec::new(), making: 0 };
         for index in 0..threads.max(1) {
-            let (queue, jobs) = mpsc::channel::<Job<T>>();
-            let (finished, cancelled, stop, turns) = (finished.clone(), Arc::clone(&cancelled), Arc::clone(&stop), Arc::clone(&turns));
-            let mut catalog = catalog.cloned();
-            let handle = std::thread::Builder::new().name(format!("spawn-{index}")).spawn(move || {
-                // Below the tick, as its helpers are (`sw_core::par`).
-                sw_core::par::lower_priority();
-                while let Ok(job) = jobs.recv() {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let gone = cancelled.lock().map_or(false, |c| c.get(&job.peer).is_some_and(|last| job.order <= *last));
-                    let waited = job.asked.elapsed();
-                    let mut stages = Stages::default();
-                    let begun = Instant::now();
-                    let turn = || turns.wait(job.after);
-                    let passed = || {
-                        if !job.came.packs.is_empty() {
-                            turns.passed(job.order);
-                        }
-                    };
-                    let result = if gone {
-                        if !job.came.packs.is_empty() {
-                            turn();
-                            passed();
-                        }
-                        Err("the player left before it was read".to_owned())
-                    } else {
-                        // This thread reads, and counts in the threads'
-                        // budget for it (`sw_core::par`); the tick's never
-                        // takes helpers.
-                        let _reading = sw_core::par::reading();
-                        prepare_safely(&job.packed, &job.came, catalog.as_mut(), &mut stages, turn, passed)
-                    };
-                    if let Some(catalog) = &mut catalog {
-                        catalog.look_away();
-                    }
-                    let took = begun.elapsed();
-                    let done = Done { order: job.order, peer: job.peer, packed: job.packed, with: job.with, begun: !gone, result, stages, waited, took };
-                    if finished.send(done).is_err() {
-                        break;
-                    }
-                }
-            })?;
-            queues.push(queue);
-            handles.push(handle);
+            let (shared, finished, catalog) = (preparer.shared.clone(), finished.clone(), catalog.cloned());
+            let thread = std::thread::Builder::new().name(format!("spawn-{index}")).spawn(move || work(&shared, catalog, &finished))?;
+            preparer.threads.push(thread);
         }
-        Ok(Preparer { queues, done, threads: handles, cancelled, stop, turns, sent: 0, with_parts: 0, pending: 0, early: BTreeMap::new(), next: 1 })
+        Ok(preparer)
+    }
+
+    fn put(&mut self, whose: u64, peer: PeerId, what: What<T>) {
+        self.sent += 1;
+        self.shared.queue().put(whose, Job { order: self.sent, peer, asked: Instant::now(), what });
+        self.shared.more.notify_one();
     }
 
     /// Hands a request of the player `by` over, with the mods' parts that
-    /// came with it. Returns its number.
-    pub fn send(&mut self, peer: PeerId, by: u64, packed: Vec<u8>, packs: Vec<u8>, with: T) -> u64 {
-        self.sent += 1;
-        let came = Came { packs, by, order: self.sent };
-        let brings = !came.packs.is_empty();
-        let job = Job { order: self.sent, peer, packed, came, after: self.with_parts, with, asked: Instant::now() };
-        // The same player, the same thread: his requests stay in order.
-        let queue = &self.queues[usize::from(peer) % self.queues.len()];
-        if queue.send(job).is_ok() {
-            self.pending += 1;
-            if brings {
-                self.with_parts = self.sent;
-            }
-        } else {
-            self.early.insert(self.sent, None);
-        }
-        self.sent
+    /// came with it.
+    pub fn send(&mut self, peer: PeerId, by: u64, packed: Vec<u8>, packs: Vec<u8>, with: T) {
+        self.pending += 1;
+        *self.of.entry(peer).or_default() += 1;
+        self.put(whose(by, peer), peer, What::Spawn { packed, packs, by, with });
     }
 
-    /// What was finished since the last call, without waiting, in the
-    /// order it was asked for: a request finished before an earlier one
-    /// waits for it.
+    /// Has these vehicles of one spawn made of their documents again, in
+    /// turn with what `whose` asked for else ([`crate::vehicle::Vehicle::payer`]).
+    pub fn again(&mut self, whose: u64, vehicles: Vec<AsBuilt>) {
+        self.making += 1;
+        self.put(whose, 0, What::Again(vehicles));
+    }
+
+    fn take(&mut self, finished: Finished<T>) {
+        match finished {
+            Finished::Spawn(number, done) => _ = self.spawns.insert(number, done),
+            Finished::Again(made) => {
+                self.making -= 1;
+                self.made.extend(made);
+            }
+        }
+    }
+
+    /// The vehicles read since the last call, without waiting, in the order
+    /// they were asked for. One that is not read yet holds up nobody's but
+    /// its player's.
     pub fn finished(&mut self) -> Vec<Done<T>> {
-        for done in self.done.try_iter() {
-            self.early.insert(done.order, Some(done));
+        while let Ok(finished) = self.done.try_recv() {
+            self.take(finished);
         }
-        let mut out = Vec::new();
-        while let Some(done) = self.early.remove(&self.next) {
-            self.next += 1;
-            out.extend(done);
+        let out: Vec<Done<T>> = std::mem::take(&mut self.spawns).into_values().collect();
+        self.pending -= out.len();
+        for done in &out {
+            if let Some(of) = self.of.get_mut(&done.peer) {
+                *of -= 1;
+                if *of == 0 {
+                    self.of.remove(&done.peer);
+                }
+            }
         }
-        self.pending = self.pending.saturating_sub(out.len());
         out
+    }
+
+    /// What was made for [`Preparer::again`] and came back with
+    /// [`Preparer::finished`].
+    pub fn made(&mut self) -> Vec<(u32, Option<Made>)> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// The world has the vehicle numbered `order` ([`Done::order`]), or never
+    /// will. Up to which number that holds for all.
+    pub fn taken(&mut self, order: u64) -> u64 {
+        let mut queue = self.shared.queue();
+        queue.out.remove(&order);
+        queue.out.first().map_or(queue.begun, |first| first - 1)
     }
 
     /// Requests handed over and not yet taken back with [`Preparer::finished`]
@@ -316,34 +441,53 @@ impl<T: Send + 'static> Preparer<T> {
         self.pending
     }
 
+    /// Those of one player.
+    pub fn pending_of(&self, peer: PeerId) -> usize {
+        self.of.get(&peer).copied().unwrap_or(0)
+    }
+
+    /// How many of [`Preparer::again`] are not back.
+    #[cfg(test)]
+    pub fn making(&self) -> usize {
+        self.making
+    }
+
     /// Waits until the threads have finished everything handed over (for
     /// tests that must not depend on how fast the threads are: the next
     /// [`Preparer::finished`] then gives all of it back).
     #[cfg(test)]
     pub fn wait(&mut self) {
-        let mut have = self.early.values().filter(|d| d.is_some()).count();
-        while have < self.pending {
-            let Ok(done) = self.done.recv() else { break };
-            self.early.insert(done.order, Some(done));
-            have += 1;
+        while self.spawns.len() < self.pending || self.making > 0 {
+            let Ok(finished) = self.done.recv() else { break };
+            self.take(finished);
         }
     }
 
     /// A player has left: what he asked for and is not begun is not done.
     pub fn cancel(&mut self, peer: PeerId) {
-        if let Ok(mut cancelled) = self.cancelled.lock() {
-            cancelled.insert(peer, self.sent);
+        let mut queue = self.shared.queue();
+        for (_, line) in &mut queue.lines {
+            for job in std::mem::take(line) {
+                match job.what {
+                    What::Spawn { packed, with, .. } if job.peer == peer => {
+                        let result = Err("the player left before it was read".to_owned());
+                        let done = Done { order: 0, peer, packed, with, begun: false, result, stages: Stages::default(), waited: job.asked.elapsed(), took: Duration::ZERO };
+                        self.spawns.insert(job.order, done);
+                    }
+                    _ => line.push_back(job),
+                }
+            }
         }
+        queue.lines.retain(|(_, line)| !line.is_empty());
     }
 }
 
 impl<T> Drop for Preparer<T> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.turns.stop();
-        // With their queues gone the threads stop at the next request, or
-        // when the one they are at is done.
-        self.queues.clear();
+        // The threads stop when what they are at is done.
+        self.shared.queue().stop = true;
+        self.shared.turns.stop();
+        self.shared.more.notify_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -377,23 +521,61 @@ mod tests {
         assert_eq!(second.packed, sw_proto::pack::pack(b"whatever"));
     }
 
-    /// A small vehicle asked for after a large one on the other thread is
-    /// done first, and still given back second.
+    /// Whoever asks for what takes long has one thread, and gets his own in
+    /// his order; another's is given back as soon as it is read.
     #[test]
-    fn what_was_asked_first_is_given_back_first() {
-        let mut preparer: Preparer<&'static str> = Preparer::new(2, None).unwrap();
-        // Peer 6 on thread 0 (a whole 15 MB to unpack), peer 3 on thread 1.
-        preparer.send(6, 6, sw_proto::pack::pack(&vec![0; CLIENT_VEHICLE_LIMIT]), Vec::new(), "large");
-        preparer.send(3, 3, Vec::new(), Vec::new(), "small");
-        let mut done = Vec::new();
+    fn nobody_waits_for_all_that_another_asked_for() {
+        let large = sw_proto::pack::pack(&vec![0; CLIENT_VEHICLE_LIMIT]);
+        let mut preparer: Preparer<(u16, usize)> = Preparer::new(2, None).unwrap();
+        for k in 0..12 {
+            preparer.send(6, 6, large.clone(), Vec::new(), (6, k));
+        }
+        for k in 0..3 {
+            // Whichever two would have shared a thread.
+            preparer.send(3 + k, 0, Vec::new(), Vec::new(), (3 + k, 0));
+        }
+        let (mut done, mut small_after) = (Vec::new(), None);
         let until = Instant::now() + Duration::from_secs(60);
-        while done.len() < 2 && Instant::now() < until {
-            done.extend(preparer.finished());
+        while done.len() < 15 && Instant::now() < until {
+            done.extend(preparer.finished().into_iter().map(|d| d.with));
+            if small_after.is_none() && done.iter().filter(|d| d.0 != 6).count() == 3 {
+                small_after = Some(done.len() - 3);
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let order: Vec<&str> = done.iter().map(|d| d.with).collect();
-        assert_eq!(order, ["large", "small"]);
+        assert!(small_after.is_some_and(|large| large < 6), "{small_after:?}");
+        assert!(done.iter().filter(|d| d.0 == 6).map(|d| d.1).eq(0..12), "{done:?}");
         assert_eq!(preparer.pending(), 0);
+    }
+
+    /// However many vehicles that are nobody's are to be read again, a
+    /// player's request waits for one of them.
+    #[test]
+    fn what_is_nobodys_does_not_hold_a_player_up() {
+        let mut queue = Queue { lines: VecDeque::new(), nobodys: false, busy: Vec::new(), out: BTreeSet::new(), begun: 0, with_parts: 0, stop: false };
+        let job = |order| Job { order, peer: 0, asked: Instant::now(), what: What::<()>::Again(Vec::new()) };
+        (0..5).for_each(|k| queue.put(NOBODYS | k, job(k)));
+        (5..8).for_each(|k| queue.put(7, job(k)));
+        let mut begun = Vec::new();
+        while let Some((_, job, _)) = queue.next() {
+            queue.busy.clear();
+            begun.push(job.order);
+        }
+        assert_eq!(begun, [5, 0, 6, 1, 7, 2, 3, 4]);
+    }
+
+    /// The parts of mods that a vehicle asked for stay until the world has
+    /// it, whatever was read and taken in before.
+    #[test]
+    fn what_the_world_has_is_told_without_gaps() {
+        let mut preparer: Preparer<u64> = Preparer::new(1, None).unwrap();
+        for peer in 1..=4 {
+            preparer.send(peer, 0, Vec::new(), Vec::new(), u64::from(peer));
+        }
+        preparer.wait();
+        let done: Vec<(u64, u64)> = preparer.finished().iter().map(|d| (d.with, d.order)).collect();
+        assert_eq!(done, [(1, 1), (2, 2), (3, 3), (4, 4)]);
+        assert_eq!([2, 1, 4, 3].map(|order| preparer.taken(order)), [0, 2, 2, 4]);
     }
 
     #[test]

@@ -87,6 +87,13 @@ pub struct SeatPlace {
     pub voxel: [i32; 3],
 }
 
+impl SeatPlace {
+    /// As an object says that it sits there.
+    pub fn attachment(self) -> sw_proto::object::VehicleAttachment {
+        sw_proto::object::VehicleAttachment { vehicle_id: self.vehicle as i32, body_index: self.body as i32, voxel_position: self.voxel, is_attached: true }
+    }
+}
+
 /// What request 12 `attach_character_to_seat` carries: the character's
 /// object id and the seat. Nothing about the sender: the original seats
 /// whichever character is named, and tests no distance.
@@ -113,6 +120,14 @@ pub struct Sitting {
     /// when the character sat down - so that the seat need not be looked
     /// for each tick.
     pub seat: u32,
+}
+
+impl Sitting {
+    /// The body of the request 12 that seats it there.
+    pub fn request(&self) -> Vec<u8> {
+        let [x, y, z] = self.place.voxel;
+        [self.character as i32, self.place.vehicle as i32, self.place.body as i32, x, y, z].map(i32::to_le_bytes).concat()
+    }
 }
 
 /// What became of an attempt to sit down.

@@ -23,6 +23,7 @@
 //! [`World`] owns everything made in it; [`Body`] and [`Joint`] are plain
 //! handles that stay invalid once what they name is removed.
 
+use std::collections::HashMap;
 use std::ffi::c_int;
 
 mod ffi {
@@ -99,12 +100,18 @@ mod ffi {
         pub fn swb_world_set_oriented_ground(w: *mut SwWorld, on: c_int);
         pub fn swb_world_set_fast_contacts(w: *mut SwWorld, threshold: f64);
         pub fn swb_world_fast_count(w: *const SwWorld) -> i64;
+        pub fn swb_world_fast_pairs(w: *const SwWorld) -> i64;
         #[cfg(test)]
         pub fn swb_world_stock_compound_pairs(w: *mut SwWorld);
         #[cfg(test)]
         pub fn swb_world_stock_mesh_pairs(w: *mut SwWorld);
         #[cfg(test)]
         pub fn swb_world_stock_solver(w: *mut SwWorld);
+        pub fn swb_world_children(w: *mut SwWorld) -> i64;
+        #[cfg(test)]
+        pub fn swb_world_most_children(w: *mut SwWorld, most: c_int);
+        #[cfg(test)]
+        pub fn swb_world_children_looked_for(w: *mut SwWorld) -> i64;
         #[cfg(test)]
         pub fn swb_world_shared_pairs(w: *mut SwWorld) -> c_int;
         pub fn swb_set_stock_mesh(on: c_int);
@@ -140,6 +147,7 @@ mod ffi {
         pub fn swb_body_mesh_made(w: *mut SwWorld, m: *mut SwMesh, frame: *const f64, group: c_int, mask: c_int, friction: f64, user: u64) -> *mut SwBody;
         pub fn swb_body_plane(w: *mut SwWorld, normal: *const f64, constant: f64, friction: f64, user: u64) -> *mut SwBody;
         pub fn swb_body_free(w: *mut SwWorld, b: *mut SwBody);
+        pub fn swb_world_forget_pairs(w: *mut SwWorld, bodies: *const *mut SwBody, count: c_int);
         pub fn swb_body_cylinder_z(w: *mut SwWorld, half: *const f64, mass: f64, pose: *const f64, group: c_int, mask: c_int, friction: f64, user: u64) -> *mut SwBody;
         pub fn swb_body_set_cylinder(w: *mut SwWorld, b: *mut SwBody, half: *const f64, mass: f64);
         pub fn swb_body_capsule(w: *mut SwWorld, radius: f64, height: f64, mass: f64, pose: *const f64, group: c_int, mask: c_int, friction: f64, user: u64, no_sleep: c_int) -> *mut SwBody;
@@ -156,6 +164,8 @@ mod ffi {
         pub fn swb_body_set_groups(w: *mut SwWorld, b: *mut SwBody, group: c_int, mask: c_int);
         pub fn swb_body_state(b: *const SwBody, out: *mut f64);
         pub fn swb_body_activation(b: *const SwBody) -> c_int;
+        pub fn swb_body_owner(b: *mut SwBody, owner: c_int);
+        pub fn swb_body_owned_by(b: *const SwBody) -> c_int;
         pub fn swb_body_activate(b: *mut SwBody);
         pub fn swb_body_set_gravity(b: *mut SwBody, g: *const f64);
         pub fn swb_body_set_damping(b: *mut SwBody, linear: f64, angular: f64);
@@ -209,6 +219,8 @@ mod ffi {
         pub fn swb_rope_damping(r: *mut SwRope, damping: f64);
         pub fn swb_rope_nodes(r: *const SwRope, out: *mut f64, capacity: c_int) -> c_int;
         pub fn swb_ropes_set_gravity(w: *mut SwWorld, gy: f64);
+        pub fn swb_rope_motion(r: *const SwRope, out: *mut f64, capacity: c_int) -> c_int;
+        pub fn swb_rope_place(r: *mut SwRope, node: c_int, motion: *const f64);
         pub fn swb_rope_head(r: *const SwRope, out: *mut f64) -> c_int;
         pub fn swb_rope_free(w: *mut SwWorld, r: *mut SwRope);
 
@@ -610,6 +622,8 @@ pub struct World {
     raw: *mut ffi::SwWorld,
     bodies: Vec<*mut ffi::SwBody>,
     joints: Vec<(*mut ffi::SwJoint, Body, Body)>,
+    /// The joints of each body that has any.
+    jointed: HashMap<u32, Vec<u32>>,
     ghosts: Vec<*mut ffi::SwGhost>,
     ropes: Vec<*mut ffi::SwRope>,
     rate: u32,
@@ -671,7 +685,7 @@ impl World {
     /// [`RATES`]; anything else is taken as 180).
     pub fn new(rate: u32) -> World {
         let rate = if RATES.contains(&rate) { rate } else { 180 };
-        World { raw: unsafe { ffi::swb_world_new(rate as c_int) }, bodies: Vec::new(), joints: Vec::new(), ghosts: Vec::new(), ropes: Vec::new(), rate }
+        World { raw: unsafe { ffi::swb_world_new(rate as c_int) }, bodies: Vec::new(), joints: Vec::new(), jointed: HashMap::new(), ghosts: Vec::new(), ropes: Vec::new(), rate }
     }
 
     pub fn rate(&self) -> u32 {
@@ -717,6 +731,19 @@ impl World {
     /// How many times [`World::set_fast_contacts`] held a body back.
     pub fn fast_count(&self) -> u64 {
         unsafe { ffi::swb_world_fast_count(self.raw) as u64 }
+    }
+
+    /// How many pairs of pieces of two compounds were collided in the last
+    /// sub-step. Above 8000 bodies that lie in each other pass through each
+    /// other until they are apart, above twice that any, always those of who
+    /// has the most (`parallel.cpp`, `thin_crowd`).
+    pub fn children_met(&self) -> u64 {
+        unsafe { ffi::swb_world_children(self.raw) as u64 }
+    }
+
+    /// How many pairs of bodies were looked at for it.
+    pub fn fast_pairs(&self) -> u64 {
+        unsafe { ffi::swb_world_fast_pairs(self.raw) as u64 }
     }
 
     /// One tick: 1/60 s in sub-steps of 1/rate. Returns the sub-steps
@@ -798,8 +825,13 @@ impl World {
         if raw.is_null() {
             return None;
         }
+        let joint = self.joints.len() as u32;
         self.joints.push((raw, a, b));
-        Some(Joint(self.joints.len() as u32 - 1))
+        self.jointed.entry(a.0).or_default().push(joint);
+        if a != b {
+            self.jointed.entry(b.0).or_default().push(joint);
+        }
+        Some(Joint(joint))
     }
 
     /// A rigid body of a compound. Mass 0 makes it static. `inertia` is the
@@ -976,14 +1008,20 @@ impl World {
     /// Takes a body out, with every constraint on it; returns those.
     pub fn remove_body(&mut self, body: Body) -> Vec<Joint> {
         let Some(raw) = self.body(body) else { return Vec::new() };
-        let attached: Vec<Joint> =
-            self.joints.iter().enumerate().filter(|(_, (j, a, b))| !j.is_null() && (*a == body || *b == body)).map(|(i, _)| Joint(i as u32)).collect();
+        let attached: Vec<Joint> = self.jointed.get(&body.0).map_or_else(Vec::new, |own| own.iter().map(|j| Joint(*j)).collect());
         for joint in &attached {
             self.remove_joint(*joint);
         }
         unsafe { ffi::swb_body_free(self.raw, raw) };
         self.bodies[body.0 as usize] = std::ptr::null_mut();
         attached
+    }
+
+    /// Before many bodies are removed: what each of them does goes through
+    /// all the pairs there are, and has none of its own left to look for.
+    pub fn forget_pairs(&mut self, bodies: &[Body]) {
+        let raw: Vec<*mut ffi::SwBody> = bodies.iter().filter_map(|body| self.body(*body)).collect();
+        unsafe { ffi::swb_world_forget_pairs(self.raw, raw.as_ptr(), raw.len() as c_int) }
     }
 
     pub fn contains(&self, body: Body) -> bool {
@@ -1023,6 +1061,20 @@ impl World {
         if let Some(raw) = self.body(body) {
             unsafe { ffi::swb_body_activate(raw) }
         }
+    }
+
+    /// Whose the body is: what there is an end to in a step (crowds,
+    /// [`World::children_met`]; fast contacts) is shared out by owner, one
+    /// who has no more than others last. 0: nobody's, by itself.
+    pub fn set_owner(&mut self, body: Body, owner: u32) {
+        if let Some(raw) = self.body(body) {
+            unsafe { ffi::swb_body_owner(raw, (owner & 0x7FFF_FFFF) as c_int) }
+        }
+    }
+
+    /// The same as it was set, 0 for nobody's.
+    pub fn owner(&self, body: Body) -> u32 {
+        self.body(body).map_or(0, |raw| unsafe { ffi::swb_body_owned_by(raw) }.max(0) as u32)
     }
 
     pub fn set_gravity(&mut self, body: Body, gravity: [f64; 3]) {
@@ -1325,7 +1377,16 @@ impl World {
     pub fn remove_joint(&mut self, joint: Joint) {
         if let Some(raw) = self.joint(joint) {
             unsafe { ffi::swb_joint_free(self.raw, raw) };
-            self.joints[joint.0 as usize].0 = std::ptr::null_mut();
+            let (slot, a, b) = &mut self.joints[joint.0 as usize];
+            *slot = std::ptr::null_mut();
+            for body in [a.0, b.0] {
+                if let Some(own) = self.jointed.get_mut(&body) {
+                    own.retain(|j| *j != joint.0);
+                    if own.is_empty() {
+                        self.jointed.remove(&body);
+                    }
+                }
+            }
         }
     }
 
@@ -1605,6 +1666,22 @@ impl World {
         (unsafe { ffi::swb_rope_anchor_impulse(raw, i as c_int, out.as_mut_ptr()) } != 0).then_some(out)
     }
 
+    /// Where the rope's nodes are and how fast each goes, first to last.
+    pub fn rope_motion(&self, rope: Rope) -> Vec<[f64; 6]> {
+        let Some(raw) = self.rope(rope) else { return Vec::new() };
+        let n = unsafe { ffi::swb_rope_motion(raw, std::ptr::null_mut(), 0) } as usize;
+        let mut out = vec![[0.0f64; 6]; n];
+        unsafe { ffi::swb_rope_motion(raw, out.as_mut_ptr().cast(), n as c_int) };
+        out
+    }
+
+    /// Puts a node of the rope at a place, going as told.
+    pub fn place_rope_node(&mut self, rope: Rope, node: u32, motion: [f64; 6]) {
+        if let Some(raw) = self.rope(rope) {
+            unsafe { ffi::swb_rope_place(raw, node as c_int, motion.as_ptr()) }
+        }
+    }
+
     /// Where the rope's nodes are, from its first to its last.
     /// Every rope's gravity (Bullet's soft bodies share one), downward
     /// negative.
@@ -1693,6 +1770,429 @@ mod tests {
         };
         let (joined, free) = (held(true), held(false));
         assert!(joined == 0 && free > 0, "held back joined {joined}, free {free}");
+    }
+
+    /// `side` by `side` trees 5 m apart, the first at (0, 5, 0), as if of one
+    /// cell.
+    fn grove(world: &mut World, side: usize) {
+        let upright = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        world.set_tree_leans(&[upright; 8]);
+        let trees: Vec<[f64; 4]> = (0..side * side).map(|i| [(i % side) as f64 * 5.0, 5.0, (i / side) as f64 * 5.0, 10.0]).collect();
+        world.add_trees(3, (0, 0), &trees);
+    }
+
+    /// What is no number, or far out of the world, in a client's request, a
+    /// vehicle's document or a script.
+    const WILD: [f64; 9] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e13, -1e14, 3.4e38, -3.4e38, f64::MAX, f64::MIN];
+
+    /// A ray may end or begin anywhere.
+    #[test]
+    fn a_ray_of_wild_numbers_ends() {
+        let mut world = World::new(60);
+        grove(&mut world, 40);
+        world.add_mesh(&FLOOR, None, 0.8, GROUND).unwrap();
+        world.add_compound(one_box([0.5; 3]), 10.0, None, Pose::at([2.5, 5.0, 2.5]), None, 0.8, 7);
+        world.step();
+        let near = [2.0, 5.0, 0.0];
+        for bad in WILD {
+            for which in 1..8 {
+                let far = [0, 1, 2].map(|k| if which >> k & 1 == 1 { bad } else { near[k] });
+                for (from, to) in [(near, far), (far, near), (far, far)] {
+                    world.ray(from, to, &[], 0);
+                    world.wheel_ray(from, to);
+                    world.ray_all(from, to, -1, -1);
+                    world.ray_solid(from, to, -1, -1);
+                }
+                if !bad.is_finite() {
+                    assert!(world.ray(near, far, &[], 0).is_none());
+                }
+            }
+            world.sphere_overlaps([bad, 5.0, 0.0], 1.0, -1, -1);
+            world.sphere_overlaps(near, bad, -1, -1);
+        }
+        // And meets on its way what one of a sound length meets.
+        for far in [60.0, 1e6, 1e13] {
+            let hit = world.ray(near, [far, 5.0, 0.0], &[], 0).unwrap_or_else(|| panic!("nothing on the way to {far}"));
+            assert!((hit.point[0] - 4.5).abs() < 0.02 && tree_of(hit.user) == Some((3, 1)), "{far}: {hit:?}");
+        }
+    }
+
+    /// A body given a place, a speed or a push that is no number keeps what
+    /// it had; so do those it touches and is joined to; and one so fast that
+    /// it is past every tree does not call each of them up.
+    #[test]
+    fn wild_numbers_stay_out_of_the_world() {
+        let mut world = World::new(60);
+        grove(&mut world, 90);
+        let hit = world.add_compound(one_box([0.5; 3]), 10.0, None, Pose::at([2.5, 5.0, 2.5]), None, 0.8, 7);
+        let beside = world.add_compound(one_box([0.5; 3]), 10.0, None, Pose::at([3.4, 5.0, 2.5]), None, 0.8, 8);
+        let held = world.add_compound(one_box([0.5; 3]), 10.0, None, Pose::at([2.5, 6.0, 2.5]), None, 0.8, 9);
+        let hinge = world.add_hinge(hit, held, [Frame::at([0.0, 0.5, 0.0]), Frame::at([0.0, -0.5, 0.0])], true).unwrap();
+        for bad in WILD.into_iter().filter(|v| !v.is_finite()) {
+            for k in 0..3 {
+                let mut v = [0.0; 3];
+                v[k] = bad;
+                world.set_velocity(hit, v, [0.0; 3]);
+                world.set_velocity(hit, [0.0; 3], v);
+                world.apply_impulse(hit, v, [0.0; 3]);
+                world.apply_force(hit, v, v);
+                world.set_pose(hit, Pose::at(v));
+                world.set_pose(hit, Pose { position: [0.0; 3], rotation: [v[0], v[1], v[2], 1.0] });
+                world.set_world_transform(hit, Pose::at(v));
+                world.hinge_motor(hinge, true, bad, 10.0);
+                world.hinge_motor(hinge, true, 1.0, bad);
+                world.step();
+            }
+        }
+        // A place that is no number for a new body.
+        let made = world.add_compound(one_box([0.5; 3]), 10.0, None, Pose { position: [f64::NAN; 3], rotation: [0.0; 4] }, None, 0.8, 10);
+        world.step();
+        // Past what a speed can be.
+        world.set_velocity(hit, [1e200, 0.0, -1e300], [1e160, 0.0, 0.0]);
+        world.step();
+        for body in [hit, beside, held, made] {
+            let state = world.state(body).unwrap();
+            let all = [&state.position[..], &state.rotation, &state.velocity, &state.spin].concat();
+            assert!(all.iter().all(|v| v.is_finite()) && state.position.iter().all(|v| v.abs() < 1000.0), "{state:?}");
+        }
+        let before = world.tree_bodies();
+        let flung = world.add_compound(one_box([0.5; 3]), 10.0, None, Pose::at([222.5, 5.0, 222.5]), None, 0.8, 11);
+        world.set_velocity(flung, [1e7, 0.0, 0.0], [0.0; 3]);
+        world.step();
+        assert!(world.tree_bodies() - before < 2500, "{} of 8100 trees", world.tree_bodies());
+    }
+
+    /// What the fast contacts look at grows with the bodies and not with
+    /// their square, one that is thrown out of the world among them or not,
+    /// and has an end.
+    #[test]
+    fn fast_contacts_look_at_what_is_near() {
+        // Balls 3 m apart that fly apart from each other at 60 m/s and more.
+        let looked = |count: usize, thrown: f64| {
+            let mut world = World::new(60);
+            world.set_fast_contacts(0.25);
+            let side = (count as f64).sqrt().ceil() as usize;
+            for i in 0..count {
+                let ball = world.add_sphere(0.1, 1.0, Pose::at([(i % side) as f64 * 3.0, 100.0, (i / side) as f64 * 3.0]), None, 0.5, 5 + i as u64, false);
+                let v = if i == 0 { thrown } else { 60.0 + (i % 7) as f64 };
+                world.set_velocity(ball, [v, (i % 5) as f64, (i % 3) as f64], [0.0; 3]);
+            }
+            for _ in 0..3 {
+                world.step();
+            }
+            world.fast_pairs()
+        };
+        for thrown in [60.0, 2000.0, 20_000.0, 2e6] {
+            let (few, many) = (looked(200, thrown), looked(800, thrown));
+            assert!(few > 0 && many < few * 6 && many < 800 * 3 * 20, "one at {thrown} m/s: {few} pairs of 200 bodies, {many} of 800");
+        }
+        // All in one place, passing through each other.
+        let mut world = World::new(60);
+        world.set_fast_contacts(0.25);
+        for i in 0..1500 {
+            let ball = world.add_sphere(0.1, 1.0, Pose::at([0.0, 100.0, 0.0]), Some((1, 2)), 0.5, 5 + i, false);
+            world.set_velocity(ball, [100.0 + i as f64, 0.0, 0.0], [0.0; 3]);
+        }
+        world.step();
+        assert!(world.fast_pairs() < 60_000, "{} pairs", world.fast_pairs());
+    }
+
+    /// Bodies whose pairs were forgotten before they were removed leave the
+    /// others as those removed one by one do: of two boxes one on the other
+    /// the lower goes, or the upper.
+    #[test]
+    fn many_bodies_go_at_once_as_one_by_one() {
+        let run = |at_once: bool| {
+            let mut world = World::new(180);
+            world.add_mesh(&FLOOR, None, 0.8, GROUND).unwrap();
+            let bodies: Vec<Body> = (0..200)
+                .map(|i| world.add_compound(one_box([0.2; 3]), 5.0, None, Pose::at([(i / 2 % 10) as f64, 0.2 + (i % 2) as f64 * 0.41, (i / 20) as f64]), None, 0.8, 1 + i as u64))
+                .collect();
+            for _ in 0..30 {
+                world.step();
+            }
+            let (gone, left): (Vec<(usize, Body)>, Vec<(usize, Body)>) = bodies.into_iter().enumerate().partition(|(i, _)| (i / 2 + i) % 2 == 0);
+            let [gone, left] = [gone, left].map(|some| some.into_iter().map(|(_, b)| b).collect::<Vec<Body>>());
+            if at_once {
+                world.forget_pairs(&gone);
+            }
+            gone.iter().for_each(|b| drop(world.remove_body(*b)));
+            for _ in 0..60 {
+                world.step();
+            }
+            assert!(gone.iter().all(|b| !world.contains(*b)));
+            left.iter().map(|b| world.state(*b).unwrap().position).collect::<Vec<_>>()
+        };
+        let (at_once, one_by_one) = (run(true), run(false));
+        assert_eq!(at_once.len(), 100);
+        for (a, b) in at_once.iter().zip(&one_by_one) {
+            assert!(a[1] < 0.25 && (0..3).all(|i| (a[i] - b[i]).abs() < 0.01), "{a:?} {b:?}");
+        }
+    }
+
+    /// Bodies of single blocks, every other cell of a cube, in the same
+    /// place: most of them pass through each other, and nothing else does.
+    #[test]
+    fn a_crowd_in_one_place_is_thinned_out() {
+        let build = |most: Option<c_int>, crowd: usize, threads: usize| {
+            let mut world = World::new(180);
+            world.set_collision_threads(threads);
+            if let Some(most) = most {
+                // SAFETY: the world lives.
+                unsafe { ffi::swb_world_most_children(world.raw, most) };
+            }
+            world.add_mesh(&FLOOR, None, 0.8, GROUND).unwrap();
+            // A table under the crowd, and a box on another one far from it.
+            let table = |world: &mut World, x: f64| {
+                let mut shape = Compound::new();
+                for i in 0..16 {
+                    shape.add_box(Pose::at([(i % 4) as f64 - 1.5, 0.0, (i / 4) as f64 - 1.5]), [0.5, 0.25, 0.5], 0);
+                }
+                world.add_compound(shape, 4000.0, None, Pose::at([x, 0.3, 0.0]), None, 0.8, 2)
+            };
+            table(&mut world, 0.0);
+            table(&mut world, 10.0);
+            let honest = world.add_compound(one_box([0.4; 3]), 50.0, None, Pose::at([10.0, 1.0, 0.0]), None, 0.8, 3);
+            let bodies: Vec<Body> = (0..crowd)
+                .map(|i| {
+                    let mut shape = Compound::new();
+                    for c in (0..216).filter(|c| (c % 6 + c / 6 % 6 + c / 36) % 2 == 0) {
+                        shape.add_box(Pose::at([c % 6, c / 6 % 6, c / 36].map(|k| k as f64 * 0.25 - 0.625)), [0.125; 3], 0);
+                    }
+                    world.add_compound(shape, 100.0, None, Pose::at([0.0, 1.6, 0.0]), None, 0.8, 10 + i as u64)
+                })
+                .collect();
+            (world, honest, bodies)
+        };
+        let (mut free, _, _) = build(Some(c_int::MAX), 10, 1);
+        free.step();
+        assert!(free.children_met() > 20_000, "{}", free.children_met());
+        let run = |threads: usize| {
+            let (mut world, honest, bodies) = build(None, 10, threads);
+            let mut most = 0;
+            for _ in 0..90 {
+                world.step();
+                most = most.max(world.children_met());
+            }
+            assert!((2000..=8000).contains(&most), "{most}");
+            let state = world.state(honest).unwrap();
+            // (Each lies 5 cm in the other, `m_linearSlop`.)
+            assert!((state.position[1] - 0.8).abs() < 0.02, "the box on the other table: {state:?}");
+            // The table or the floor carries each.
+            let states: Vec<State> = bodies.iter().map(|b| world.state(*b).unwrap()).collect();
+            assert!(states.iter().all(|s| s.position[1] > 0.5), "{states:?}");
+            format!("{states:?}")
+        };
+        assert_eq!(run(1), run(4));
+        // Two of them are no crowd.
+        let states = [None, Some(c_int::MAX)].map(|most| {
+            let (mut world, _, bodies) = build(most, 2, 1);
+            for _ in 0..30 {
+                world.step();
+            }
+            format!("{:?}", bodies.iter().map(|b| world.state(*b)).collect::<Vec<_>>())
+        });
+        assert_eq!(states[0], states[1]);
+    }
+
+    /// `n` by `m` blocks of a quarter metre, `layers` high.
+    fn slab(n: usize, m: usize, layers: usize) -> Compound {
+        let mut shape = Compound::new();
+        for i in 0..n * m * layers {
+            let at = [i % n, i / (n * m), i / n % m];
+            let middle = [n, layers, m].map(|k| (k as f64 - 1.0) * 0.125);
+            shape.add_box(Pose::at([0, 1, 2].map(|k| at[k] as f64 * 0.25 - middle[k])), [0.125; 3], 0);
+        }
+        shape
+    }
+
+    /// A bed of 9 by 9 blocks on the ground and a load of 7 by 7 on it: 196
+    /// pairs of blocks. The load, which lies at 0.275 when it is carried.
+    fn load_on_a_bed(world: &mut World, x: f64, z: f64, owner: u32) -> Body {
+        let bed = world.add_compound(slab(9, 9, 1), 800.0, None, Pose::at([x, 0.13, z]), None, 0.8, 2);
+        let load = world.add_compound(slab(7, 7, 1), 500.0, None, Pose::at([x, 0.39, z]), None, 0.8, 3);
+        for body in [bed, load] {
+            world.set_owner(body, owner);
+        }
+        load
+    }
+
+    fn wide_floor(world: &mut World) {
+        world.add_mesh(&FLOOR.map(|c| c.map(|v| v * 500.0)), None, 0.8, GROUND).unwrap();
+    }
+
+    /// Many builds, each with something on it, are no crowd, all of one
+    /// player or not.
+    #[test]
+    fn many_loads_far_from_each_other_all_stay() {
+        for owners in [1, 2, 61] {
+            let mut world = World::new(180);
+            wide_floor(&mut world);
+            let loads: Vec<Body> = (0..60).map(|i| load_on_a_bed(&mut world, (i % 10) as f64 * 50.0, (i / 10) as f64 * 50.0, i % owners + u32::from(owners < 3))).collect();
+            let mut most = 0;
+            for _ in 0..60 {
+                world.step();
+                most = most.max(world.children_met());
+            }
+            assert!(most > 8000, "{most}");
+            let low = loads.iter().filter(|b| world.state(**b).unwrap().position[1] < 0.2).count();
+            assert_eq!(low, 0, "of 60 loads, {owners} owners");
+        }
+    }
+
+    /// A pile of bodies with far more to collide than there is time for is
+    /// thinned out, and nothing else: not a load at the pile's foot, nor any
+    /// far from it.
+    #[test]
+    fn a_pile_is_thinned_out_and_not_what_stands_elsewhere() {
+        for owned in [false, true] {
+            let mut world = World::new(180);
+            wide_floor(&mut world);
+            let mut loads: Vec<Body> = (0..5).map(|i| load_on_a_bed(&mut world, 5000.0 + i as f64 * 50.0, 0.0, if owned { 2 + i } else { 0 })).collect();
+            if owned {
+                loads.push(load_on_a_bed(&mut world, -1.2, 0.0, 7));
+            }
+            for i in 0..512 {
+                let at = [i % 8, i / 64, i / 8 % 8].map(|k| k as f64 * 0.75);
+                let body = world.add_compound(slab(3, 3, 3), 50.0, None, Pose::at([at[0] + 0.4, at[1] + 0.4, at[2] - 2.6]), None, 0.8, 100 + i as u64);
+                world.set_owner(body, u32::from(owned));
+            }
+            for _ in 0..60 {
+                world.step();
+                assert!(world.children_met() <= 16_000, "{}", world.children_met());
+            }
+            for (i, load) in loads.iter().enumerate() {
+                let y = world.state(*load).unwrap().position[1];
+                assert!(y > 0.2, "load {i} fell to {y}, {owned}");
+            }
+        }
+    }
+
+    /// What another puts at the edge of a deck does not make the deck's own
+    /// loads fall through it, nor a third one's that stand there: the bodies
+    /// that are too many do.
+    #[test]
+    fn what_stands_on_a_deck_does_not_pay_for_what_another_puts_there() {
+        for (rows, wide) in [(200, 2), (20, 14)] {
+            let mut world = World::new(180);
+            wide_floor(&mut world);
+            let deck = world.add_compound(slab(40, 40, 1), 5000.0, None, Pose::at([0.0, 0.13, 0.0]), None, 0.8, 2);
+            world.set_owner(deck, 1);
+            let loads: Vec<Body> = [[0.0, 0.0], [-3.0, -3.0], [-3.0, 3.0], [2.0, -3.0], [2.0, 3.0]]
+                .iter()
+                .enumerate()
+                .map(|(i, [x, z])| {
+                    let load = world.add_compound(slab(7, 7, 1), 500.0, None, Pose::at([*x, 0.39, *z]), None, 0.8, 3 + i as u64);
+                    world.set_owner(load, [1, 1, 1, 3, 3][i]);
+                    load
+                })
+                .collect();
+            for i in 0..rows {
+                let row = world.add_compound(slab(wide, 40, 1), 50.0, None, Pose::at([5.0, 0.39, 0.0]), None, 0.8, 100 + i as u64);
+                world.set_owner(row, 2);
+            }
+            let mut most = 0;
+            for _ in 0..40 {
+                world.step();
+                most = most.max(world.children_met());
+            }
+            assert!(most > 8000 && most <= 16_000, "{most}");
+            let low = loads.iter().map(|load| world.state(*load).unwrap().position[1]).filter(|y| *y < 0.2).count();
+            assert_eq!(low, 0, "of 5 loads, {rows} rows of {wide}, at most {most}");
+        }
+    }
+
+    /// Nor does finding out how thick a crowd is take long: hundreds of bodies
+    /// that have just been put in one place are tens of thousands of new pairs
+    /// of bodies, with millions of pairs of blocks.
+    #[test]
+    fn looking_for_a_crowd_has_an_end() {
+        let mut world = World::new(180);
+        wide_floor(&mut world);
+        for i in 0..400 {
+            world.add_compound(slab(3, 3, 3), 50.0, None, Pose::at([(i % 7) as f64 * 0.01, 2.0 + (i / 7) as f64 * 0.001, 0.0]), None, 0.8, 100 + i as u64);
+        }
+        let load = load_on_a_bed(&mut world, 100.0, 0.0, 0);
+        world.step();
+        // SAFETY: the world lives.
+        let looked_for = unsafe { ffi::swb_world_children_looked_for(world.raw) };
+        assert!((100_000..1_000_000).contains(&looked_for), "{looked_for}");
+        for _ in 0..30 {
+            world.step();
+        }
+        assert!(world.state(load).unwrap().position[1] > 0.2);
+    }
+
+    /// One heap of bodies flying through each other does not use up what is
+    /// looked at of fast ones: two of others that meet are held back.
+    #[test]
+    fn a_heap_of_fast_bodies_leaves_the_others_theirs() {
+        for heap in [0, 1500] {
+            let mut world = World::new(60);
+            world.set_fast_contacts(0.25);
+            for i in 0..heap {
+                let ball = world.add_sphere(0.1, 1.0, Pose::at([0.0, 100.0, 0.0]), Some((1, 2)), 0.5, 5 + i, false);
+                world.set_velocity(ball, [100.0 + i as f64 * 0.1, 0.0, 0.0], [0.0; 3]);
+                world.set_owner(ball, 1);
+            }
+            let two = [-1.0, 1.0].map(|side| {
+                let body = world.add_compound(one_box([0.25; 3]), 100.0, None, Pose::at([1000.0 + side, 100.0, 0.0]), None, 0.5, 4);
+                world.set_velocity(body, [-side * 70.0, 0.0, 0.0], [0.0; 3]);
+                body
+            });
+            world.step();
+            let [a, b] = two.map(|body| world.state(body).unwrap().position[0]);
+            assert!(world.fast_count() == 2 && a < b, "with a heap of {heap}: {a} {b}, {} held back", world.fast_count());
+        }
+    }
+
+    /// Boxes thrown at each other from all sides are held back at the same
+    /// places as when every pair of them was looked at.
+    #[test]
+    fn fast_contacts_hold_back_the_same_bodies() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |low: f64, high: f64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            low + (high - low) * (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut held, mut sum) = (0, 0u64);
+        for _ in 0..40 {
+            let mut world = World::new(60);
+            world.set_fast_contacts(0.25);
+            let bodies: Vec<Body> = (0..24)
+                .map(|i| {
+                    let at = [next(-8.0, 8.0), next(92.0, 108.0), next(-8.0, 8.0)];
+                    let half = [next(0.1, 0.6), next(0.1, 0.6), next(0.1, 2.0)];
+                    let mut shape = Compound::new();
+                    shape.add_box(Pose::IDENTITY, half, 0);
+                    if i % 3 == 0 {
+                        shape.add_box(Pose::at([0.0, half[1], 0.0]), [0.2; 3], 0);
+                    }
+                    let body = world.add_compound(shape, 100.0, None, Pose::at(at), None, 0.8, 5 + i);
+                    let speed = if i % 4 == 0 { 0.0 } else { next(1.0, 40.0) };
+                    let v = [0, 1, 2].map(|k| -(at[k] - if k == 1 { 100.0 } else { 0.0 }) * speed);
+                    world.set_velocity(body, v, [next(-5.0, 5.0), 0.0, 0.0]);
+                    body
+                })
+                .collect();
+            for k in 0..4 {
+                world.add_fixed(bodies[k], bodies[k + 8], [Frame::at([0.0; 3]), Frame::at([1.0, 0.0, 0.0])]).unwrap();
+            }
+            for _ in 0..4 {
+                world.step();
+            }
+            held += world.fast_count();
+            for body in bodies {
+                let state = world.state(body).unwrap();
+                for v in [&state.position[..], &state.rotation, &state.velocity, &state.spin].concat() {
+                    sum = (sum ^ v.to_bits()).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23);
+                }
+            }
+        }
+        eprintln!("held back {held}, the places {sum:#x}");
+        assert!(held > 100, "{held}");
     }
 
     /// `sub_1400F4BF0`'s rays filter back faces (`m_flags` 1): the floor,

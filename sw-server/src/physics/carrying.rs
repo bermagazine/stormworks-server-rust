@@ -323,7 +323,7 @@ impl Physics {
         if !vehicles.iter().any(|v| v.id == h.vehicle) {
             return false;
         }
-        let Some(at) = self.bodies.iter().position(|b| b.vehicle == h.vehicle) else { return false };
+        let Some(at) = self.places.of(h.vehicle) else { return false };
         let b = &self.bodies[at];
         let Some(piece) = b.piece_of.get(h.body as usize).and_then(|p| b.pieces.get(*p)) else { return false };
         let (id, com, mass, fixed) = (piece.id, piece.centre, piece.mass as f32, piece.fixed);
@@ -375,5 +375,17 @@ mod tests {
         physics.set_throwing(7, false);
         physics.hands_tick(&[]);
         assert_eq!(physics.carrying.list[0].charge, 0);
+    }
+}
+
+#[cfg(test)]
+impl Carrying {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Carrying.list", self.list.len()),
+            ("Carrying.held", self.held.len()),
+            ("Carrying.thrown", self.thrown.len()),
+        ]
     }
 }

@@ -733,6 +733,13 @@ impl RailWheels {
         }
         state[ROTATION_SPEED_AT..ROTATION_SPEED_AT + 4].copy_from_slice(&w.state.rps.to_le_bytes());
     }
+
+    /// The other way about.
+    pub fn read_state(&mut self, index: u32, state: &[u8], net: &mut Net) {
+        let Some(w) = self.wheels.get_mut(index as usize).filter(|_| state.len() == STATE_LEN) else { return };
+        crate::drive::train::read_slot(state, TORQUE_AT, net.slots.get_mut(w.slot as usize));
+        w.state.rps = crate::state::f32_at(state, ROTATION_SPEED_AT);
+    }
 }
 
 /// Where class 36 has its torque slot and `rotation_speed`, and how long

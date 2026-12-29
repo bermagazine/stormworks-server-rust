@@ -239,6 +239,17 @@ void luaV_finishset (lua_State *L, const TValue *t, TValue *key,
 
 
 /*
+** stormworks-rs: an instruction that goes through a long string looks at
+** the script's time first (lstrlib.c), or a hundred of them would take
+** seconds before the count hook does.
+*/
+#include "swwatch.h"
+#define sw_long(L,n)	{ if ((n) >= 0x4000 && sw_lua_steps) sw_lua_steps(L); }
+#define sw_longstr(L,o) \
+	{ if (ttislngstring(o)) sw_long(L, tsvalue(o)->u.lnglen); }
+
+
+/*
 ** Compare two strings 'ls' x 'rs', returning an integer smaller-equal-
 ** -larger than zero if 'ls' is smaller-equal-larger than 'rs'.
 ** The code is a little tricky because it allows '\0' in the strings
@@ -365,8 +376,10 @@ int luaV_lessthan (lua_State *L, const TValue *l, const TValue *r) {
   int res;
   if (ttisnumber(l) && ttisnumber(r))  /* both operands are numbers? */
     return LTnum(l, r);
-  else if (ttisstring(l) && ttisstring(r))  /* both are strings? */
+  else if (ttisstring(l) && ttisstring(r)) {  /* both are strings? */
+    sw_longstr(L, l);
     return l_strcmp(tsvalue(l), tsvalue(r)) < 0;
+  }
   else if ((res = luaT_callorderTM(L, l, r, TM_LT)) < 0)  /* no metamethod? */
     luaG_ordererror(L, l, r);  /* error */
   return res;
@@ -385,8 +398,10 @@ int luaV_lessequal (lua_State *L, const TValue *l, const TValue *r) {
   int res;
   if (ttisnumber(l) && ttisnumber(r))  /* both operands are numbers? */
     return LEnum(l, r);
-  else if (ttisstring(l) && ttisstring(r))  /* both are strings? */
+  else if (ttisstring(l) && ttisstring(r)) {  /* both are strings? */
+    sw_longstr(L, l);
     return l_strcmp(tsvalue(l), tsvalue(r)) <= 0;
+  }
   else if ((res = luaT_callorderTM(L, l, r, TM_LE)) >= 0)  /* try 'le' */
     return res;
   else {  /* try 'lt': */
@@ -423,7 +438,9 @@ int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
     case LUA_TLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
     case LUA_TLCF: return fvalue(t1) == fvalue(t2);
     case LUA_TSHRSTR: return eqshrstr(tsvalue(t1), tsvalue(t2));
-    case LUA_TLNGSTR: return luaS_eqlngstr(tsvalue(t1), tsvalue(t2));
+    case LUA_TLNGSTR:
+      if (L != NULL) sw_longstr(L, t1);
+      return luaS_eqlngstr(tsvalue(t1), tsvalue(t2));
     case LUA_TUSERDATA: {
       if (uvalue(t1) == uvalue(t2)) return 1;
       else if (L == NULL) return 0;
@@ -723,6 +740,20 @@ void luaV_finishOp (lua_State *L) {
 /*
 ** some macros for common tasks in 'luaV_execute'
 */
+
+/* stormworks-rs: a long text taken as a number (see 'sw_long') */
+static void sw_text (lua_State *L, const TValue *o) {
+  sw_long(L, tsvalue(o)->u.lnglen);
+}
+#define sw_number(o)	cast_void(ttislngstring(o) && (sw_text(L, o), 0))
+#undef tonumber
+#define tonumber(o,n) \
+	(ttisfloat(o) ? (*(n) = fltvalue(o), 1) \
+	              : (sw_number(o), luaV_tonumber_(o,n)))
+#undef tointeger
+#define tointeger(o,i) \
+	(ttisinteger(o) ? (*(i) = ivalue(o), 1) \
+	                : (sw_number(o), luaV_tointeger(o,i,LUA_FLOORN2I)))
 
 
 #define RA(i)	(base+GETARG_A(i))
@@ -1075,6 +1106,7 @@ void luaV_execute (lua_State *L) {
         setobjs2s(L, ra, rb);
         checkGC(L, (ra >= rb ? ra + 1 : rb));
         L->top = ci->top;  /* restore top */
+        sw_longstr(L, base + GETARG_A(i));
         vmbreak;
       }
       vmcase(OP_JMP) {
@@ -1217,6 +1249,7 @@ void luaV_execute (lua_State *L) {
         TValue *pstep = ra + 2;
         lua_Integer ilimit;
         int stopnow;
+        sw_number(plimit);
         if (ttisinteger(init) && ttisinteger(pstep) &&
             forlimit(plimit, &ilimit, ivalue(pstep), &stopnow)) {
           /* all values are integer */
@@ -1303,6 +1336,7 @@ void luaV_execute (lua_State *L) {
           Protect(luaD_checkstack(L, n));
           ra = RA(i);  /* previous call may change the stack */
           L->top = ra + n;
+          if (n >= SW_FAR) sw_lua_far(n);  /* stormworks-rs: see swwatch.h */
         }
         for (j = 0; j < b && j < n; j++)
           setobjs2s(L, ra + j, base - n + j);

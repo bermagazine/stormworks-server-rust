@@ -211,17 +211,24 @@ impl Sessions {
     /// Request 94 `spawn_projectile` (a hand weapon's round), relayed as
     /// event 156 to the others: the server's copy makes it too (case 0x9D),
     /// in the world, or in the frame of its parent object, which owns it.
-    pub(super) fn spawn_projectile_request(&mut self, body: &[u8]) {
-        let Some(p) = SpawnProjectile::read(body) else { return };
+    /// Not the original's: one that is nowhere, or whose speed is no number,
+    /// is not passed on (false).
+    pub(super) fn spawn_projectile_request(&mut self, body: &[u8]) -> bool {
+        let Some(p) = SpawnProjectile::read(body) else { return true };
+        let sound = |v: [f32; 3]| crate::physics::placeable(v.map(f64::from));
+        if !(crate::physics::placeable(p.position) && sound(p.velocity) && sound(p.direction) && p.fuse.is_finite()) {
+            return false;
+        }
         if p.parent == u32::MAX {
             self.projectiles.spawn(Projectile::new(p.ammo, p.kind, p.position, p.velocity, p.direction, p.fuse, NO_OWNER));
-            return;
+            return true;
         }
-        let Some(parent) = self.character_by_id(p.parent) else { return };
+        let Some(parent) = self.character_by_id(p.parent) else { return true };
         let t = parent.transform;
         let l = p.position;
         let at = [0, 1, 2].map(|i| l[0] * t[i] + l[1] * t[4 + i] + l[2] * t[8 + i] + t[12 + i]);
         self.projectiles.spawn(Projectile::new(p.ammo, p.kind, at, p.velocity, p.direction, p.fuse, p.parent));
+        true
     }
 
     /// What an impact makes the host do.

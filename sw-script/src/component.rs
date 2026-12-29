@@ -22,19 +22,20 @@
 //! * the hook that watches the time says so and does not stop a script
 //!   (`sub_140294DB0`); here it does after a longer while ([`Watch`]), and
 //!   the script is then not called again, whatever for. Lua's own functions
-//!   are watched too (`lua-src/lua-5.3.6/lstrlib.c`, `sw_lua_steps`), and a
-//!   script's memory is bounded. None of that is the original's: any player
+//!   are watched too (`lua-src/lua-5.3.6/lstrlib.c`, `sw_lua_steps`), and
+//!   so is the reading of its text; and a script's memory is bounded. None of that is the original's: any player
 //!   may bring a script with a vehicle.
 //!
 //! What a function does to the part is a [`Host`]'s, lent for each call.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 
 use mlua::{ffi, ChunkMode, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
 
 use crate::addon::{arity, int, matrix_arg, matrix_library, matrix_value, num, text_bytes, truthy, Matrix};
+use crate::room::{Held, Room, PARTS};
 use crate::Composite;
 
 /// How often the original looks at the time a call has taken.
@@ -55,19 +56,6 @@ const PATIENCE_LEAST_MS: u32 = 20;
 /// patience up by as much: one that always stays just under it does not
 /// hold the server for good either. Each quicker call gives 1 ms back.
 const PATIENCE_TRIED_MS: u32 = 100;
-/// The memory one script may take, what those of a vehicle may together,
-/// what all of them may, and what a vehicle's may in any case, so that no
-/// vehicle keeps another's scripts from running. The original has no
-/// bounds.
-const MEMORY_MOST: usize = 64 << 20;
-const MEMORY_VEHICLE: usize = 128 << 20;
-const MEMORY_TOGETHER: usize = 512 << 20;
-const MEMORY_LEAST: usize = 4 << 20;
-/// With less left than this a script is not begun: a state of Lua's with
-/// nothing in it takes a fifth of it.
-const MEMORY_BEGIN: usize = 256 << 10;
-/// What the scripts had after their last calls.
-static MEMORY: AtomicUsize = AtomicUsize::new(0);
 /// The bytes of state a script may keep with `parser`: every player near
 /// the vehicle is sent them. What does not fit is not kept.
 pub const KEPT_MOST: usize = 64 << 10;
@@ -263,6 +251,10 @@ impl Watch {
         (result, watch.stopped.get())
     }
 
+    fn is_over(&self) -> bool {
+        crate::monotonic_millis().wrapping_sub(self.started) > self.stopped_after
+    }
+
     /// Looks at the time: an error in the script when it has run out.
     ///
     /// SAFETY: `state` is the running script's; nothing that needs dropping
@@ -278,27 +270,13 @@ impl Watch {
         if taken <= watch.told_after.min(watch.stopped_after) {
             return;
         }
-        // SAFETY: the innermost function of the script's own tells the line.
-        let line = unsafe {
-            let mut ar: ffi::lua_Debug = std::mem::zeroed();
-            let mut line = -1;
-            for level in 0..3 {
-                if line >= 0 || ffi::lua_getstack(state, level, &mut ar) == 0 {
-                    break;
-                }
-                ffi::lua_getinfo(state, c"l".as_ptr(), &mut ar);
-                line = ar.currentline;
-            }
-            line
-        };
+        // SAFETY: by the caller.
+        let line = unsafe { crate::script_line(state) };
         if taken > watch.stopped_after {
-            watch.stopped.set(true);
-            // SAFETY: what is pushed is a copy, and the text is gone then.
-            unsafe {
-                let text = format!("max execution time exceeded. stopped at line {line}");
-                ffi::lua_pushlstring(state, text.as_ptr().cast(), text.len());
-                drop(text);
-                ffi::lua_error(state);
+            // What Lua still does then (the trace of the error) goes on.
+            if !watch.stopped.replace(true) {
+                // SAFETY: by the caller.
+                unsafe { crate::raise(state, format!("max execution time exceeded. stopped at line {line}")) }
             }
         } else if !watch.told.replace(true) {
             let message = format!("component max execution time exceeded (1000ms) at line {line}\n");
@@ -312,13 +290,19 @@ unsafe extern "C-unwind" fn watch_hook(state: *mut ffi::lua_State, _: *mut ffi::
     unsafe { Watch::look(state) }
 }
 
-extern "C" {
-    /// Called now and then by Lua's functions that may take long.
-    static mut sw_lua_steps: Option<unsafe extern "C-unwind" fn(*mut ffi::lua_State)>;
+/// Whether [`look`] would stop a part's script, or did.
+pub(crate) fn is_over() -> bool {
+    let watch = WATCH.get();
+    // SAFETY: as in `Watch::look`.
+    !watch.is_null() && unsafe { (*watch).is_over() }
 }
 
-unsafe extern "C-unwind" fn watch_steps(state: *mut ffi::lua_State) {
-    // SAFETY: as above; a microcontroller's script has no watch.
+/// [`Watch::look`], for [`crate::library_steps`]; nothing where no part's
+/// script runs.
+///
+/// SAFETY: as there.
+pub(crate) unsafe fn look(state: *mut ffi::lua_State) {
+    // SAFETY: by the caller.
     unsafe { Watch::look(state) }
 }
 
@@ -336,8 +320,8 @@ pub struct Component {
     /// A call of it did not end: nothing of it is called any more.
     dead: bool,
     vehicle: Arc<Vehicle>,
-    /// Its memory as it is in [`MEMORY`] and its vehicle's.
-    memory: usize,
+    /// What it had after its last call.
+    held: Held,
 }
 
 /// What one vehicle's scripts share.
@@ -345,12 +329,12 @@ struct Vehicle {
     /// After how many ms a call is stopped: halved by each that is, and
     /// see [`PATIENCE_TRIED_MS`].
     patience: AtomicU32,
-    memory: AtomicUsize,
+    room: Arc<Room>,
 }
 
 impl Drop for Component {
     fn drop(&mut self) {
-        self.holds(0);
+        self.close();
     }
 }
 
@@ -396,7 +380,12 @@ impl Component {
     /// A script that is not in the world yet: its text is run by
     /// [`Component::enter`].
     pub fn new(source: impl Into<Arc<[u8]>>) -> Component {
-        Component::of(source, Arc::new(Vehicle { patience: AtomicU32::new(PATIENCE_MS), memory: AtomicUsize::new(0) }))
+        Component::of_player(source, 0)
+    }
+
+    /// The same of a vehicle that `payer` spawned ([`crate::room::Memory::room`]).
+    pub fn of_player(source: impl Into<Arc<[u8]>>, payer: u64) -> Component {
+        Component::of(source, Arc::new(Vehicle { patience: AtomicU32::new(PATIENCE_MS), room: PARTS.room(payer) }))
     }
 
     /// [`Component::new`] for another part of the same vehicle. They share
@@ -408,7 +397,16 @@ impl Component {
     }
 
     fn of(source: impl Into<Arc<[u8]>>, vehicle: Arc<Vehicle>) -> Component {
-        Component { lua: None, source: source.into(), state: 0, errors: Vec::new(), told: false, running: false, dead: false, vehicle, memory: 0 }
+        let held = Held::none(vehicle.room.clone());
+        Component { lua: None, source: source.into(), state: 0, errors: Vec::new(), told: false, running: false, dead: false, vehicle, held }
+    }
+
+    /// Its state goes, with what it holds.
+    fn close(&mut self) {
+        let held = std::mem::replace(&mut self.held, Held::none(self.vehicle.room.clone()));
+        if let Some(state) = self.lua.take() {
+            crate::bin::close(state, held);
+        }
     }
 
     pub fn source(&self) -> &Arc<[u8]> {
@@ -439,9 +437,8 @@ impl Component {
         }
         (self.state, self.told) = (0, false);
         self.errors.clear();
-        self.lua = None;
-        self.holds(0);
-        if self.room() < MEMORY_BEGIN {
+        self.close();
+        if !self.held.has_room() {
             return self.fail(FAILED_AT_LOAD, &mlua::Error::MemoryError("not enough memory for a script".into()));
         }
         match sandbox() {
@@ -462,7 +459,8 @@ impl Component {
     /// Leaves the world (`sub_14029E6A0`).
     pub fn leave(&mut self, host: &mut dyn Host) {
         if self.running {
-            if let Err(e) = self.call("onRemoveFromSimulation", Some(host), None, ()) {
+            let room = self.vehicle.room.clone();
+            if let Some(Err(e)) = room.aside(|| self.call("onRemoveFromSimulation", Some(host), None, ())) {
                 self.fail(FAILED_ELSEWHERE, &e);
             }
             self.running = false;
@@ -480,9 +478,11 @@ impl Component {
 
     /// The part's state is written: what its `onParse` gives `parser`
     /// (`sub_14029D730`), at most [`KEPT_MOST`] bytes. `None` when it does
-    /// not run any more: what it gave last holds.
+    /// not run any more, or while its player's took too long at this
+    /// ([`Room::aside`]): what it gave last holds.
     pub fn save(&mut self) -> Option<Parsed> {
-        let values = self.parse(Parsing { values: Parsed::default(), writing: true, room: KEPT_MOST });
+        let room = self.vehicle.room.clone();
+        let values = room.aside(|| self.parse(Parsing { values: Parsed::default(), writing: true, room: KEPT_MOST }))?;
         (!self.dead).then_some(values)
     }
 
@@ -506,29 +506,12 @@ impl Component {
         self.watched(|lua, slot| lend(lua, slot, host, parsing, || f.call::<()>(args)))
     }
 
-    /// The bytes its script may take besides those it has.
-    fn room(&self) -> usize {
-        let vehicle = self.vehicle.memory.load(Relaxed);
-        let left = MEMORY_TOGETHER.saturating_sub(MEMORY.load(Relaxed)).min(MEMORY_VEHICLE.saturating_sub(vehicle));
-        left.max(MEMORY_LEAST.saturating_sub(vehicle))
-    }
-
-    /// It has so many bytes now.
-    fn holds(&mut self, memory: usize) {
-        let had = std::mem::replace(&mut self.memory, memory);
-        for of in [&MEMORY, &self.vehicle.memory] {
-            of.fetch_add(memory, Relaxed);
-            of.fetch_sub(had, Relaxed);
-        }
-    }
-
     /// Runs something of the script with its bounds of memory and time.
     /// (Scripts that run side by side do not see what the others take until
     /// their calls are over.)
     fn watched<R>(&mut self, work: impl FnOnce(&Lua, &Table) -> mlua::Result<R>) -> mlua::Result<R> {
-        let limit = (self.memory + self.room()).min(MEMORY_MOST.max(self.memory));
         let Some((lua, slot)) = &self.lua else { return Err(mlua::Error::runtime("no script")) };
-        let _ = lua.set_memory_limit(limit);
+        let _ = lua.set_memory_limit(self.held.limit());
         let patience = self.vehicle.patience.load(Relaxed);
         let started = crate::monotonic_millis();
         let (result, stopped) = Watch::during(patience, || work(lua, slot));
@@ -543,13 +526,11 @@ impl Component {
         if let Some(left) = left {
             self.vehicle.patience.store(left, Relaxed);
         }
-        let memory = if stopped { 0 } else { lua.used_memory() };
+        self.held.hold(lua.used_memory());
         if stopped {
             self.dead = true;
-            // What it holds goes with its state.
-            self.lua = None;
+            self.close();
         }
-        self.holds(memory);
         result
     }
 
@@ -597,7 +578,10 @@ fn component(lua: &Lua, host: Option<&mut dyn Host>, k: usize, args: &[Value]) -
         record: whole(k + 4 + usize::from(both)),
     };
     let given = if name == "setOutputLogicSlotComposite" { Some(composite_arg(lua, &args[1])?) } else { None };
-    let placed = if name == "heaterSetOrientedBox" { Some(matrix_arg(lua, args.first())?) } else { None };
+    // Read whether there is a part or not: a bad one is an error of the
+    // drawing functions too.
+    let takes_matrix = matches!(name, "heaterSetOrientedBox" | "renderMesh0" | "renderMesh1" | "renderMesh2" | "renderLaser");
+    let placed = if takes_matrix { Some(matrix_arg(lua, args.first())?) } else { None };
     // Without a part - while the text is run in a test, or in `onParse` -
     // every function finds nothing, as with the original's `*v4` 0.
     let mut nothing = Nothing;
@@ -757,10 +741,7 @@ fn composite_arg(lua: &Lua, value: &Value) -> mlua::Result<Composite> {
 /// A state with what a part's script may see, and the slot its functions
 /// find the part in.
 fn sandbox() -> mlua::Result<(Lua, Table)> {
-    static SET: std::sync::Once = std::sync::Once::new();
-    // SAFETY: set once; Lua reads it on any thread, where a state that is
-    // not a part's finds no watch and goes on.
-    SET.call_once(|| unsafe { sw_lua_steps = Some(watch_steps) });
+    crate::watch_library();
     let lua = Lua::new_with(StdLib::MATH | StdLib::STRING | StdLib::TABLE, LuaOptions::new())?;
     // SAFETY: the hook is a plain function of the interpreter's own kind.
     unsafe {
@@ -1005,6 +986,24 @@ mod tests {
         assert!(!script.ticks() && script.take_errors(1).is_some());
     }
 
+    /// `sub_14029B770` and its kin read the matrix before they look whether
+    /// there is anything to draw into.
+    #[test]
+    fn a_bad_matrix_is_an_error_of_the_drawing_functions_too() {
+        for call in ["renderMesh0({})", "renderLaser(matrix.identity(), 1, 2)"] {
+            let mut script = Component::new(format!("function onTick() component.{call} end").into_bytes());
+            script.enter(&mut Part::default());
+            script.tick(&mut Part::default(), 1);
+            assert!(script.ticks(), "{call}");
+        }
+        for call in ["renderMesh0(1)", "renderMesh1(nil)", "renderMesh2({x = 1})", "renderLaser(true, 1, 2)"] {
+            let mut script = Component::new(format!("function onTick() component.{call} end").into_bytes());
+            script.enter(&mut Part::default());
+            script.tick(&mut Part::default(), 1);
+            assert!(!script.ticks(), "{call}");
+        }
+    }
+
     #[test]
     fn a_parts_script_keeps_what_it_parses() {
         let source = "a, b, c = 1.5, true, \"x\"
@@ -1070,6 +1069,57 @@ mod tests {
         }
     }
 
+    /// Nor does reading a text take longer than running it may, however its
+    /// author has made it: each of these took seconds, the square of its
+    /// length, with no instruction run yet.
+    #[test]
+    fn a_text_that_is_long_to_read_is_stopped() {
+        let functions = "function f() ".repeat(150);
+        for (what, source) in [
+            ("elseif", format!("local a if a then {} end", "elseif a then ".repeat(80_000))),
+            ("goto", format!("do {} ::a:: end ", "goto a ".repeat(32_000)).repeat(8)),
+            ("or", format!("local a x = {} a", "a or ".repeat(80_000))),
+            ("names", format!("{functions} {} {}", "x = y ".repeat(400_000), "end ".repeat(150))),
+        ] {
+            let (mut part, mut script) = (Part::default(), Component::new(source.as_bytes()));
+            script.vehicle.patience.store(60, Relaxed);
+            let began = std::time::Instant::now();
+            script.enter(&mut part);
+            assert!(began.elapsed().as_millis() < 600, "{what}: {:?}", began.elapsed());
+            let (errors, _) = script.take_errors(1).expect(what);
+            assert!(script.is_dead() && errors[0].contains("max execution time exceeded"), "{what}: {errors:?}");
+        }
+        // What is only long is read as ever.
+        let mut script = Component::new(format!("t = {{{}}} function onTick() component.setOutputLogicSlotFloat(0, #t) end", "1,".repeat(200_000)).as_bytes());
+        let mut part = Part::default();
+        script.enter(&mut part);
+        script.tick(&mut part, 1);
+        assert_eq!(part.numbers[0], 200_000.0);
+    }
+
+    /// Told, saved and let go, all scripts of a vehicle's parts are called:
+    /// not for longer than all may take together.
+    #[test]
+    fn scripts_have_a_time_together_aside_of_their_ticks() {
+        let mut part = Part::default();
+        let source = &b"n = 0 function onParse() n = parser.parseNumber('n', n + 1) end function onRemoveFromSimulation() component.setOutputLogicSlotFloat(0, n) end"[..];
+        let mut one = Component::new(source);
+        let mut two = one.beside(source);
+        one.enter(&mut part);
+        two.enter(&mut part);
+        assert!(one.save().is_some() && one.save().is_some() && two.save().is_some());
+        one.vehicle.room.owe(std::time::Duration::from_secs(1000));
+        assert!(one.save().is_none() && two.save().is_none() && !one.is_dead());
+        two.leave(&mut part);
+        assert_eq!((part.numbers[0], two.ticks()), (0.0, false));
+        // Another vehicle's are not concerned.
+        let mut other = Component::new(source);
+        other.enter(&mut part);
+        assert!(other.save().is_some());
+        other.leave(&mut part);
+        assert_eq!(part.numbers[0], 1.0);
+    }
+
     /// The more scripts of a vehicle do not end, the sooner they are
     /// stopped; another vehicle's are not concerned.
     #[test]
@@ -1114,9 +1164,9 @@ mod tests {
         let one = Component::new(&b"keep = ('x'):rep(3900000) function onTick() component.setOutputLogicSlotBool(0, true) end"[..]);
         let mut all: Vec<Component> = (0..400).map(|_| one.clone()).collect();
         all.iter_mut().for_each(|script| script.enter(&mut part));
-        let has: usize = all.iter().map(|script| script.memory).sum();
-        assert!(has <= MEMORY_VEHICLE && has > MEMORY_VEHICLE - 2 * MEMORY_LEAST, "{has}");
-        assert_eq!(one.vehicle.memory.load(Relaxed), has);
+        let has: usize = all.iter().map(|script| script.held.bytes()).sum();
+        assert!(has <= 128 << 20 && has > 120 << 20, "{has}");
+        assert_eq!(one.vehicle.room.held(), has);
         let running = all.iter().filter(|script| script.ticks()).count();
         assert!((25..=33).contains(&running), "{running}");
         let (errors, _) = all[399].take_errors(1).unwrap();
@@ -1126,7 +1176,8 @@ mod tests {
         other.tick(&mut part, 1);
         assert!(part.bools[1] && other.ticks());
         drop(all);
-        assert_eq!(one.vehicle.memory.load(Relaxed), 0);
+        crate::bin::emptied();
+        assert_eq!(one.vehicle.room.held(), 0);
     }
 
     #[test]

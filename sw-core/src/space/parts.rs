@@ -248,6 +248,23 @@ impl Space {
         }
     }
 
+    /// Where a rope's nodes are and how fast each goes, first to last.
+    /// None under rapier, whose rope has no nodes.
+    pub fn soft_rope_motion(&self, rope: RopeId) -> Vec<[f64; 6]> {
+        match self.ropes.get(rope.0 as usize) {
+            Some(Some(r)) if r.bullet => self.bullet_rope_motion(rope.0),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Puts a rope's nodes where [`Space::soft_rope_motion`] had them.
+    pub fn place_soft_rope(&mut self, rope: RopeId, nodes: &[[f64; 6]]) {
+        let Some(Some(r)) = self.ropes.get(rope.0 as usize) else { return };
+        if r.bullet && nodes.len() == r.nodes as usize && nodes.iter().flatten().all(|v| v.is_finite()) {
+            self.bullet_place_rope(rope.0, nodes);
+        }
+    }
+
     /// Every link of a rope `length / links` long, from the next step
     /// (`event_set_object_rope_rest_length`, `sub_1400F8A80`).
     pub fn set_soft_rope_length(&mut self, rope: RopeId, length: f64) {

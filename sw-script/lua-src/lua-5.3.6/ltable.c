@@ -37,6 +37,38 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "lvm.h"
+#include "swwatch.h"
+
+
+/*
+** stormworks-rs: keys can be chosen so that they all have the same main
+** position. Then every look at the table goes through all of them, and
+** putting them into a new one takes the square of that: seconds within one
+** instruction, where no hook is called. So the ways through a chain are
+** counted (only what is gone beyond the first node: other tables do not pay
+** for it), and after a long one the count hook is called at once. A resize
+** looks at the time itself and leaves off when it is over.
+*/
+int (*sw_lua_over) (void) = 0;
+SW_THREAD lua_State *sw_lua_running = 0;
+/* all long ways, for tests */
+static SW_THREAD size_t sw_ways = 0;
+size_t sw_lua_ways (void) { return sw_ways; }
+
+void sw_lua_far (size_t n) {
+  lua_State *L = sw_lua_running;
+  sw_ways += n;
+  if (L == NULL) return;
+  L->swfar = 1;
+  if (L->hookmask & LUA_MASKCOUNT) L->hookcount = 1;
+}
+#define sw_walked(n)	{ if ((n) >= SW_FAR) sw_lua_far(n); }
+
+/* two long strings of the same length may have to be compared to the end */
+#define sw_compared(a,b) \
+	(ttislngstring(a) && ttislngstring(b) && \
+	 tsvalue(a)->u.lnglen == tsvalue(b)->u.lnglen \
+	 ? tsvalue(a)->u.lnglen / 64 : 0)
 
 
 /*
@@ -164,17 +196,20 @@ static unsigned int findindex (lua_State *L, Table *t, StkId key) {
     return i;  /* yes; that's the index */
   else {
     int nx;
+    size_t walk = 0;
     Node *n = mainposition(t, key);
     for (;;) {  /* check whether 'key' is somewhere in the chain */
       /* key may be dead already, but it is ok to use it in 'next' */
       if (luaV_rawequalobj(gkey(n), key) ||
             (ttisdeadkey(gkey(n)) && iscollectable(key) &&
              deadvalue(gkey(n)) == gcvalue(key))) {
+        sw_walked(walk);
         i = cast_int(n - gnode(t, 0));  /* key index in hash table */
         /* hash elements are numbered after array ones */
         return (i + 1) + t->sizearray;
       }
       nx = gnext(n);
+      walk += 1 + sw_compared(gkey(n), key);
       if (nx == 0)
         luaG_runerror(L, "invalid key to 'next'");  /* key not found */
       else n += nx;
@@ -185,8 +220,10 @@ static unsigned int findindex (lua_State *L, Table *t, StkId key) {
 
 int luaH_next (lua_State *L, Table *t, StkId key) {
   unsigned int i = findindex(L, t, key);  /* find original element */
+  unsigned int from = i;
   for (; i < t->sizearray; i++) {  /* try first array part */
     if (!ttisnil(&t->array[i])) {  /* a non-nil value? */
+      sw_walked(i - from);
       setivalue(key, i + 1);
       setobj2s(L, key+1, &t->array[i]);
       return 1;
@@ -194,11 +231,13 @@ int luaH_next (lua_State *L, Table *t, StkId key) {
   }
   for (i -= t->sizearray; cast_int(i) < sizenode(t); i++) {  /* hash part */
     if (!ttisnil(gval(gnode(t, i)))) {  /* a non-nil value? */
+      sw_walked(i + t->sizearray - from);
       setobj2s(L, key, gkey(gnode(t, i)));
       setobj2s(L, key+1, gval(gnode(t, i)));
       return 1;
     }
   }
+  sw_walked(i + t->sizearray - from);
   return 0;  /* no more elements */
 }
 
@@ -344,10 +383,32 @@ static void auxsetnode (lua_State *L, void *ud) {
 }
 
 
+static TValue *newkey (lua_State *L, Table *t, const TValue *key,
+                                               size_t *steps);
+
+
+/*
+** stormworks-rs: puts an element that the table had into its new parts: as
+** 'luaH_set', but it is not looked for first. Returns whether to leave off.
+*/
+static int reinsert (lua_State *L, Table *t, const TValue *key,
+                     const TValue *value, size_t *steps, size_t *looked) {
+  unsigned int k = arrayindex(key);
+  TValue *cell = (k != 0 && k <= t->sizearray) ? &t->array[k - 1]
+                                               : newkey(L, t, key, steps);
+  setobj2t(L, cell, value);
+  if (++*steps - *looked < 0x4000) return 0;
+  *looked = *steps;
+  return sw_lua_over != NULL && sw_lua_over();
+}
+
+
 void luaH_resize (lua_State *L, Table *t, unsigned int nasize,
                                           unsigned int nhsize) {
   unsigned int i;
   int j;
+  int over = 0;
+  size_t steps = 0, looked = 0;
   AuxsetnodeT asn;
   unsigned int oldasize = t->sizearray;
   int oldhsize = allocsizenode(t);
@@ -363,22 +424,26 @@ void luaH_resize (lua_State *L, Table *t, unsigned int nasize,
   if (nasize < oldasize) {  /* array part must shrink? */
     t->sizearray = nasize;
     /* re-insert elements from vanishing slice */
-    for (i=nasize; i<oldasize; i++) {
-      if (!ttisnil(&t->array[i]))
-        luaH_setint(L, t, i + 1, &t->array[i]);
+    for (i=nasize; i<oldasize && !over; i++) {
+      if (!ttisnil(&t->array[i])) {
+        TValue k;
+        setivalue(&k, cast(lua_Integer, i) + 1);
+        over = reinsert(L, t, &k, &t->array[i], &steps, &looked);
+      }
     }
     /* shrink array */
     luaM_reallocvector(L, t->array, oldasize, nasize, TValue);
   }
   /* re-insert elements from hash part */
-  for (j = oldhsize - 1; j >= 0; j--) {
+  for (j = oldhsize - 1; j >= 0 && !over; j--) {
     Node *old = nold + j;
     if (!ttisnil(gval(old))) {
       /* doesn't need barrier/invalidate cache, as entry was
          already present in the table */
-      setobjt2t(L, luaH_set(L, t, gkey(old)), gval(old));
+      over = reinsert(L, t, gkey(old), gval(old), &steps, &looked);
     }
   }
+  sw_walked(steps + oldhsize + oldasize + nasize);
   if (oldhsize > 0)  /* not the dummy node? */
     luaM_freearray(L, nold, cast(size_t, oldhsize)); /* free old hash */
 }
@@ -458,7 +523,8 @@ static Node *getfreepos (Table *t) {
 ** put new key in its main position; otherwise (colliding node is in its main
 ** position), new key goes to an empty position.
 */
-TValue *luaH_newkey (lua_State *L, Table *t, const TValue *key) {
+static TValue *newkey (lua_State *L, Table *t, const TValue *key,
+                                               size_t *steps) {
   Node *mp;
   TValue aux;
   if (ttisnil(key)) luaG_runerror(L, "table index is nil");
@@ -484,8 +550,10 @@ TValue *luaH_newkey (lua_State *L, Table *t, const TValue *key) {
     othern = mainposition(t, gkey(mp));
     if (othern != mp) {  /* is colliding node out of its main position? */
       /* yes; move colliding node into free position */
-      while (othern + gnext(othern) != mp)  /* find previous */
+      while (othern + gnext(othern) != mp) {  /* find previous */
         othern += gnext(othern);
+        ++*steps;
+      }
       gnext(othern) = cast_int(f - othern);  /* rechain to point to 'f' */
       *f = *mp;  /* copy colliding node into free pos. (mp->next also goes) */
       if (gnext(mp) != 0) {
@@ -510,6 +578,44 @@ TValue *luaH_newkey (lua_State *L, Table *t, const TValue *key) {
 }
 
 
+TValue *luaH_newkey (lua_State *L, Table *t, const TValue *key) {
+  size_t steps = 0;
+  TValue *cell = newkey(L, t, key, &steps);
+  sw_walked(steps);
+  return cell;
+}
+
+
+/*
+** stormworks-rs: the rest of the two searches below, from 'n' on, once they
+** have gone through SW_FAR nodes: apart, so that what every script does costs
+** what it did.
+*/
+static const TValue *far_int (Node *n, lua_Integer key) {
+  size_t walk = SW_FAR;
+  for (;;) {
+    int nx = gnext(n);
+    if ((ttisinteger(gkey(n)) && ivalue(gkey(n)) == key) || nx == 0) break;
+    n += nx;
+    walk++;
+  }
+  sw_lua_far(walk);
+  return (ttisinteger(gkey(n)) && ivalue(gkey(n)) == key) ? gval(n) : luaO_nilobject;
+}
+
+static const TValue *far_shortstr (Node *n, TString *key) {
+  size_t walk = SW_FAR;
+  for (;;) {
+    int nx = gnext(n);
+    if ((ttisshrstring(gkey(n)) && eqshrstr(tsvalue(gkey(n)), key)) || nx == 0) break;
+    n += nx;
+    walk++;
+  }
+  sw_lua_far(walk);
+  return (ttisshrstring(gkey(n)) && eqshrstr(tsvalue(gkey(n)), key)) ? gval(n) : luaO_nilobject;
+}
+
+
 /*
 ** search function for integers
 */
@@ -519,16 +625,17 @@ const TValue *luaH_getint (Table *t, lua_Integer key) {
     return &t->array[key - 1];
   else {
     Node *n = hashint(t, key);
-    for (;;) {  /* check whether 'key' is somewhere in the chain */
+    int left;
+    if (ttisinteger(gkey(n)) && ivalue(gkey(n)) == key)
+      return gval(n);  /* that's it */
+    for (left = SW_FAR; left > 0; left--) {  /* is it in the chain? */
+      int nx = gnext(n);
+      if (nx == 0) return luaO_nilobject;
+      n += nx;
       if (ttisinteger(gkey(n)) && ivalue(gkey(n)) == key)
         return gval(n);  /* that's it */
-      else {
-        int nx = gnext(n);
-        if (nx == 0) break;
-        n += nx;
-      }
     }
-    return luaO_nilobject;
+    return far_int(n, key);
   }
 }
 
@@ -538,18 +645,18 @@ const TValue *luaH_getint (Table *t, lua_Integer key) {
 */
 const TValue *luaH_getshortstr (Table *t, TString *key) {
   Node *n = hashstr(t, key);
+  int left;
   lua_assert(key->tt == LUA_TSHRSTR);
-  for (;;) {  /* check whether 'key' is somewhere in the chain */
-    const TValue *k = gkey(n);
-    if (ttisshrstring(k) && eqshrstr(tsvalue(k), key))
+  if (ttisshrstring(gkey(n)) && eqshrstr(tsvalue(gkey(n)), key))
+    return gval(n);  /* that's it */
+  for (left = SW_FAR; left > 0; left--) {  /* is it in the chain? */
+    int nx = gnext(n);
+    if (nx == 0) return luaO_nilobject;  /* not found */
+    n += nx;
+    if (ttisshrstring(gkey(n)) && eqshrstr(tsvalue(gkey(n)), key))
       return gval(n);  /* that's it */
-    else {
-      int nx = gnext(n);
-      if (nx == 0)
-        return luaO_nilobject;  /* not found */
-      n += nx;
-    }
   }
+  return far_shortstr(n, key);
 }
 
 
@@ -559,16 +666,23 @@ const TValue *luaH_getshortstr (Table *t, TString *key) {
 */
 static const TValue *getgeneric (Table *t, const TValue *key) {
   Node *n = mainposition(t, key);
+  const TValue *found = luaO_nilobject;
+  size_t walk = 0;
   for (;;) {  /* check whether 'key' is somewhere in the chain */
-    if (luaV_rawequalobj(gkey(n), key))
-      return gval(n);  /* that's it */
+    if (luaV_rawequalobj(gkey(n), key)) {
+      found = gval(n);  /* that's it */
+      break;
+    }
     else {
       int nx = gnext(n);
-      if (nx == 0)
-        return luaO_nilobject;  /* not found */
+      walk += sw_compared(gkey(n), key);
+      if (nx == 0) break;  /* not found */
       n += nx;
+      walk++;
     }
   }
+  sw_walked(walk);
+  return found;
 }
 
 
@@ -638,7 +752,12 @@ static lua_Unsigned unbound_search (Table *t, lua_Unsigned j) {
     if (j > l_castS2U(LUA_MAXINTEGER) / 2) {  /* overflow? */
       /* table was built with bad purposes: resort to linear search */
       i = 1;
-      while (!ttisnil(luaH_getint(t, i))) i++;
+      while (!ttisnil(luaH_getint(t, i))) {
+        i++;
+        if (((i & 0x3FF) == 0 || (sw_lua_running && sw_lua_running->swfar)) &&
+            sw_lua_over != NULL && sw_lua_over()) break;
+      }
+      sw_walked(i);
       return i - 1;
     }
     j *= 2;

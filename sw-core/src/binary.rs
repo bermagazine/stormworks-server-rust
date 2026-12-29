@@ -340,7 +340,8 @@ impl<'a> Reader<'a, '_> {
         for v in &mut m {
             *v = self.f32(what)?;
         }
-        Ok(m)
+        // Clients are given the text that is made of it.
+        Ok(crate::blueprint::placed(m))
     }
 
     fn body(
@@ -774,6 +775,29 @@ pub(crate) mod tests {
             "microprocessor" => 37,
             _ => return None,
         })
+    }
+
+    /// The text every client is sent has none of the numbers that are none
+    /// which the sender's had.
+    #[test]
+    fn a_body_that_is_nowhere_is_where_its_vehicle_is() {
+        for (at, wild) in [(13, f32::NAN), (14, f32::MAX), (5, -f32::MAX), (0, f32::INFINITY)] {
+            let mut matrix = IDENTITY;
+            matrix[12] = 3.0;
+            let plan = |matrix: &[f32; 16]| {
+                let mut w = Writer::default();
+                w.header(1).body(12, matrix, 1).component("01_block", 0, [0, 0, 0], UPRIGHT);
+                w.bytes(&[0; 6]);
+                let sent = w.end(&[], 77);
+                let xml = to_xml(&sent, &mut |_| Some(0)).unwrap().xml;
+                (Blueprint::parse(&xml).unwrap().bodies[0].local_transform, xml)
+            };
+            assert_eq!(plan(&matrix).0, matrix);
+            matrix[at] = wild;
+            let (placed, xml) = plan(&matrix);
+            assert_eq!(placed, IDENTITY);
+            assert!(!xml.contains("local_transform") && !xml.to_lowercase().contains("nan"), "{xml}");
+        }
     }
 
     #[test]

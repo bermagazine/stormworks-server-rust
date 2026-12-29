@@ -157,15 +157,15 @@ impl Sessions {
         } else if in_slot.item == 0 {
             (Some(lying), true)
         } else if in_slot.item == lying.item {
-            // The stack is filled from the object's, one at a time.
+            // The stack is filled from the object's (one at a time in the
+            // original: from -2^31 on that takes it seconds).
             let stack = sw_core::item::kind(lying.item as i32).map_or(0, |k| k.stack);
             let (mut hand, mut left) = (in_slot, lying);
             let mut gone = false;
             if stack > 0 {
-                while (hand.uses as i32) < stack && left.uses as i32 > 0 {
-                    hand.uses += 1;
-                    left.uses -= 1;
-                }
+                let moved = (i64::from(stack) - i64::from(hand.uses as i32)).min(i64::from(left.uses as i32)).max(0) as u32;
+                hand.uses = hand.uses.wrapping_add(moved);
+                left.uses = left.uses.wrapping_sub(moved);
                 gone = left.uses as i32 <= 0;
             }
             if let Some(item) = ch::carried_item(&mut object) {
@@ -202,7 +202,8 @@ impl Sessions {
         let (Some(slot), Some(item), Some(character), Some(matrix), Some(speed)) = fields else { return };
         let transform: [f64; 16] = std::array::from_fn(|i| f64::from_le_bytes(matrix[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
         let velocity: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(speed[i * 4..i * 4 + 4].try_into().expect("4 bytes")));
-        if item.item == 0 || self.character_by_id(character).is_none() {
+        let sound = crate::physics::placeable_as(&transform) && crate::physics::throwable(velocity);
+        if item.item == 0 || !sound || self.character_by_id(character).is_none() {
             return;
         }
         let label = self.peers[index].label();
@@ -401,7 +402,7 @@ impl Sessions {
             (0, _) => Some(sw_core::item::Item::EMPTY),
             _ => in_slot.map(|hand| {
                 let left = if now.item == 0 { 0 } else { now.uses };
-                sw_core::item::Item { uses: hand.uses + (before.uses - left), ..hand }
+                sw_core::item::Item { uses: hand.uses.wrapping_add(before.uses.wrapping_sub(left)), ..hand }
             }),
         };
         if let (Some(hand), Some(character)) = (hand, self.own_character(index)) {

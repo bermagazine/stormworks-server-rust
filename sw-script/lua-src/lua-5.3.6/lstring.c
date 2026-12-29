@@ -11,6 +11,7 @@
 
 
 #include <string.h>
+#include <time.h>
 
 #include "lua.h"
 
@@ -20,6 +21,7 @@
 #include "lobject.h"
 #include "lstate.h"
 #include "lstring.h"
+#include "swwatch.h"
 
 
 #define MEMERRMSG       "not enough memory"
@@ -66,6 +68,66 @@ unsigned int luaS_hashlongstr (TString *ts) {
 
 
 /*
+** stormworks-rs: short strings can be chosen so that their hashes are all
+** the same, and the string table is a list then: every new one is looked for
+** in all of it, and when the state is closed each that is freed as well,
+** which no hook interrupts. From the first list of SW_LIST strings on a
+** string's place is taken from a hash nobody can work out beforehand
+** (SipHash-1-3 with a key of the state's own). Its own hash stays what it is:
+** the order in which tables are walked comes from that.
+*/
+#define SW_LIST		64
+
+#define sw_rotl(x,b)	(((x) << (b)) | ((x) >> (64 - (b))))
+#define sw_round(a,b,c,d) \
+	{ a += b; b = sw_rotl(b, 13); b ^= a; a = sw_rotl(a, 32); \
+	  c += d; d = sw_rotl(d, 16); d ^= c; \
+	  a += d; d = sw_rotl(d, 21); d ^= a; \
+	  c += b; b = sw_rotl(b, 17); b ^= c; c = sw_rotl(c, 32); }
+
+static unsigned int sw_keyed (const global_State *g, const char *str, size_t l) {
+  lua_Unsigned a = g->swkey[0] ^ 0x736f6d6570736575u;
+  lua_Unsigned b = g->swkey[1] ^ 0x646f72616e646f6du;
+  lua_Unsigned c = g->swkey[0] ^ 0x6c7967656e657261u;
+  lua_Unsigned d = g->swkey[1] ^ 0x7465646279746573u;
+  lua_Unsigned w;
+  size_t left = l;
+  for (; left >= 8; left -= 8, str += 8) {
+    memcpy(&w, str, 8);
+    d ^= w;
+    sw_round(a, b, c, d);
+    a ^= w;
+  }
+  w = 0;
+  memcpy(&w, str, left);
+  w |= (lua_Unsigned)l << 56;
+  d ^= w;
+  sw_round(a, b, c, d);
+  a ^= w;
+  c ^= 0xff;
+  sw_round(a, b, c, d);
+  sw_round(a, b, c, d);
+  sw_round(a, b, c, d);
+  a ^= b ^ c ^ d;
+  return cast(unsigned int, a ^ (a >> 32));
+}
+
+/* the hash by which a short string has its place in the string table */
+#define sw_place(g,ts)	((g)->swkeyed \
+	? sw_keyed(g, getstr(ts), (ts)->shrlen) : (ts)->hash)
+
+static void sw_key (lua_State *L) {
+  static SW_THREAD lua_Unsigned made = 0;
+  global_State *g = G(L);
+  size_t here = (size_t)&g, there = (size_t)L;
+  g->swkey[0] = ((lua_Unsigned)here * 0x9e3779b97f4a7c15u) ^ (lua_Unsigned)time(NULL) ^ ++made;
+  g->swkey[1] = ((lua_Unsigned)there * 0xc2b2ae3d27d4eb4fu) ^ (lua_Unsigned)clock();
+  g->swkeyed = 1;
+  luaS_resize(L, g->strt.size);
+}
+
+
+/*
 ** resizes the string table
 */
 void luaS_resize (lua_State *L, int newsize) {
@@ -81,7 +143,7 @@ void luaS_resize (lua_State *L, int newsize) {
     tb->hash[i] = NULL;
     while (p) {  /* for each node in the list */
       TString *hnext = p->u.hnext;  /* save next */
-      unsigned int h = lmod(p->hash, newsize);  /* new position */
+      unsigned int h = lmod(sw_place(G(L), p), newsize);  /* new position */
       p->u.hnext = tb->hash[h];  /* chain it */
       tb->hash[h] = p;
       p = hnext;
@@ -153,7 +215,7 @@ TString *luaS_createlngstrobj (lua_State *L, size_t l) {
 
 void luaS_remove (lua_State *L, TString *ts) {
   stringtable *tb = &G(L)->strt;
-  TString **p = &tb->hash[lmod(ts->hash, tb->size)];
+  TString **p = &tb->hash[lmod(sw_place(G(L), ts), tb->size)];
   while (*p != ts)  /* find previous element */
     p = &(*p)->u.hnext;
   *p = (*p)->u.hnext;  /* remove element from its list */
@@ -168,9 +230,11 @@ static TString *internshrstr (lua_State *L, const char *str, size_t l) {
   TString *ts;
   global_State *g = G(L);
   unsigned int h = luaS_hash(str, l, g->seed);
-  TString **list = &g->strt.hash[lmod(h, g->strt.size)];
+  unsigned int place = g->swkeyed ? sw_keyed(g, str, l) : h;
+  unsigned int walk = 0;
+  TString **list = &g->strt.hash[lmod(place, g->strt.size)];
   lua_assert(str != NULL);  /* otherwise 'memcmp'/'memcpy' are undefined */
-  for (ts = *list; ts != NULL; ts = ts->u.hnext) {
+  for (ts = *list; ts != NULL; ts = ts->u.hnext, walk++) {
     if (l == ts->shrlen &&
         (memcmp(str, getstr(ts), l * sizeof(char)) == 0)) {
       /* found! */
@@ -181,7 +245,12 @@ static TString *internshrstr (lua_State *L, const char *str, size_t l) {
   }
   if (g->strt.nuse >= g->strt.size && g->strt.size <= MAX_INT/2) {
     luaS_resize(L, g->strt.size * 2);
-    list = &g->strt.hash[lmod(h, g->strt.size)];  /* recompute with new size */
+    list = &g->strt.hash[lmod(place, g->strt.size)];  /* recompute with new size */
+  }
+  if (walk >= SW_LIST) {
+    sw_lua_far(walk);
+    if (!g->swkeyed) sw_key(L);
+    list = &g->strt.hash[lmod(sw_keyed(g, str, l), g->strt.size)];
   }
   ts = createstrobj(L, l, LUA_TSHRSTR, h);
   memcpy(getstr(ts), str, l * sizeof(char));

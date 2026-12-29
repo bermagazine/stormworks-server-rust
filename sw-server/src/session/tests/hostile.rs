@@ -12,7 +12,7 @@ use crate::prepare::Preparer;
 use crate::session::lab::Lab;
 
 /// Parts of a player's own: the name, the definition, the script.
-fn packs(parts: &[(&str, &str, &str)]) -> Vec<u8> {
+pub(super) fn packs(parts: &[(&str, &str, &str)]) -> Vec<u8> {
     let mut out = (parts.len() as u16).to_le_bytes().to_vec();
     for (name, definition, script) in parts {
         let part = [&1u32.to_le_bytes()[..], name.as_bytes(), b".xml\0", definition.as_bytes(), &[0, 1, 0], b"script.lua\0", &(script.len() as u32).to_le_bytes(), script.as_bytes()].concat();
@@ -64,6 +64,228 @@ fn a_barrel_of_no_length_does_not_hold_up_the_others() {
     let packed = packs(&[("z.gun", &part("Gun", 2), ""), ("z.barrel", &part("Barrel", 4), "")]);
     let vehicle = settled(definitions, &[("z.gun", [0, 0, 0]), ("z.barrel", [0, 1, 0])], &packed);
     both_come_back(&definitions(), &vehicle, &packed);
+}
+
+/// A spawn sent back to its workbench runs all its scripts' texts again:
+/// that is done where vehicles are read, for all of them as one document and
+/// once however often it is asked for, and they are not loaded before.
+#[test]
+fn what_is_sent_home_is_not_read_in_the_tick() {
+    let (mut s, cfg) = two_in_the_world();
+    s.set_definitions(definitions());
+    s.prepare_off_tick(1).unwrap();
+    let body = |x: i32| format!("<body unique_id=\"{x}\"><components><c><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\"/></o></c></components></body>");
+    let text = format!("<?xml version=\"1.0\"?><vehicle><bodies>{}{}{}</bodies></vehicle>", body(1), body(5), body(9));
+    let spawn = sw_proto::RequestSpawnVehicle { blob_90: sw_proto::pack::pack(text.as_bytes()), str_c0: b"Three".to_vec(), ..Default::default() };
+    tick(&mut s, &cfg, 2, 43, &[Message::RequestSpawnVehicle(spawn)]);
+    s.wait_for_prepared();
+    tick(&mut s, &cfg, 2, 43, &[]);
+    s.stream_now();
+    let there = |s: &Sessions| (s.world().unwrap().spawned().len(), s.world().unwrap().unloaded().len());
+    assert_eq!(there(&s), (3, 0));
+    let home = Request::Other { type_id: 29, body: [&1u32.to_le_bytes()[..], &[0]].concat() };
+    for _ in 0..3 {
+        tick(&mut s, &cfg, 2, 43, &[request(2, vec![home.clone(), home.clone()])]);
+        assert_eq!((there(&s), s.preparer.as_ref().unwrap().making()), ((0, 3), 1));
+    }
+    s.wait_for_prepared();
+    tick(&mut s, &cfg, 2, 43, &[]);
+    assert!(s.world().unwrap().unloaded().iter().all(|v| !v.streamed.making && !v.streamed.fresh && v.logic.is_some()));
+    // While one is being read none of its batch is loaded.
+    s.world.as_mut().unwrap().unloaded_mut()[1].streamed.making = true;
+    for _ in 0..70 {
+        tick(&mut s, &cfg, 2, 43, &[]);
+    }
+    assert_eq!(there(&s), (0, 3));
+    s.world.as_mut().unwrap().unloaded_mut()[1].is_made(None);
+    tick(&mut s, &cfg, 2, 43, &[]);
+    assert_eq!(there(&s), (3, 0));
+}
+
+/// What there is an end to is shared out by who spawned what: each
+/// vehicle is its player's, its bodies in the physics too, and one that is
+/// nobody's is its spawn's.
+#[test]
+fn a_vehicle_is_its_players_to_answer_for() {
+    with_backend(Backend::Bullet, || {
+        let (mut s, cfg) = two_in_the_world();
+        s.set_definitions(definitions());
+        s.set_physics(None);
+        let spawn = |x: f64| {
+            let transform = Transform { pos: [x, 3.0, -7.0], ..Transform::default() };
+            Message::RequestSpawnVehicle(sw_proto::RequestSpawnVehicle { blob_90: sw_proto::pack::pack(&raft()), str_c0: b"Raft".to_vec(), transform, ..Default::default() })
+        };
+        tick(&mut s, &cfg, 2, 43, &[spawn(40.0), spawn(60.0)]);
+        tick(&mut s, &cfg, 1, 42, &[spawn(80.0)]);
+        let one = Definition::cut("<vehicle><bodies><body unique_id=\"1\"><components><c><o r=\"1,0,0,0,1,0,0,0,1\"><vp/></o></c></components></body></bodies></vehicle>", Some(&mut definitions())).unwrap();
+        s.spawn_vehicles("Nobody's", one, Transform { pos: [100.0, 3.0, -7.0], ..Transform::default() }).unwrap();
+        s.stream_now();
+        let world = s.world().unwrap();
+        let payers: Vec<u64> = (1..=4).map(|id| world.record(id).unwrap().payer()).collect();
+        assert_eq!(payers, [43, 43, 42, crate::vehicle::NOBODYS | u64::from(world.record(4).unwrap().group_id)]);
+        let marks: Vec<Vec<u32>> = (1..=4).map(|id| s.physics_ref().unwrap().owner_marks(id)).collect();
+        assert!(marks.iter().all(|m| !m.is_empty() && m[0] != 0), "{marks:?}");
+        assert!(marks[0] == marks[1] && marks[0] != marks[2] && marks[2] != marks[3], "{marks:?}");
+    });
+}
+
+/// A vehicle with a script.
+fn scripted(catalog: &mut Catalog) -> Definition {
+    let part = packs(&[("scripted", "<definition type=\"66\" mass=\"1\" lua_filename=\"script.lua\"><voxels><voxel flags=\"1\"><position/></voxel></voxels></definition>", "function onTick() end")]);
+    let parts = catalog.unpack(1, &part);
+    assert!(catalog.brought().bring(1, 7, parts).is_empty());
+    catalog.see(1);
+    let text = "<vehicle><bodies><body unique_id=\"1\"><components><c d=\"scripted\"><o r=\"1,0,0,0,1,0,0,0,1\"><vp/></o></c></components></body></bodies></vehicle>";
+    Definition::parse(text, Some(catalog)).unwrap()
+}
+
+/// The memory of scripts is counted to whose vehicle it is, of all he asks
+/// for, and when a vehicle is read again; that of mods' parts by itself.
+#[test]
+fn a_players_scripts_share_their_memory() {
+    use crate::prepare::{prepare_safely, Came};
+    use crate::vehicle::{AsBuilt, Stages};
+    use sw_core::definition::{ComponentDefinition, Voxel, CLASS_MICROPROCESSOR};
+    use sw_script::room::{CHIPS, PARTS};
+    const HELD: usize = 300_000;
+    let (his, another) = (0x5157_1001, 0x5157_1002);
+    let mut catalog = definitions();
+    let voxels = vec![Voxel { position: [0; 3], flags: 1, shape: 0 }];
+    catalog.insert("microprocessor", ComponentDefinition { class: CLASS_MICROPROCESSOR, voxels, ..Default::default() });
+    let text = format!(
+        "<?xml version=\"1.0\"?><vehicle><bodies><body unique_id=\"1\"><components><c d=\"microprocessor\"><o r=\"1,0,0,0,1,0,0,0,1\"><microprocessor_definition width=\"1\" length=\"1\"><nodes/>\
+         <group><components><c type=\"56\"><object id=\"10\" script=\"s = string.rep('x', {HELD})\"/></c></components><components_bridge/></group></microprocessor_definition><vp/></o></c></components></body></bodies><logic_node_links/></vehicle>"
+    );
+    let packed = sw_proto::pack::pack(text.as_bytes());
+    let mut read = |by| prepare_safely(&packed, &Came { by, ..Came::default() }, Some(&mut catalog), &mut Stages::default(), || (), || ()).unwrap().definitions;
+    let holds = |of| CHIPS.room(of).players() / HELD;
+    let vehicles: Vec<Definition> = (0..3).flat_map(|_| read(his)).collect();
+    assert_eq!([holds(his), holds(another)], [3, 0]);
+    let others = read(another);
+    assert_eq!([holds(his), holds(another)], [3, 1]);
+    drop((vehicles, read(0)));
+    // As it was built.
+    let mut one = crate::vehicle::tests::small(1);
+    (one.owner, one.definition) = (another, others.into_iter().next().unwrap());
+    let made = AsBuilt::make_all(&[AsBuilt::of(&one, Default::default())], Some(&mut catalog));
+    assert!(made[0].1.is_some());
+    assert_eq!(holds(another), 2);
+
+    // A mod's part runs in the world only.
+    let (mut s, cfg) = two_in_the_world();
+    catalog.read_for(his);
+    let part = scripted(&mut catalog);
+    catalog.read_for(0);
+    s.set_definitions(catalog);
+    s.set_physics(None);
+    s.spawn_vehicles("Loose", vec![part], Transform { pos: [0.0, 50.0, 0.0], ..Transform::default() }).unwrap();
+    s.stream_now();
+    for _ in 0..3 {
+        tick(&mut s, &cfg, 2, 43, &[]);
+    }
+    assert!(PARTS.room(his).players() > 0 && PARTS.room(another).players() == 0);
+}
+
+/// The scripts of many vehicles of one player's share the time of a few,
+/// whichever spawn each is of.
+#[test]
+fn a_players_scripts_share_their_time() {
+    let (mut s, cfg) = two_in_the_world();
+    let mut catalog = definitions();
+    let one = scripted(&mut catalog).shared();
+    s.set_definitions(catalog);
+    s.set_physics(None);
+    let mut sharing = Vec::new();
+    for k in 0..5 {
+        let place = Transform { pos: [f64::from(k) * 3.0, 50.0, 0.0], ..Transform::default() };
+        let ids = s.spawn_vehicles("Loose", vec![one.clone()], place).unwrap();
+        s.world.as_mut().unwrap().record_mut(ids[0]).unwrap().owner = 43;
+        s.stream_now();
+        tick(&mut s, &cfg, 2, 43, &[]);
+        sharing.push(s.physics_ref().unwrap().players_sharing());
+    }
+    assert_eq!(sharing, [0, 0, 0, 1, 1]);
+}
+
+/// Vehicles that are sent home again and again are read again and again: the
+/// others of their batch, which may be anybody's, wait for the first time
+/// only, and not for ever for one that takes long. And who sends another's
+/// home does not have it read behind all that he asked for himself.
+#[test]
+fn what_is_read_again_and_again_does_not_keep_the_others_away() {
+    let (mut s, cfg) = two_in_the_world();
+    s.set_definitions(definitions());
+    s.prepare_off_tick(1).unwrap();
+    let body = |x: i32| format!("<body unique_id=\"{x}\"><components><c><o r=\"1,0,0,0,1,0,0,0,1\"><vp x=\"{x}\"/></o></c></components></body>");
+    let text = format!("<?xml version=\"1.0\"?><vehicle><bodies>{}{}{}</bodies></vehicle>", body(1), body(5), body(9));
+    let spawn = sw_proto::RequestSpawnVehicle { blob_90: sw_proto::pack::pack(text.as_bytes()), str_c0: b"Three".to_vec(), ..Default::default() };
+    tick(&mut s, &cfg, 2, 43, &[Message::RequestSpawnVehicle(spawn)]);
+    s.wait_for_prepared();
+    tick(&mut s, &cfg, 2, 43, &[]);
+    s.stream_now();
+    fn vehicle(s: &mut Sessions, id: u32) -> &mut crate::vehicle::Vehicle {
+        s.world.as_mut().unwrap().record_mut(id).unwrap()
+    }
+    let loaded = |s: &Sessions| (1..=3).filter(|id| s.world().unwrap().spawned().iter().any(|v| v.id == *id)).collect::<Vec<u32>>();
+    let ticks = |s: &mut Sessions, n: u32| (0..n).for_each(|_| _ = tick(s, &cfg, 2, 43, &[]));
+    let home = Request::Other { type_id: 29, body: [&1u32.to_le_bytes()[..], &[0]].concat() };
+    let sent_home = |s: &mut Sessions, peer: u16, account: u64| {
+        tick(s, &cfg, peer, account, &[request(peer, vec![home.clone()])]);
+        let whose = vehicle(s, 1).streamed.fresh_for;
+        s.wait_for_prepared();
+        tick(s, &cfg, 2, 43, &[]);
+        assert!(loaded(s).is_empty());
+        // 1 and 2 take long to read.
+        [1, 2].into_iter().for_each(|id| vehicle(s, id).streamed.making = true);
+        whose
+    };
+    assert_eq!(sent_home(&mut s, 2, 43), 43);
+    ticks(&mut s, 70);
+    // Made, and sent home at once again.
+    vehicle(&mut s, 1).is_made(None);
+    vehicle(&mut s, 1).streamed.making = true;
+    ticks(&mut s, 2);
+    assert!(loaded(&s).is_empty(), "2 was not made yet");
+    vehicle(&mut s, 2).is_made(None);
+    vehicle(&mut s, 2).streamed.making = true;
+    ticks(&mut s, 2);
+    assert_eq!(loaded(&s), [3]);
+    vehicle(&mut s, 2).is_made(None);
+    ticks(&mut s, 2);
+    assert_eq!(loaded(&s), [2, 3]);
+    vehicle(&mut s, 1).is_made(None);
+    ticks(&mut s, 2);
+    assert_eq!(loaded(&s), [1, 2, 3]);
+
+    let group = vehicle(&mut s, 1).group_id;
+    assert_eq!(sent_home(&mut s, 1, 42), crate::vehicle::NOBODYS | u64::from(group));
+    ticks(&mut s, 1000);
+    assert!(loaded(&s).is_empty());
+    ticks(&mut s, 300);
+    assert_eq!(loaded(&s), [3]);
+}
+
+/// Copies of one vehicle with a script each run its text as they are
+/// loaded: that is done where vehicles are read too.
+#[test]
+fn copies_run_their_scripts_apart_from_the_tick() {
+    let (mut s, cfg) = two_in_the_world();
+    let mut catalog = definitions();
+    let one = scripted(&mut catalog).shared();
+    s.set_definitions(catalog);
+    s.prepare_off_tick(1).unwrap();
+    s.spawn_vehicles("Three", vec![one.clone(), one.clone(), one], Transform::default()).unwrap();
+    let waits = (0..70).any(|_| {
+        tick(&mut s, &cfg, 2, 43, &[]);
+        s.preparer.as_ref().unwrap().making() > 0
+    });
+    let world = s.world().unwrap();
+    assert!(waits && world.spawned().is_empty());
+    assert!(world.unloaded().iter().all(|v| v.streamed.making && v.asleep()));
+    s.wait_for_prepared();
+    tick(&mut s, &cfg, 2, 43, &[]);
+    let world = s.world().unwrap();
+    assert!(world.spawned().len() == 3 && world.spawned().iter().all(|v| !v.asleep() && v.logic.as_ref().is_some_and(|l| l.has_scripts())));
 }
 
 /// Every kind of part of the game's, three in a row, turned by noughts, as a

@@ -212,7 +212,7 @@ pub fn skin(hull: &Hull, block: i32) -> (Vec<Face>, f32) {
     ordered.sort_unstable();
     for cell in ordered {
         for (way, step) in WAYS.iter().enumerate() {
-            if cells.contains(&[cell[0] + step[0], cell[1] + step[1], cell[2] + step[2]]) {
+            if cells.contains(&crate::blueprint::next_cell(cell, *step)) {
                 continue;
             }
             let piece = pieces.entry((cell.map(|v| v.div_euclid(block)), way)).or_insert((0.0, [0.0; 3]));

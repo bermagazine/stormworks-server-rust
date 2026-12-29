@@ -52,7 +52,7 @@ mod movables;
 mod rooms;
 pub(crate) use animals::Struck;
 pub(crate) use characters::{extinguisher, Place as CharacterPlace};
-pub(crate) use movables::{has_movable, placeable, read_movable_blob};
+pub(crate) use movables::{has_movable, placeable, placeable_as, read_movable_blob, throwable};
 pub(crate) use characters::Live as CharacterLive;
 pub(crate) use characters::SeatAt;
 pub(crate) use characters::seat_at_of;
@@ -156,6 +156,24 @@ struct Body {
     moving: bool,
 }
 
+/// Where to find the vehicles and their pieces: there may be hundreds, each
+/// looked for in every tick.
+#[derive(Default)]
+struct Places {
+    vehicles: HashMap<u32, usize>,
+    pieces: HashMap<BodyId, usize>,
+}
+
+impl Places {
+    fn of(&self, vehicle: u32) -> Option<usize> {
+        self.vehicles.get(&vehicle).copied()
+    }
+
+    fn piece(&self, id: BodyId) -> Option<usize> {
+        self.pieces.get(&id).copied()
+    }
+}
+
 struct Piece {
     id: BodyId,
     /// Its centre of mass, in the vehicle's grid, and what it weighs.
@@ -213,9 +231,16 @@ pub struct Physics {
     /// Every piece of every vehicle, as (vehicle's place in `bodies`,
     /// piece): what a wheel's ray names a vehicle it meets by.
     rigid: Vec<(usize, usize)>,
+    /// Where each of these is in `rigid`, and each vehicle in `bodies`.
+    places: Places,
     /// Every body of the vehicles' moving parts (balls, leaves, blades),
     /// which a wheel's ray names from [`FIRST_PART`] on.
     part_bodies: Vec<BodyId>,
+    /// How many of these are vehicles'; the trees' follow.
+    vehicle_parts: usize,
+    /// How many bodies were put into these lists so far.
+    #[cfg(test)]
+    pub(crate) indexed: usize,
     /// Room for the frames of a vehicle's pieces and bodies, kept from
     /// tick to tick.
     piece_frames: Vec<BodyFrame>,
@@ -237,6 +262,8 @@ pub struct Physics {
     /// that tick one after the other, and the tick they met
     /// ([`Physics::tick_batch`]).
     logic_pairs: sw_core::hash::HashMap<(u32, u32), u32>,
+    /// The time the scripts of each player's vehicles may take together.
+    players: sw_core::chip::players::Players,
     /// The world's drill rods and the oil rigs' grips on them (`oil_rig`).
     pub(crate) rigs: oil_rig::Rigs,
     /// The world's oil deposits, which the well heads draw from; the
@@ -557,7 +584,11 @@ impl Physics {
             prepared: None,
             bodies: Vec::new(),
             rigid: Vec::new(),
+            places: Places::default(),
             part_bodies: Vec::new(),
+            vehicle_parts: 0,
+            #[cfg(test)]
+            indexed: 0,
             piece_frames: Vec::new(),
             frames: Vec::new(),
             tool_presses: Vec::new(),
@@ -567,6 +598,7 @@ impl Physics {
             board: Board::default(),
             connections: connection::Connections::default(),
             logic_pairs: Default::default(),
+            players: Default::default(),
             rigs: oil_rig::Rigs::default(),
             oil: sw_core::oil::Oil::default(),
             pace: Pace::new(sw_core::space::backend::bullet_rate(), false),
@@ -809,16 +841,34 @@ impl Physics {
 
     fn index_rigid(&mut self) {
         self.rigid.clear();
-        self.part_bodies.clear();
-        for (at, body) in self.bodies.iter().enumerate() {
-            self.rigid.extend((0..body.pieces.len()).map(|piece| (at, piece)));
-            self.part_bodies.extend(body.parts.bodies());
+        self.places.vehicles.clear();
+        self.places.pieces.clear();
+        self.vehicle_parts = 0;
+        self.board.owners.clear();
+        self.index_from(0);
+    }
+
+    /// The same when only the vehicles from this place on are new.
+    fn index_from(&mut self, first: usize) {
+        self.part_bodies.truncate(self.vehicle_parts);
+        #[cfg(test)]
+        {
+            self.indexed += self.bodies.len() - first;
         }
+        for (at, body) in self.bodies.iter().enumerate().skip(first) {
+            self.places.vehicles.entry(body.vehicle).or_insert(at);
+            for (piece, p) in body.pieces.iter().enumerate() {
+                self.places.pieces.insert(p.id, self.rigid.len());
+                self.rigid.push((at, piece));
+            }
+            self.part_bodies.extend(body.parts.bodies());
+            // Every body of a vehicle carries an owner record with the
+            // vehicle's id, its parts' too (`parts::Placed::vehicle_kind_bodies`).
+            self.board.owners.extend(body.ids.iter().copied().chain(body.parts.bodies()).map(|id| (id, body.vehicle)));
+        }
+        self.vehicle_parts = self.part_bodies.len();
         // A fallen tree gives under a wheel as a part's body does.
         self.part_bodies.extend(self.trees.trunks());
-        // Every body of a vehicle carries an owner record with the
-        // vehicle's id, its parts' too (`parts::Placed::vehicle_kind_bodies`).
-        self.board.owners = self.bodies.iter().flat_map(|b| b.ids.iter().copied().chain(b.parts.bodies()).map(move |id| (id, b.vehicle))).collect();
     }
 
     /// Consume class 2's pending blade-body rebuild after its logic step.
@@ -962,9 +1012,9 @@ impl Physics {
         // then each rigid body moved by the record's transform times the
         // inverse of the one read, 0x1404E4FB0 ..), before its parts are
         // put on them.
-        let reloaded = vehicle.streamed.saved.take();
-        if let Some(saved) = &reloaded {
-            self.restore(&body, saved, &vehicle.transform);
+        let reloaded = vehicle.streamed.saved.take().map(|saved| saved.put_at(&vehicle.transform));
+        for (piece, kept) in reloaded.iter().flat_map(|saved| body.pieces.iter().zip(&saved.pieces)) {
+            self.put_body(piece.id, kept);
         }
         if let Some(logic) = vehicle.logic.as_ref().filter(|logic| parts::any(logic.moving(), logic.drive(), bullet)) {
             let ropes = vehicle.definition.assembly.as_ref().map_or(&[][..], |a| &a.ropes[..]);
@@ -978,6 +1028,17 @@ impl Physics {
             let more: Vec<BodyId> = body.bogies.bodies().collect();
             body.ids.extend(more);
         }
+        // The parts' own bodies too, once their joints are made.
+        if let (Some(saved), Some(logic)) = (&reloaded, vehicle.logic.as_mut()) {
+            for (kind, index, kept) in &saved.parts.bodies {
+                let index = *index as usize;
+                let id = if *kind == crate::streamer::PartKind::Bogie { body.bogies.body(index) } else { body.parts.body(*kind, index) };
+                if let Some(id) = id {
+                    self.put_body(id, kept);
+                }
+            }
+            parts::put_back(&mut self.space, &body.parts, &saved.parts.ropes, logic.moving_mut());
+        }
         // A vehicle that flies gets the air's slowing and the gravity of
         // its height (`sw_core::space::Space::set_flying`).
         if vehicle.logic.as_ref().is_some_and(|logic| logic.drive().flies()) {
@@ -985,7 +1046,11 @@ impl Physics {
                 self.space.set_flying(id, true);
             }
         }
+        for id in body.ids() {
+            self.space.set_owner(id, vehicle.payer());
+        }
         self.bodies.push(body);
+        self.index_from(self.bodies.len() - 1);
         self.place_magalls(self.bodies.len() - 1, vehicle);
         drop(timed);
         let timed = sw_core::prof::zone(sw_core::prof::Zone::AddFirst);
@@ -1021,7 +1086,6 @@ impl Physics {
         }
         drop(timed);
         let _timed = sw_core::prof::zone(sw_core::prof::Zone::AddIndex);
-        self.index_rigid();
         self.connections.add(vehicle);
         if let Some(body) = self.bodies.last() {
             self.ropes.add(vehicle, body, first_spawn, &mut self.space);
@@ -1045,7 +1109,7 @@ impl Physics {
     /// body of a vehicle - its pieces, then its parts' (blades last).
     #[cfg(test)]
     pub(crate) fn spins(&self, vehicle_id: u32) -> Vec<([f64; 3], [f64; 3])> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle_id) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle_id).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.ids().filter_map(|id| self.space.frame(id)).map(|f| (f.spin, f.centre)).collect()
     }
 
@@ -1053,14 +1117,14 @@ impl Physics {
     /// diagonal as Bullet holds them.
     #[cfg(test)]
     pub(crate) fn inertias(&self, vehicle_id: u32) -> Vec<Option<(f64, [f64; 3])>> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle_id) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle_id).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.ids().map(|id| self.space.bullet_inertia(id)).collect()
     }
 
     /// Whether each body of a vehicle (pieces, then parts) is asleep.
     #[cfg(test)]
     pub(crate) fn asleep(&self, vehicle_id: u32) -> Vec<bool> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle_id) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle_id).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.ids().filter_map(|id| self.space.frame(id)).map(|f| f.asleep).collect()
     }
 
@@ -1068,48 +1132,86 @@ impl Physics {
     /// records, those of scripts too, and its transponders go with it, its
     /// number is not used again.
     pub fn forget(&mut self, vehicle_id: u32) {
-        self.remove(vehicle_id);
-        self.ropes.forget(vehicle_id);
-        self.board.drop_beacons(vehicle_id);
+        self.forget_all(&[vehicle_id]);
+    }
+
+    /// The same of all of these.
+    pub fn forget_all(&mut self, vehicles: &[u32]) {
+        self.remove_all(vehicles);
+        for &vehicle_id in vehicles {
+            self.ropes.forget(vehicle_id);
+            self.board.drop_beacons(vehicle_id);
+        }
     }
 
     pub fn remove(&mut self, vehicle_id: u32) {
-        self.set_age(vehicle_id, 0);
-        self.connections.remove(vehicle_id, &mut self.space);
-        // Its oil rig parts let go of their rods (`sub_1404521B0`'s side).
-        self.rigs_forget(vehicle_id);
-        self.ropes.remove(vehicle_id, &mut self.space);
-        self.board.keep_beacons(vehicle_id);
-        if let Some(at) = self.bodies.iter().position(|body| body.vehicle == vehicle_id) {
+        self.remove_all(&[vehicle_id]);
+    }
+
+    /// Takes these vehicles out, one after the other.
+    pub fn remove_all(&mut self, vehicles: &[u32]) {
+        let mut gone = Vec::new();
+        if vehicles.len() > 1 {
+            let bodies: Vec<BodyId> = vehicles.iter().filter_map(|v| self.places.of(*v)).flat_map(|at| self.bodies[at].ids()).collect();
+            self.space.forget_pairs(&bodies);
+        }
+        for &vehicle_id in vehicles {
+            self.set_age(vehicle_id, 0);
+            self.connections.remove(vehicle_id, &mut self.space);
+            // Its oil rig parts let go of their rods (`sub_1404521B0`'s side).
+            self.rigs_forget(vehicle_id);
+            self.ropes.remove(vehicle_id, &mut self.space);
+            self.board.keep_beacons(vehicle_id);
+            let Some(at) = self.places.vehicles.remove(&vehicle_id) else { continue };
             self.drop_magalls(at);
             for weld in self.bodies[at].welds.drain(..).flatten() {
                 self.space.remove_joint(weld);
             }
-            for id in self.bodies.remove(at).ids() {
+            for id in self.bodies[at].ids() {
                 self.space.remove(id);
             }
-            self.index_rigid();
+            gone.push(at);
         }
+        if gone.is_empty() {
+            return;
+        }
+        gone.sort_unstable();
+        let (mut at, mut next) = (0, gone.iter().peekable());
+        self.bodies.retain(|_| {
+            at += 1;
+            next.next_if(|gone| **gone == at - 1).is_none()
+        });
+        self.index_rigid();
     }
 
-    /// What a vehicle's state file keeps of its pieces' rigid bodies
-    /// (`physics` of each body, `sub_1403C82B0` with flags 2), each number
-    /// written to six decimals and read back. Empty for a vehicle not in
-    /// the world.
-    pub fn saved_pieces(&self, vehicle_id: u32) -> Vec<crate::streamer::Piece> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle_id) else { return Vec::new() };
-        body.pieces
-            .iter()
-            .filter_map(|p| self.space.frame(p.id))
-            .map(|f| crate::streamer::Piece::written(f.centre, f.rotation, f.velocity, f.spin))
-            .collect()
+    /// What a vehicle's state file keeps of its rigid bodies: its pieces'
+    /// (`physics` of each body, `sub_1403C82B0` with flags 2) and its
+    /// parts', not yet through text ([`crate::streamer::Saved::written`]).
+    /// `None` for a vehicle not in the world.
+    pub fn bodies_to_keep(&self, vehicle_id: u32) -> Option<(Vec<crate::streamer::Piece>, crate::streamer::Parts)> {
+        self.places.of(vehicle_id).map(|at| self.kept_of(&self.bodies[at]))
+    }
+
+    /// The same of every vehicle in the world.
+    pub fn all_bodies_to_keep(&self) -> impl Iterator<Item = (u32, (Vec<crate::streamer::Piece>, crate::streamer::Parts))> + '_ {
+        self.bodies.iter().map(|body| (body.vehicle, self.kept_of(body)))
+    }
+
+    fn kept_of(&self, body: &Body) -> (Vec<crate::streamer::Piece>, crate::streamer::Parts) {
+        let of = |id: BodyId| {
+            let f = self.space.frame(id)?;
+            Some(crate::streamer::Piece { centre: f.centre, rotation: f.rotation, velocity: f.velocity.map(|v| v as f32), spin: f.spin.map(|v| v as f32) })
+        };
+        let bogies = body.bogies.boxes.iter().enumerate().filter_map(|(i, made)| Some((crate::streamer::PartKind::Bogie, i as u32, made.as_ref()?.0)));
+        let bodies = body.parts.kept_bodies().chain(bogies).filter_map(|(kind, index, id)| Some((kind, index, of(id)?))).collect();
+        (body.pieces.iter().filter_map(|p| of(p.id)).collect(), crate::streamer::Parts { bodies, ropes: body.parts.kept_ropes(&self.space) })
     }
 
     /// How fast a vehicle's heaviest piece moves (the body `L+660`'s
     /// rigid body), for the streamer's boxes; zero for one not in the
     /// world. The first of equal ones.
     pub fn heaviest_speed(&self, vehicle_id: u32) -> [f64; 3] {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle_id) else { return [0.0; 3] };
+        let Some(body) = self.places.of(vehicle_id).map(|at| &self.bodies[at]) else { return [0.0; 3] };
         let mut heaviest: Option<&Piece> = None;
         for p in &body.pieces {
             if heaviest.map_or(true, |h| p.mass > h.mass) {
@@ -1119,25 +1221,9 @@ impl Physics {
         heaviest.and_then(|p| self.space.frame(p.id)).map_or([0.0; 3], |f| f.velocity.map(|v| f64::from(v as f32)))
     }
 
-    /// Puts the pieces of a vehicle just put into the world where its
-    /// state file has them: each moved by the vehicle's transform now
-    /// times the inverse of the one the file holds (identical unless the
-    /// vehicle was moved while it was let go), with the speeds the file
-    /// holds.
-    fn restore(&mut self, body: &Body, saved: &crate::streamer::Saved, now: &sw_proto::Transform) {
-        let moved = saved.transform != *now;
-        let back = [-saved.transform.rot[0], -saved.transform.rot[1], -saved.transform.rot[2], saved.transform.rot[3]];
-        let turn = crate::vehicle::multiply(now.rot, back);
-        for (piece, kept) in body.pieces.iter().zip(&saved.pieces) {
-            let (mut centre, mut rotation) = (kept.centre, kept.rotation);
-            if moved {
-                let from = [0, 1, 2].map(|k| kept.centre[k] - saved.transform.pos[k]);
-                let w = crate::vehicle::rotate(turn, from);
-                centre = [0, 1, 2].map(|k| now.pos[k] + w[k]);
-                rotation = crate::vehicle::multiply(turn, kept.rotation);
-            }
-            self.space.set_frame(piece.id, centre, rotation, kept.velocity.map(f64::from), kept.spin.map(f64::from));
-        }
+    /// Puts a body where a state file has it, going as it did.
+    fn put_body(&mut self, id: BodyId, kept: &crate::streamer::Piece) {
+        self.space.set_frame(id, kept.centre, kept.rotation, kept.velocity.map(f64::from), kept.spin.map(f64::from));
     }
 
     /// The body of a vehicle: the one at `next` when the vehicles come in
@@ -1146,7 +1232,7 @@ impl Physics {
     fn body_of(&self, next: usize, vehicle_id: u32) -> Option<usize> {
         match self.bodies.get(next) {
             Some(body) if body.vehicle == vehicle_id => Some(next),
-            _ => self.bodies.iter().position(|body| body.vehicle == vehicle_id),
+            _ => self.places.of(vehicle_id),
         }
     }
 
@@ -1244,6 +1330,7 @@ impl Physics {
         let before = sw_core::prof::zone(sw_core::prof::Zone::LogicBefore);
         let mut told = Vec::new();
         let mut next = 0;
+        self.players.begin(vehicles, |v| Some((v.payer(), v.logic.as_mut()?)));
         self.ensure_rails(vehicles);
         self.pass_connections(vehicles);
         self.pass_docks(vehicles);
@@ -1407,7 +1494,7 @@ impl Physics {
             (Some(at), _, Some(frames)) | (None, Some(at), Some(frames)) => {
                 let own = &self.bodies[at].ids;
                 let looking = Looking { space: &self.space, board: &self.board, own, piece_of: &self.bodies[at].piece_of, vehicle: vehicle.id, wind_seen: Default::default(), out: Default::default() };
-                let around = Around { space: &self.space, own, bodies: &self.bodies, rigid: &self.rigid, parts: &self.part_bodies, looking };
+                let around = Around { space: &self.space, own, bodies: &self.bodies, rigid: &self.rigid, places: &self.places, parts: &self.part_bodies, looking };
                 let stir = plan.full.is_some() && plan.stir;
                 let said = vehicle.tick_logic_bodies(tick, Some((&frames[..], &around)), stir);
                 (said, around.looking.out)
@@ -1751,7 +1838,7 @@ impl Physics {
     /// box, in the world's axes, holds that one - for a turned vehicle a
     /// little more (UNVERIFIED by how much, at the area's edge).
     pub fn vehicle_box(&self, vehicle_id: u32) -> Option<([f64; 3], [f64; 3])> {
-        let body = self.bodies.iter().find(|b| b.vehicle == vehicle_id)?;
+        let body = self.places.of(vehicle_id).map(|at| &self.bodies[at])?;
         let mut out: Option<([f64; 3], [f64; 3])> = None;
         for piece in &body.pieces {
             let Some((low, high)) = self.space.bounds(piece.id) else { continue };
@@ -1845,7 +1932,7 @@ impl Physics {
         let _whole = sw_core::prof::zone(sw_core::prof::Zone::Step);
         let before = sw_core::prof::zone(sw_core::prof::Zone::StepBefore);
         if tick % TILES_PERIOD_TICKS == 0 {
-            let moving = |v: &&Vehicle| self.bodies.iter().any(|b| b.vehicle == v.id && b.moving);
+            let moving = |v: &&Vehicle| self.places.of(v.id).is_some_and(|at| self.bodies[at].moving);
             let places: Vec<[f64; 3]> = vehicles.iter().filter(moving).map(|v| v.transform.pos).collect();
             // Where their speed takes them in a few seconds.
             let soon: Vec<[f64; 3]> = match self.rom {
@@ -1853,7 +1940,7 @@ impl Physics {
                     .iter()
                     .filter(moving)
                     .filter_map(|v| {
-                        let body = self.bodies.iter().find(|b| b.vehicle == v.id)?;
+                        let body = self.places.of(v.id).map(|at| &self.bodies[at])?;
                         let velocity = self.space.frame(body.pieces.first()?.id)?.velocity;
                         Some(std::array::from_fn(|k| v.transform.pos[k] + velocity[k] * AHEAD_SECONDS))
                     })
@@ -2019,7 +2106,7 @@ impl Physics {
     /// [`Physics::step`] puts in the message 18 it sends.
     #[cfg(test)]
     pub(crate) fn wheel_frames(&self, vehicle: u32) -> Vec<Option<([f64; 3], [f32; 4])>> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.told_wheels.clone()
     }
 
@@ -2055,7 +2142,7 @@ impl Physics {
         let calls = s.calls;
         s.rest.retain(|_, until| calls.wrapping_sub(*until) > u32::MAX / 2);
         let error = |key: &Key| -> Option<f64> {
-            let body = self.bodies.iter().find(|b| b.vehicle == key.0)?;
+            let body = self.places.of(key.0).map(|at| &self.bodies[at])?;
             let j = (*body.joints.get(key.1)?)?;
             Some(self.space.joint_error(j)?[0])
         };
@@ -2170,7 +2257,7 @@ impl Physics {
     /// radians): its links', then its class-4 wheels' hinges. For prints.
     #[cfg(test)]
     pub(crate) fn joint_errors(&self, vehicle: u32) -> (Vec<(Option<[usize; 2]>, Option<[f64; 2]>)>, Vec<Option<[f64; 2]>>) {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return Default::default() };
+        let Some(body) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return Default::default() };
         let links = body.joints.iter().enumerate().map(|(i, j)| (body.links.get(i).copied(), j.and_then(|j| self.space.joint_error(j)))).collect();
         let discs = body.parts.disc_joints().map(|j| j.and_then(|j| self.space.joint_error(j))).collect();
         (links, discs)
@@ -2179,14 +2266,14 @@ impl Physics {
     /// The class-4 wheels' hinge motors as Bullet holds them.
     #[cfg(test)]
     pub(crate) fn disc_motors(&self, vehicle: u32) -> Vec<Option<[f64; 7]>> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.parts.disc_joints().map(|j| j.and_then(|j| self.space.motor_state(j))).collect()
     }
 
     /// Each body's damping (pieces, then parts), as the world holds it.
     #[cfg(test)]
     pub(crate) fn dampings(&self, vehicle: u32) -> Vec<Option<(f64, f64)>> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.ids().map(|id| self.space.damping_of(id)).collect()
     }
 
@@ -2203,7 +2290,7 @@ impl Physics {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn budget(&self, vehicle: u32) -> Vec<(BodyId, bool, Option<[f64; 3]>, Option<sw_core::space::Frame>, Option<(f64, [f64; 3])>, Vec<([f64; 3], [f64; 3], [f64; 3])>, Vec<([f64; 3], [f64; 3], Option<BodyId>)>, Option<([f64; 3], [f64; 3])>)> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.ids()
             .map(|id| {
                 let piece = body.pieces.iter().find(|p| p.id == id);
@@ -2212,12 +2299,24 @@ impl Physics {
             .collect()
     }
 
+    /// How many players' vehicles share the time for their scripts.
+    #[cfg(test)]
+    pub(crate) fn players_sharing(&self) -> usize {
+        self.players.sharing()
+    }
+
+    /// The marks of a vehicle's bodies' owner (`Space::owner_mark`).
+    #[cfg(test)]
+    pub(crate) fn owner_marks(&self, vehicle: u32) -> Vec<u32> {
+        self.bodies.iter().filter(|b| b.vehicle == vehicle).flat_map(|b| b.ids()).map(|id| self.space.owner_mark(id)).collect()
+    }
+
     /// Of each piece of a vehicle: the mass its parts' forces are bounded
     /// by (`M`), its own mass and the mass the world gives its body. For
     /// prints.
     #[cfg(test)]
     pub(crate) fn masses(&self, vehicle: u32) -> Vec<[f64; 3]> {
-        let Some(body) = self.bodies.iter().find(|b| b.vehicle == vehicle) else { return Vec::new() };
+        let Some(body) = self.places.of(vehicle).map(|at| &self.bodies[at]) else { return Vec::new() };
         body.pieces.iter().map(|p| [p.group, p.mass, self.space.frame(p.id).map_or(0.0, |f| f.mass)]).collect()
     }
 
@@ -2225,6 +2324,12 @@ impl Physics {
     /// ([`ropes::Ropes::tell_spawn`]).
     pub(crate) fn tell_spawn_ropes(&mut self, vehicles: &[&Vehicle]) -> Vec<Event> {
         self.ropes.tell_spawn(vehicles)
+    }
+
+    /// The events that tell of the ropes, nets and sails there are on
+    /// `vehicle` ([`ropes::Ropes::tell_again`]).
+    pub fn ropes_on(&self, vehicle: u32) -> Vec<sw_proto::Event> {
+        self.ropes.tell_again(vehicle)
     }
 
     /// Every rope, net and sail, for who joins (event 65).
@@ -2306,7 +2411,7 @@ impl Physics {
     /// as a wheel's is made.
     #[cfg(test)]
     pub(crate) fn put_ghost(&mut self, vehicle: u32, at: [f64; 3], radius: f64) -> bool {
-        let Some(id) = self.bodies.iter().find(|b| b.vehicle == vehicle).and_then(|b| b.pieces.first()).map(|p| p.id) else { return false };
+        let Some(id) = self.places.of(vehicle).map(|at| &self.bodies[at]).and_then(|b| b.pieces.first()).map(|p| p.id) else { return false };
         self.space.add_ghost(id, radius, at, &[id]).is_some()
     }
 
@@ -2508,17 +2613,25 @@ impl Physics {
     }
 }
 
+/// How far from the middle of the world, in tiles, there is ground: the
+/// farthest of its two maps ends at 248. What is flung out of it at any
+/// speed has no sea floor made under every tile it passes.
+const LAST_TILE: f64 = 1000.0;
+
 /// The tiles along one axis a place at `v` is on, and the one beyond the
-/// edge it is within `margin` of.
+/// edge it is within `margin` of; none out of the world.
 fn tiles_near(v: f64, margin: f64) -> Vec<i32> {
     let tile = (v / TILE).round();
+    if !(tile.abs() <= LAST_TILE) {
+        return Vec::new();
+    }
     let from_middle = v - tile * TILE;
     let mut tiles = vec![tile as i32];
     if from_middle > TILE / 2.0 - margin {
-        tiles.push((tile as i32).saturating_add(1));
+        tiles.push(tile as i32 + 1);
     }
     if from_middle < -TILE / 2.0 + margin {
-        tiles.push((tile as i32).saturating_sub(1));
+        tiles.push(tile as i32 - 1);
     }
     tiles
 }
@@ -2582,6 +2695,7 @@ struct Around<'a> {
     own: &'a [BodyId],
     bodies: &'a [Body],
     rigid: &'a [(usize, usize)],
+    places: &'a Places,
     parts: &'a [BodyId],
     /// What its sensors see.
     looking: Looking<'a>,
@@ -2610,7 +2724,7 @@ impl Surroundings for Around<'_> {
             contact.place = Some((g.origin, g.rotation()));
         }
         let at = [0, 1, 2].map(|i| from[i] + f64::from(direction[i]) * hit.distance);
-        let found = hit.body.and_then(|other| self.rigid.iter().position(|&(at, piece)| self.bodies[at].pieces[piece].id == other));
+        let found = hit.body.and_then(|other| self.places.piece(other));
         if let Some(index) = found {
             let (at_body, piece) = self.rigid[index];
             let piece = &self.bodies[at_body].pieces[piece];
@@ -2791,13 +2905,12 @@ pub(crate) mod tests {
         let id = physics.bodies[0].pieces[0].id;
         let before = physics.space.frame(id).unwrap();
         assert!(before.velocity[1] < -3.0, "it falls: {:?}", before.velocity);
-        let pieces = physics.saved_pieces(7);
-        assert_eq!(pieces.len(), 1);
-        assert_eq!(pieces[0].centre, before.centre.map(crate::streamer::through_text));
-        let t = vehicles[0].transform;
-        let transform = Transform { pos: t.pos.map(crate::streamer::through_text), rot: t.rot.map(crate::streamer::through_text32) };
+        let (pieces, parts) = physics.bodies_to_keep(7).unwrap();
+        let saved = crate::streamer::Saved { transform: vehicles[0].transform, pieces, parts }.written();
+        assert_eq!(saved.pieces.len(), 1);
+        assert_eq!(saved.pieces[0].centre, before.centre.map(crate::streamer::through_text));
         physics.remove(7);
-        vehicles[0].streamed.saved = Some(crate::streamer::Saved { transform, pieces: pieces.clone() });
+        vehicles[0].streamed.saved = Some(saved);
         vehicles[0].first_spawn = false;
         assert!(physics.add(&mut vehicles[0]));
         assert!(vehicles[0].streamed.saved.is_none(), "read once");
@@ -4351,6 +4464,23 @@ pub(crate) mod tests {
             let bodies = sw_core::blueprint::Blueprint::parse(&read.xml).map_or(0, |plan| plan.bodies.len());
             for skin in [false, true] {
                 under_way(&format!("sample {index} ({bodies} bodies)"), &read.xml, &mut catalog, skin);
+            }
+        }
+    }
+
+    /// What was flung out of the world has no sea floor laid out under it:
+    /// the numbers of its tiles, by four, are more than an i32 holds.
+    #[test]
+    fn no_ground_is_laid_out_of_the_world() {
+        assert_eq!(tiles_near(248_000.0, TILE_MARGIN), [248]);
+        let rom = std::env::var("SW_GAME_ROM").ok().map(std::path::PathBuf::from);
+        let mut physics = Physics::new(rom, Vec::new());
+        for far in [1e12, -1e12, 1_000_600.0, 1e300, f64::INFINITY, f64::NAN] {
+            assert_eq!(tiles_near(far, TILE_MARGIN), [], "{far}");
+            for place in [[far, 0.0, 0.0], [0.0, 0.0, far], [far; 3]] {
+                physics.want_ground(place);
+                physics.ground_ahead(place);
+                assert!(physics.wanted.is_empty(), "{far}");
             }
         }
     }
@@ -5980,5 +6110,52 @@ mod invisible_parts {
             // Now through it.
             assert!(down > 1.0, "they stood on the floor: {down} m down");
         }
+    }
+}
+
+#[cfg(test)]
+impl Physics {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        let b = &self.board;
+        let mut out = vec![
+            ("Physics.space vehicles", self.space.counts().0),
+            ("Physics.space moving", self.space.counts().1),
+            ("Physics.wanted", self.wanted.len()),
+            ("Physics.bodies", self.bodies.len()),
+            ("Physics.rigid", self.rigid.len()),
+            ("Physics.part_bodies", self.part_bodies.len()),
+            ("Physics.tool_presses", self.tool_presses.len()),
+            ("Physics.own_requests", self.own_requests.len()),
+            ("Physics.own_due", self.own_due.len()),
+            ("Physics.notes", self.notes.len()),
+            ("Physics.logic_pairs", self.logic_pairs.len()),
+            ("Physics.ground_pieces", self.ground_pieces.len()),
+            ("Physics.new_ground", self.new_ground.len()),
+            ("Physics.fired", self.fired.len()),
+            ("Physics.animals", self.animals.iter().count()),
+            ("Physics.creatures", self.creatures.iter().count()),
+            ("Physics.heard", self.heard.len()),
+            ("Physics.fishes", self.fishes.len()),
+            ("Physics.lines", self.lines.len()),
+            ("Physics.stuck", damage::stuck_len()),
+            ("Board.persons", b.persons.len()),
+            ("Board.targets", b.targets.len()),
+            ("Board.blasts", b.blasts.len()),
+            ("Board.sonar_sources", b.sonar_sources.len()),
+            ("Board.owners", b.owners.len()),
+        ];
+        out.extend(self.connections.sizes());
+        out.extend(self.rigs.sizes());
+        out.extend(self.ropes.sizes());
+        out.extend(self.characters.sizes());
+        out.extend(self.movables.sizes());
+        out.extend(self.trees.sizes());
+        out.extend(self.carrying.sizes());
+        out
+    }
+
+    pub(crate) fn rate(&self) -> u32 {
+        self.pace.rate
     }
 }

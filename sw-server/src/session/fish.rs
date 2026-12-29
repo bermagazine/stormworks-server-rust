@@ -214,7 +214,7 @@ impl Sessions {
         match kind {
             0 if fish.swim.hook.is_none() && !taken => {
                 let from: Option<Vec<f32>> = body.get(20..84).map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect());
-                let Some(from) = from else { return };
+                let Some(from) = from.filter(|m| m.iter().all(|v| v.abs() < 1e6)) else { return };
                 // The hook goes where the angler said the lure is.
                 if let Some(lure) = lure {
                     hooked[12..15].copy_from_slice(&lure);
@@ -357,7 +357,9 @@ impl Sessions {
     /// nothing can be at that place: nobody is told of it.
     pub(super) fn spawn_fish_request(&mut self, body: &[u8]) -> bool {
         let Some(Event::SpawnFish { dword_10, dword_14, position, direction, float_3c }) = Event::decode_body(104, &mut sw_proto::Reader::new(body)) else { return true };
-        if !crate::physics::placeable(position) {
+        // Not the original's: nor one as large as a town, which touches
+        // everything there is.
+        if !crate::physics::placeable(position) || !direction.iter().all(|v| v.is_finite()) || !(float_3c.abs() < 100.0) {
             return false;
         }
         self.wildlife.add(dword_10, dword_14, position, direction, float_3c);

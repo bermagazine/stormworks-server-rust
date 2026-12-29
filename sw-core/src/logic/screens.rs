@@ -34,7 +34,7 @@ use super::signal::{Signal, REC_VIDEO};
 use super::{turned, Kind, Part};
 use crate::blueprint::Blueprint;
 use crate::chip::plan::{ChipPlan, PartPlan, Source, Value, SCRIPT, VIDEO_SWITCHBOX};
-use crate::chip::Chip;
+use crate::chip::{Chip, Drawing};
 use crate::definition::Catalog;
 use crate::drive::BodyFrame;
 use crate::hash::HashMap;
@@ -113,9 +113,18 @@ enum Shown {
 struct Screen {
     on: Shown,
     feed: Feed,
+    begun: Begun,
     /// Ticks it rests, and ticks since it was last touched.
     rest: u32,
     untouched: u32,
+}
+
+/// A picture whose scripts did not all get their time in one tick: how many
+/// did, and what they took in microseconds. It goes on there.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Begun {
+    scripts: u32,
+    micros: u32,
 }
 
 /// What an end sends.
@@ -123,6 +132,7 @@ struct Screen {
 struct Sent {
     end: End,
     feed: Feed,
+    begun: Begun,
     rest: u32,
     /// What is asked of it, each size once.
     wanted: Vec<Wish>,
@@ -135,6 +145,10 @@ pub struct Screens {
     sent: Vec<Sent>,
     /// Whether anything of `sent` is asked for.
     asked: bool,
+    /// The time the pictures may take, and the first of `shown` that did
+    /// not get any in the last tick.
+    time: Drawing,
+    next: usize,
 }
 
 /// The chips of a vehicle as [`super::Logic`] has them: which component
@@ -258,8 +272,8 @@ pub(super) fn of(plan: &Blueprint, catalog: &mut Catalog, parts: &[Part], signal
         }
     }
     let feed = |voxel| wiring.arriving(voxel, LIST).filter(|f| f.draws(made));
-    screens.shown.extend(shown.into_iter().filter_map(|(on, voxel)| Some(Screen { on, feed: feed(voxel)?, rest: 0, untouched: AFTER_TOUCH })));
-    screens.sent.extend(ends.into_iter().filter_map(|(end, voxel)| Some(Sent { end, feed: feed(voxel)?, rest: 0, wanted: Vec::new() })));
+    screens.shown.extend(shown.into_iter().filter_map(|(on, voxel)| Some(Screen { on, feed: feed(voxel)?, begun: Begun::default(), rest: 0, untouched: AFTER_TOUCH })));
+    screens.sent.extend(ends.into_iter().filter_map(|(end, voxel)| Some(Sent { end, feed: feed(voxel)?, begun: Begun::default(), rest: 0, wanted: Vec::new() })));
     screens
 }
 
@@ -337,35 +351,56 @@ impl Feed {
     }
 }
 
-/// Draws the scripts of a picture; how many ticks it then rests. The ends
-/// it comes in by are asked for theirs.
-fn show(feed: &Feed, wish: Wish, chips: &mut [Chip], world: &dyn Sensing, list: &mut Vec<(u32, u32)>, ends: &mut Vec<End>) -> u32 {
+impl Screens {
+    /// The time the pictures may take.
+    pub(crate) fn time_mut(&mut self) -> &mut Drawing {
+        &mut self.time
+    }
+}
+
+/// Draws the scripts of a picture; how many ticks it then rests, or `None`
+/// when there was no time for all of them. The ends it comes in by are
+/// asked for theirs.
+fn show(feed: &Feed, begun: &mut Begun, wish: Wish, chips: &mut [Chip], world: &dyn Sensing, time: &mut Drawing, list: &mut Vec<(u32, u32)>, ends: &mut Vec<End>) -> Option<u32> {
+    if !time.has_room(wish.touched) {
+        return None;
+    }
     list.clear();
     ends.clear();
     feed.list(chips, list, ends);
     if wish.hops > 0 {
         ends.iter().for_each(|&end| world.put_wish(Wish { vehicle: world.vehicle(), end, ..wish }));
     }
-    let started = std::time::Instant::now();
-    for &(chip, script) in list.iter() {
-        chips[chip as usize].draw(script, wish.size);
+    for &(chip, script) in list.iter().skip(begun.scripts as usize) {
+        if !time.has_room(wish.touched) {
+            return None;
+        }
+        begun.micros = begun.micros.saturating_add(time.run(|| chips[chip as usize].draw(script, wish.size)));
+        begun.scripts += 1;
     }
-    (started.elapsed().as_micros() as u32 / CHEAP_MICROS).min(MOST_REST)
+    Some((std::mem::take(begun).micros / CHEAP_MICROS).min(MOST_REST))
 }
 
 /// Draws on every monitor that is on and has a player near it, on the
 /// headsets that are worn and in the scopes that are looked through, and
-/// what the ends send that was asked for.
+/// what the ends send that was asked for; what there is no time for
+/// ([`Drawing`]) comes first in the next tick.
 pub(super) fn draw(screens: &mut Screens, signals: &[Signal], bools: &[bool], chips: &mut [Chip], world: &dyn Sensing, frame: impl Fn(u32) -> BodyFrame) {
     let near = f64::from(DRAW_NEAR.load(Relaxed));
     let (mut list, mut ends) = (Vec::new(), Vec::new());
+    let time = &mut screens.time;
+    time.begin();
     if std::mem::take(&mut screens.asked) {
         for sent in &mut screens.sent {
             let mut wanted = std::mem::take(&mut sent.wanted);
             if sent.rest > 0 && !wanted.iter().any(|w| w.touched) {
                 sent.rest -= u32::from(!wanted.is_empty());
             } else if near > 0.0 {
-                sent.rest = wanted.iter().map(|w| show(&sent.feed, *w, chips, world, &mut list, &mut ends)).max().unwrap_or(0);
+                sent.rest = 0;
+                for wish in &wanted {
+                    let Some(rest) = show(&sent.feed, &mut sent.begun, *wish, chips, world, time, &mut list, &mut ends) else { break };
+                    sent.rest = sent.rest.max(rest);
+                }
             }
             wanted.clear();
             sent.wanted = wanted;
@@ -375,7 +410,11 @@ pub(super) fn draw(screens: &mut Screens, signals: &[Signal], bools: &[bool], ch
     if near <= 0.0 || people.is_empty() {
         return;
     }
-    for screen in &mut screens.shown {
+    let count = screens.shown.len();
+    let first = std::mem::take(&mut screens.next);
+    let mut waits = None;
+    for at in (first.min(count)..count).chain(0..first.min(count)) {
+        let screen = &mut screens.shown[at];
         let size = match screen.on {
             Shown::Monitor { signal, .. } => {
                 let Some(Signal::Monitor(m)) = signals.get(signal as usize) else { continue };
@@ -402,6 +441,13 @@ pub(super) fn draw(screens: &mut Screens, signals: &[Signal], bools: &[bool], ch
             }
         }
         let wish = Wish { vehicle: 0, end: End::Radio(0), size, hops: HOPS, touched: screen.untouched < AFTER_TOUCH };
-        screen.rest = show(&screen.feed, wish, chips, world, &mut list, &mut ends);
+        match show(&screen.feed, &mut screen.begun, wish, chips, world, time, &mut list, &mut ends) {
+            Some(rest) => screen.rest = rest,
+            None => {
+                screen.rest = 0;
+                waits.get_or_insert(at);
+            }
+        }
     }
+    screens.next = waits.unwrap_or(0);
 }

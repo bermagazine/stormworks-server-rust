@@ -17,12 +17,11 @@
 //! So a function comes back as 0, every number as a float through an
 //! `f32`, a key 1.5 as 1: the original's.
 //!
-//! The file is this server's own (`addons.bin` beside `world.bin`):
+//! The file is this server's own (`addons.bin` beside `world.bin`), an
+//! entry for each addon (`sw_server::save`):
 //!
 //! ```text
-//! "stormworks-rs g_savedata 1\n"
-//! u32 count
-//! count x { string addon path, table }
+//! entry: string addon path, table
 //! table: u32 values x { u8 key kind, string key, u8 kind, string text },
 //!        u32 tables x { u8 key kind, string key, table }
 //! string: u32 length, bytes
@@ -30,7 +29,7 @@
 
 use mlua::{Lua, Table, Value};
 
-const MAGIC: &[u8] = b"stormworks-rs g_savedata 1\n";
+const MAGIC_OLD: &[u8] = b"stormworks-rs g_savedata 1\n";
 
 /// A key as written: a number (kind 0) or a string (2), and its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,28 +215,39 @@ impl In<'_> {
         }
         Ok(t)
     }
+    fn addon(&mut self) -> Result<(String, Saved), String> {
+        Ok((String::from_utf8_lossy(&self.bytes()?).into_owned(), self.table(0)?))
+    }
 }
 
-/// The file of every addon's `g_savedata`, by the addon's path.
-pub fn encode(addons: &[(String, Saved)]) -> Vec<u8> {
-    let mut out = Out(MAGIC.to_vec());
-    out.u32(addons.len() as u32);
-    for (path, saved) in addons {
-        out.bytes(path.as_bytes());
-        out.table(saved);
-    }
+/// An addon's `g_savedata` with the addon's path, as an entry of a file.
+pub fn encode((path, saved): &(String, Saved)) -> Vec<u8> {
+    let mut out = Out(Vec::new());
+    out.bytes(path.as_bytes());
+    out.table(saved);
     out.0
 }
 
-pub fn decode(data: &[u8]) -> Result<Vec<(String, Saved)>, String> {
-    let rest = data.strip_prefix(MAGIC).ok_or("not a g_savedata file of this server")?;
+/// Reads what [`encode`] made.
+pub fn decode(entry: &[u8]) -> Result<(String, Saved), String> {
+    let mut r = In(entry);
+    let read = r.addon()?;
+    if r.0.is_empty() { Ok(read) } else { Err("more than an addon's g_savedata".into()) }
+}
+
+/// Reads a file as it was before its entries had checksums: those before
+/// what does not read, and how many are missing.
+pub fn decode_old(data: &[u8]) -> Result<(Vec<(String, Saved)>, usize), String> {
+    let rest = data.strip_prefix(MAGIC_OLD).ok_or("not a g_savedata file of this server")?;
     let mut r = In(rest);
+    let count = (r.u32()? as usize).min(data.len());
     let mut list = Vec::new();
-    for _ in 0..r.u32()? {
-        let path = String::from_utf8_lossy(&r.bytes()?).into_owned();
-        list.push((path, r.table(0)?));
+    while list.len() < count {
+        let Ok(addon) = r.addon() else { break };
+        list.push(addon);
     }
-    Ok(list)
+    let missing = count - list.len();
+    Ok((list, missing.max(usize::from(!r.0.is_empty()))))
 }
 
 #[cfg(test)]
@@ -252,10 +262,12 @@ mod tests {
             .eval()
             .unwrap();
         let saved = write(&lua, &t).unwrap();
-        let bytes = encode(&[("missions/x".into(), saved)]);
+        let bytes = encode(&("missions/x".into(), saved));
         let back = decode(&bytes).unwrap();
-        assert_eq!(back[0].0, "missions/x");
-        let r = read(&lua, &back[0].1).unwrap();
+        assert_eq!(back.0, "missions/x");
+        let old = [MAGIC_OLD, &2u32.to_le_bytes(), &bytes, &bytes[..bytes.len() - 1]].concat();
+        assert_eq!(decode_old(&old).unwrap(), (vec![back.clone()], 1), "the whole one of a file cut short");
+        let r = read(&lua, &back.1).unwrap();
         // Numbers through an f32, as floats.
         assert_eq!(r.get::<Value>("n").unwrap(), Value::Number(5.0));
         assert_eq!(r.get::<f64>("f").unwrap(), f64::from(0.1f32));

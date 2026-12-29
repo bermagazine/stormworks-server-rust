@@ -342,7 +342,7 @@ impl BodyFire {
     /// Whether a cell within one of `cell` burns (`sub_1403A53C0`): the
     /// test of event 52's flag.
     pub fn near(&self, cell: Cell) -> bool {
-        let close = |b: &Burning| (0..3).all(|i| (b.cell[i] - cell[i]).abs() <= 1);
+        let close = |b: &Burning| (0..3).all(|i| b.cell[i].abs_diff(cell[i]) <= 1);
         self.compartments.iter().chain(std::iter::once(&self.outer)).any(|r| r.values().any(close))
     }
 

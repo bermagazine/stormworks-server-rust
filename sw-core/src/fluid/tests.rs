@@ -152,6 +152,12 @@ fn first_spawn_limits_fuel_spawners_and_tanks_to_tile_stock() {
     };
     assert!(near(tank.vol[JET_FUEL], 10.0, 1e-6));
     assert!(near(tank.total, 50.0 / 60.0 + 10.0, 1e-6));
+    // The load itself passes over its fill once; the next one that is a
+    // first spawn (one of a batch leaves `V+212` set) fills again, on top.
+    for expected in [10.0, 10.0 + 49.5] {
+        fluids.initialize_air(None, None);
+        assert!(matches!(fluids.parts[1].kind, Kind::Tank { v, .. } if near(v.vol[JET_FUEL], expected, 1e-4)));
+    }
 }
 
 /// fluids.md 7.1, test 3: a spawner fills 1000 cells; what the water

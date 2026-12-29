@@ -100,6 +100,7 @@ Useful options of the server:
 | `--replay FILE` | send a recording to clients word for word |
 | `--record FILE` | write down everything clients send, except handshakes with tickets |
 | `--draw-scripts M` | call `onDraw` of the scripts behind a monitor with a player within M metres (15 unless said), also when the picture comes over a radio, a connector or a cable, and for a worn headset or a scope in use; 0 is the original's behaviour |
+| `--lua-guard` | a microcontroller's script gets 50 ms a call, all scripts of one vehicle 8 ms a tick on average, those of all vehicles of one player 24 ms (up to three vehicles nothing changes, more take turns), those of one document 20 s to load. With or without it a script may hold 128 MB, a vehicle's scripts 256 MB, one player's 512 MB and all of them 2 GB, and is stopped past that; a player's first 64 MB are his whatever the others hold |
 
 How to get a recording is described in the `README.md` at the root. The file must be
 readable by the server's account; `$SW_ROOT/replay/` is a convenient place. The path
@@ -166,6 +167,19 @@ The world is kept between runs in `saves/<save_name>/world.bin` of the data fold
 DLCs, `base_island` and `unlock_all_islands` of `server_config.xml` count for a new world
 only, as in the original. For a new world give another `save_name`, or move the folder
 away.
+
+A damaged file does not stop the server: what of `players.bin` and `addons.bin` still
+reads is kept, the damaged file stays beside it as `.bad` (`.bad2` and so on when there is
+one already), and the log has an ERROR line that says so. A damaged `world.bin` goes aside
+with its `addons.bin` and a new world starts: to go back, stop the server and put both in
+their places again, or a copy of the folder. One vehicle's state that does not read, or is
+of another build of it, costs that vehicle's state alone (`save: vehicle ... its state` in
+the log). A world that would not read again is not written: an ERROR line says so at each
+save, and the last good file stays.
+
+One server at a time uses a save folder: it holds `in_use.lock` there locked while it runs.
+A second one refuses to start. The file stays when the server has gone and needs no
+cleaning up, after a crash either.
 
 To go from a recorded world (`--world`) to one the server makes itself and keep the save,
 start this version once with the recording as before, which writes `map.txt`, then take

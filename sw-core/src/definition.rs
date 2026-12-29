@@ -562,6 +562,11 @@ pub struct Catalog {
     /// The hull generator's runs of the vehicle being read, which the
     /// copies made for its readers share ([`Catalog::share_hull_runs`]).
     hull_runs: Option<Arc<crate::state::HullRuns>>,
+    /// What the scripts of the document being read took to load, which the
+    /// copies share as well ([`Catalog::begin_document`]).
+    loading: Option<Arc<sw_script::room::Loading>>,
+    /// Whose the vehicles are that are read, 0 for nobody's.
+    payer: u64,
     /// The parts players' vehicles brought, which all copies share, and
     /// those of them this one sees.
     brought: Arc<Shelf>,
@@ -594,6 +599,33 @@ impl Catalog {
     /// The runs shared, when they are.
     pub fn hull_runs(&self) -> Option<Arc<crate::state::HullRuns>> {
         self.hull_runs.clone()
+    }
+
+    /// From now on until [`Catalog::end_document`] the scripts of all the
+    /// vehicles read with this catalog, or a copy of it made from now on,
+    /// share the time they may take to load: they are one document's.
+    pub fn begin_document(&mut self) {
+        self.loading = Some(Arc::default());
+    }
+
+    pub fn end_document(&mut self) {
+        self.loading = None;
+    }
+
+    /// From now on the vehicles read with this catalog, or a copy of it made
+    /// from now on, are that player's, 0 for nobody's: their scripts share
+    /// the memory that one player's may hold ([`sw_script::room`]).
+    pub fn read_for(&mut self, payer: u64) {
+        self.payer = payer;
+    }
+
+    pub(crate) fn payer(&self) -> u64 {
+        self.payer
+    }
+
+    /// The time shared, when it is, or one of its own.
+    pub(crate) fn loading(&self) -> Arc<sw_script::room::Loading> {
+        self.loading.clone().unwrap_or_default()
     }
 
     /// No directory: only what is put in with [`Catalog::insert`].
@@ -652,6 +684,16 @@ impl Catalog {
     /// `order` brought.
     pub fn see(&mut self, order: u64) {
         self.view = self.brought.view(order);
+    }
+
+    /// The same, and what it sees already.
+    pub fn see_also(&mut self, order: u64) {
+        self.see(order.max(self.view.order()));
+    }
+
+    /// From now on this copy sees all that are there now.
+    pub fn see_all(&mut self) {
+        self.see(u64::MAX);
     }
 
     /// Sees none of them until it is told to ([`Catalog::see`]): what it
@@ -713,6 +755,19 @@ impl Catalog {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The vehicles of one document share the time their scripts may take
+    /// to load, on whichever thread's copy of the catalog they are read.
+    #[test]
+    fn a_documents_vehicles_share_the_time_to_load() {
+        let mut catalog = Catalog::empty();
+        assert!(!Arc::ptr_eq(&catalog.loading(), &catalog.loading()));
+        catalog.begin_document();
+        let first = catalog.loading();
+        assert!(Arc::ptr_eq(&first, &catalog.clone().loading()));
+        catalog.end_document();
+        assert!(!Arc::ptr_eq(&first, &catalog.loading()));
+    }
 
     /// A definition as the game writes them, cut down to what is read.
     pub(crate) fn text(class: u32, mass: &str, voxels: &[([i32; 3], u32)]) -> String {

@@ -45,6 +45,7 @@ use sw_core::space::{BodyId, Ghost, JointId, JointSpec, Part, RopeId, Shape, Spa
 
 use super::Piece;
 use crate::sensing::SonarBody;
+use crate::streamer::{PartKind, RopeNode};
 
 /// How much of its spin a leaf loses a second.
 const LEAF_SPIN_LOSS: f64 = 0.1;
@@ -131,6 +132,38 @@ impl Placed {
     /// The leaf of a door, by its place among the logic's doors.
     pub(super) fn door_leaf(&self, door: usize) -> Option<BodyId> {
         self.doors.get(door).copied().flatten().map(|(leaf, _)| leaf)
+    }
+
+    fn list(&self, kind: PartKind) -> &[Option<(BodyId, JointId)>] {
+        match kind {
+            PartKind::Disc => &self.discs,
+            PartKind::Ball => &self.balls,
+            PartKind::Door => &self.doors,
+            PartKind::Ski | PartKind::Bogie => &[],
+        }
+    }
+
+    /// The body of a part that writes one into the state file, by its
+    /// place in the list of its kind.
+    pub(super) fn body(&self, kind: PartKind, index: usize) -> Option<BodyId> {
+        if kind == PartKind::Ski {
+            return self.skis.get(index).copied().flatten().map(|(body, _, _)| body);
+        }
+        self.list(kind).get(index).copied().flatten().map(|(body, _)| body)
+    }
+
+    /// Every one of them.
+    pub(super) fn kept_bodies(&self) -> impl Iterator<Item = (PartKind, u32, BodyId)> + '_ {
+        PartKind::ALL.into_iter().flat_map(move |kind| {
+            let count = if kind == PartKind::Ski { self.skis.len() } else { self.list(kind).len() };
+            (0..count).filter_map(move |i| Some((kind, i as u32, self.body(kind, i)?)))
+        })
+    }
+
+    /// The nodes of the winches' ropes, by the winches' places.
+    pub(super) fn kept_ropes(&self, space: &Space) -> Vec<(u32, Vec<RopeNode>)> {
+        let nodes = |rope: RopeId| space.soft_rope_motion(rope).into_iter().map(|[x, y, z, u, v, w]| ([x, y, z], [u, v, w].map(|v| v as f32))).collect::<Vec<_>>();
+        self.ropes.iter().enumerate().filter_map(|(i, made)| Some((i as u32, nodes((*made)?)))).filter(|(_, nodes)| !nodes.is_empty()).collect()
     }
 
     /// Whether a tick of the drive moves, after the vehicle's logic, a
@@ -658,6 +691,39 @@ pub(super) fn place(space: &mut Space, pieces: &[Piece], piece_of: &[usize], mov
         placed.ropes.push(made);
     }
     placed
+}
+
+/// The rest of what a state file has of a vehicle's parts, once their
+/// bodies are where it has them: the winches' ropes as they hung, the
+/// steered wheels' hinges as they were turned, the ghosts on their wheels
+/// and skis, and where the joints stand now.
+pub(super) fn put_back(space: &mut Space, placed: &Placed, ropes: &[(u32, Vec<RopeNode>)], moving: &mut Moving) {
+    for (index, nodes) in ropes {
+        if let Some(Some(rope)) = placed.ropes.get(*index as usize) {
+            let nodes: Vec<[f64; 6]> = nodes.iter().map(|([x, y, z], [u, v, w])| [*x, *y, *z, f64::from(*u), f64::from(*v), f64::from(*w)]).collect();
+            space.place_soft_rope(*rope, &nodes);
+        }
+    }
+    let on_discs = placed.ghosts.iter().zip(placed.discs.iter().map(|made| made.map(|(ball, _)| ball)));
+    let on_skis = placed.ski_ghosts.iter().zip(placed.skis.iter().map(|made| made.map(|(ski, _, _)| ski)));
+    for (ghost, body) in on_discs.chain(on_skis) {
+        if let (Some(ghost), Some(frame)) = (ghost, body.and_then(|b| space.frame(b))) {
+            space.set_ghost_place(*ghost, frame.centre);
+        }
+    }
+    read(space, placed, moving);
+    for (d, made) in moving.discs.iter_mut().zip(&placed.discs) {
+        if let Some((_, joint)) = made {
+            space.turn_joint(*joint, d.params.steered_axes(&d.state).map(f64s));
+            d.state.steered = d.state.steering_rotation;
+            d.state.reading = space.joint_place(*joint).unwrap_or(d.state.reading);
+        }
+    }
+    for (d, made) in moving.doors.iter_mut().zip(&placed.doors) {
+        if let Some((_, joint)) = made {
+            d.state.reading = space.joint_place(*joint).unwrap_or(d.state.reading);
+        }
+    }
 }
 
 /// The columns of a 3x3 f32 matrix of the original, as f64.
@@ -1525,6 +1591,99 @@ mod tests {
         assert!((cable_out - 1.21).abs() < 0.02 && (cable_in - 0.73).abs() < 0.02, "{heights:?}");
         assert!(first - lowest > 0.7, "{heights:?}");
         assert!(raised - lowest > 0.35 && (last - raised).abs() < 0.1, "{heights:?}");
+    }
+
+    /// Every kind of part with a body of its own, falling and turning as
+    /// it is let go: loaded again each is where it was relative to its
+    /// vehicle, with its speeds, also where the vehicle was moved in
+    /// between, and goes on as one that was never let go.
+    #[test]
+    fn the_parts_bodies_go_on_as_they_were_let_go() {
+        let Ok(rom) = std::env::var("SW_GAME_ROM") else {
+            eprintln!("SW_GAME_ROM is not set: nothing checked");
+            return;
+        };
+        let mut catalog = Catalog::new(std::path::Path::new(&rom).join("data/definitions"));
+        let part = |name: &str, [x, y, z]: [i32; 3]| format!("<c d=\"{name}\"><o r=\"{PLAIN}\"><vp x=\"{x}\" y=\"{y}\" z=\"{z}\"/></o></c>");
+        let kinds = ["wheel_small", "wheel_advanced_3", "wheel_advanced_3_sus", "ski", "train_wheels", "hatch", "door_dock_small", "door_manual_small", "door_manual_sliding_small"];
+        let mut body: String = (-3..=3).map(|x| part("01_block_weight", [x, 0, -1])).collect::<String>() + &part("winch_a", [0; 3]);
+        body += &kinds.iter().enumerate().map(|(i, name)| part(name, [20 * (i as i32 + 1), 0, 0])).collect::<String>();
+        let text = format!(
+            "<vehicle><bodies><body unique_id=\"1\"><components>{body}</components></body><body unique_id=\"2\"><components>{}{}</components></body></bodies></vehicle>",
+            part("winch_b", [0, 1, 2]),
+            part("01_block_weight", [0, 1, 3])
+        );
+        sw_core::space::with_backend(sw_core::space::Backend::Bullet, || {
+            let mut runs: Vec<(Physics, Vec<Vehicle>)> = (0..3).map(|_| (Physics::new(None, Vec::new()), vec![vehicle(&text, &mut catalog, 4, [0.0, 500.0, 0.0])])).collect();
+            let tick = |(physics, vehicles): &mut (Physics, Vec<Vehicle>), tick: u32| {
+                physics.tick_logic(vehicles, tick);
+                physics.step(vehicles, tick);
+            };
+            for run in &mut runs {
+                assert!(run.0.add(&mut run.1[0]));
+                for t in 1..=60 {
+                    if t == 20 {
+                        let bodies = run.0.bodies_to_keep(4).unwrap().1.bodies;
+                        let ids: Vec<BodyId> = run.0.bodies[0].parts.kept_bodies().map(|b| b.2).collect();
+                        for (id, (_, _, kept)) in ids.into_iter().zip(bodies) {
+                            run.0.space.set_frame(id, kept.centre, kept.rotation, kept.velocity.map(f64::from), [1.0, 3.0, 0.0]);
+                        }
+                    }
+                    tick(run, t);
+                }
+            }
+            let kept = |run: &(Physics, Vec<Vehicle>)| {
+                let (pieces, parts) = run.0.bodies_to_keep(4).unwrap();
+                crate::streamer::Saved { transform: run.1[0].transform, pieces, parts }
+            };
+            let readings = |run: &(Physics, Vec<Vehicle>)| {
+                let moving = run.1[0].logic.as_ref().unwrap().moving();
+                moving.discs.iter().map(|d| d.state.reading).chain(moving.doors.iter().map(|d| d.state.reading)).collect::<Vec<_>>()
+            };
+            let was = kept(&runs[0]);
+            for kind in crate::streamer::PartKind::ALL {
+                assert!(was.parts.bodies.iter().any(|b| b.0 == kind), "{kind:?}");
+            }
+            assert!(was.parts.ropes.len() == 1 && was.parts.bodies.len() == kinds.len(), "{:?}", was.parts);
+            let spins = |s: &crate::streamer::Saved| s.parts.bodies.iter().filter(|b| b.2.spin.iter().any(|v| v.abs() > 0.5)).count();
+            assert!(spins(&was) > 0);
+            // The second as it was, the third 300 m off and turned about y.
+            let far = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
+            let there = Transform { pos: [300.0, was.transform.pos[1], 40.0], rot: [0.0, 0.6, 0.0, 0.8] };
+            for (run, to) in runs[1..].iter_mut().zip([was.transform, there]) {
+                run.0.remove(4);
+                run.1[0].transform = to;
+                run.1[0].streamed.saved = Some(was.written());
+                let read = readings(run);
+                assert!(run.0.add(&mut run.1[0]));
+                let now = kept(run);
+                let expected = was.written().put_at(&to);
+                let all = |s: &crate::streamer::Saved| s.pieces.iter().copied().chain(s.parts.bodies.iter().map(|b| b.2)).collect::<Vec<_>>();
+                for (a, b) in all(&now).iter().zip(&all(&expected)) {
+                    assert!(far(a.centre, b.centre) < 1e-5 && far(a.velocity.map(f64::from), b.velocity.map(f64::from)) < 1e-4 && far(a.spin.map(f64::from), b.spin.map(f64::from)) < 1e-4, "{a:?}, not {b:?}");
+                    assert!((0..4).map(|k| a.rotation[k] * b.rotation[k]).sum::<f32>().abs() > 0.99999, "{a:?}, not {b:?}");
+                }
+                for ((x, v), (y, w)) in now.parts.ropes[0].1.iter().zip(&expected.parts.ropes[0].1) {
+                    assert!(far(*x, *y) < 1e-5 && far(v.map(f64::from), w.map(f64::from)) < 1e-4);
+                }
+                for (a, b) in readings(run).iter().zip(&read) {
+                    assert!((a - b).abs() < 0.05, "{:?}, not {read:?}", readings(run));
+                }
+            }
+            // As far from each other as in the one never let go.
+            for t in 61..=90 {
+                runs.iter_mut().for_each(|run| tick(run, t));
+            }
+            let from_first = |s: &crate::streamer::Saved| s.parts.bodies.iter().map(|b| far(b.2.centre, s.pieces[0].centre)).collect::<Vec<_>>();
+            let never = kept(&runs[0]);
+            for run in &runs[1..2] {
+                let now = kept(run);
+                for (a, b) in from_first(&now).iter().zip(&from_first(&never)) {
+                    assert!((a - b).abs() < 0.02, "{:?}, not {:?}", from_first(&now), from_first(&never));
+                }
+                assert_eq!(spins(&now), spins(&never));
+            }
+        });
     }
 
     /// The game's tractor (`SW_GAME_ROM`): its sliding door

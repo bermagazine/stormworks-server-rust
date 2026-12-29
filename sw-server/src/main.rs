@@ -104,12 +104,19 @@ Usage: sw-server [+server_dir <dir>] [+bind_ip <ipv4>] [--unlisted] [--debug]
                      scripts behind a monitor while a player is within <m>
                      metres of it (15 unless said), wherever the picture
                      comes from, so that what a player picks on a screen
-                     counts on the server too; 0 is the
+                     counts on the server too; one vehicle's get 4 ms a tick
+                     on average, over it they take turns; 0 is the
                      original dedicated server, which never calls onDraw
   --lua-guard        not the original's: a microcontroller's script gets
-                     50 ms a call and is stopped after that, and all scripts
-                     of one vehicle get 8 ms a tick on average; over it they
-                     take turns
+                     50 ms a call and is stopped after that, inside a long
+                     call of Lua's own functions too; all scripts of one
+                     vehicle get 8 ms a tick on average and those of all of
+                     one player's vehicles 24 ms, over it they take turns;
+                     and those of one document 20 s to load. (With or
+                     without it a script may hold 128 MB, a vehicle's scripts
+                     256 MB, one player's 512 MB, all of them 2 GB, and is
+                     stopped past that; a player's first 64 MB are his
+                     whatever the others hold)
   --no-script-http   not the original's: async.httpGet of a microcontroller's
                      script does nothing. As in the original it otherwise
                      reaches any port of this machine (127.0.0.1, GET only),
@@ -445,9 +452,11 @@ fn run<L: Link, V: TicketVerifier>(
     // many, and the longest.
     let (mut busy, mut ran, mut worst) = (Duration::ZERO, 0u32, Duration::ZERO);
     let mut saved: Option<Vec<(u64, sw_proto::Object)>> = None;
-    // Writes the players' characters down when they have changed.
+    // Writes the players' characters down when they have changed, where no
+    // world is saved with them.
+    let with_world = persist.is_some();
     let mut save = |server: &Server<L, V>, why: &str| {
-        let Some(path) = players_file else { return };
+        let Some(path) = players_file.filter(|_| !with_world) else { return };
         let characters = server.characters_to_keep();
         if saved.as_ref() == Some(&characters) || (saved.is_none() && characters.is_empty()) {
             return;
@@ -607,6 +616,8 @@ struct Persist {
     config_menu: Option<Vec<u8>>,
     /// The vehicles put in at every start (`--spawn`): not kept.
     leave_out: Vec<u32>,
+    /// Whether the players' characters are written with it.
+    players: bool,
 }
 
 impl Persist {
@@ -631,42 +642,52 @@ impl Persist {
 
 /// `?save <name>`: the whole save under another name, beside the server's
 /// own, to be started from by naming it in the configuration.
-fn save_world_as<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist, name: &str) {
+fn save_world_as<L: Link, V: TicketVerifier>(server: &mut Server<L, V>, p: &mut Persist, name: &str) {
     let Some(saves) = p.saver.path().parent().and_then(Path::parent) else { return };
     let dir = saves.join(name);
+    let lock = match sw_server::save::FolderLock::take(&dir, Duration::ZERO) {
+        Ok(Some((lock, _))) => lock,
+        Ok(None) => {
+            log_error!("save: {} is in use by another server; nothing is written there", dir.display());
+            return;
+        }
+        Err(e) => {
+            log_error!("save: {}: {e}", dir.display());
+            return;
+        }
+    };
     if let Err(e) = p.map.store(&dir) {
         log_error!("save: {}: {e}", dir.display());
         return;
     }
     let Some(save) = server.world_to_keep(p.config_menu.as_deref(), &p.leave_out) else { return };
-    let path = dir.join("world.bin");
-    if let Err(e) = sw_server::save::store(&dir.join("players.bin"), &server.characters_to_keep()) {
-        log_error!("save: {}: {e}", dir.display());
-    }
-    let mut saver = sw_server::save::Saver::new(path);
-    saver.start(save, p.saver.path(), addon_savedata(server));
+    let mut saver = sw_server::save::Saver::new(dir.join("world.bin"));
+    let beside = sw_server::save::Beside { addons: addon_savedata(server), players: Some(server.characters_to_keep()), lock: Some(lock) };
+    saver.start(save, p.saver.path(), beside);
     log_info!("save: the world copied for writing to {} (asked for)", dir.display());
     p.other = Some(saver);
 }
 
-/// Takes a copy of the world on this thread and has it written on the
-/// saver's; `at_the_end`, waits for any writing still going on and writes
-/// on this thread, before the process ends.
-fn save_world<L: Link, V: TicketVerifier>(server: &Server<L, V>, p: &mut Persist, why: &str, at_the_end: bool) {
+/// Takes a copy of the world and of the players' characters on this thread
+/// and has it written on the saver's; `at_the_end`, waits for any writing
+/// still going on and writes on this thread, before the process ends.
+fn save_world<L: Link, V: TicketVerifier>(server: &mut Server<L, V>, p: &mut Persist, why: &str, at_the_end: bool) {
     if at_the_end {
         report(p.saver.wait(), p.saver.path());
+    } else if p.saver.is_running() {
+        log_warn!("save: the world is still being written from the last time; this one ({why}) is left out");
+        return;
     }
     let started = Instant::now();
     let Some(save) = server.world_to_keep(p.config_menu.as_deref(), &p.leave_out) else { return };
+    let beside = sw_server::save::Beside { addons: addon_savedata(server), players: p.players.then(|| server.characters_to_keep()), lock: None };
     let copied = started.elapsed().as_secs_f64() * 1000.0;
     let vehicles = save.vehicles.len();
     let own = p.saver.path().to_owned();
     if at_the_end {
-        report(Some(sw_server::save::write_save(&own, &save, &own, addon_savedata(server).as_deref())), &own);
-    } else if p.saver.start(save, &own, addon_savedata(server)) {
+        report(Some(sw_server::save::write_save(&own, &save, &own, &beside)), &own);
+    } else if p.saver.start(save, &own, beside) {
         log_info!("save: the world copied in {copied:.2} ms for writing ({why}): {vehicles} vehicle(s)");
-    } else {
-        log_warn!("save: the world is still being written from the last time; this one ({why}) is left out");
     }
 }
 
@@ -681,19 +702,14 @@ fn addon_savedata<L: Link, V: TicketVerifier>(server: &Server<L, V>) -> sw_serve
 /// `onCreate(false)`).
 fn read_addon_savedata(world: &Path) -> Vec<(String, sw_script::savedata::Saved)> {
     let path = world.with_file_name("addons.bin");
-    match std::fs::read(&path) {
-        Ok(bytes) => match sw_script::savedata::decode(&bytes) {
-            Ok(list) => {
-                log_info!("save: the g_savedata of {} addon(s) as saved in {}", list.len(), path.display());
-                list
-            }
-            Err(e) => {
-                log_warn!("save: {}: {e}; the addons start with what their text makes", path.display());
-                Vec::new()
-            }
-        },
-        Err(_) => Vec::new(),
+    let opened = sw_server::save::open_addons(&path);
+    for note in &opened.notes {
+        log_error!("save: {note}");
     }
+    if !opened.entries.is_empty() {
+        log_info!("save: the g_savedata of {} addon(s) as saved in {}", opened.entries.len(), path.display());
+    }
+    opened.entries
 }
 
 /// Says how a writing of the world went, once it is done.
@@ -704,9 +720,10 @@ fn report(result: Option<Result<sw_server::save::Written, String>>, path: &Path)
                 log_warn!("save: {} object(s) of the world have no written form and are not in the save", w.unwritten);
             }
             log_info!(
-                "save: the world written to {}: {} vehicle(s), {} byte(s), in {:.1} + {:.1} ms",
+                "save: the world written to {}: {} vehicle(s), {} character(s) of players, {} byte(s), in {:.1} + {:.1} ms",
                 path.display(),
                 w.vehicles,
+                w.players,
                 w.bytes,
                 w.encode_ms,
                 w.write_ms
@@ -724,12 +741,13 @@ fn map_for(save_dir: Option<&Path>, wanted: SavedMap, recorded: bool) -> Result<
 }
 
 /// Puts the world as it was saved into the new or recorded one.
-/// Returns whether the time of day stood, and whether the save may be
-/// written to (not when a damaged one could not be put aside).
+/// Returns whether the time of day stood and the weather's clock, and
+/// whether the save may be written to (not when a damaged one could not be
+/// put aside).
 /// The drill rods it kept go to `rods`, to be put back once there is a
 /// physics (`Server::restore_rods`), the ropes to `ropes`
 /// (`Server::keep_ropes`), the addons' part of it to `addons`.
-fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, ropes: &mut Option<sw_server::save::KeptRopes>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<bool>, bool) {
+fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, menu_now: Option<&[u8]>, rods: &mut Vec<sw_server::save::SavedRod>, ropes: &mut Option<sw_server::save::KeptRopes>, addons: &mut Option<sw_server::save::AddonWorld>) -> (Option<(bool, Option<u32>)>, bool) {
     // No tick waits yet: the vehicles are read with helpers.
     let _reading = sw_core::par::reading();
     match sw_server::save::load_world(path) {
@@ -760,13 +778,20 @@ fn restore_world(world: &mut World, path: &Path, catalog: Option<&mut Catalog>, 
                 saved.time_of_day,
                 if saved.time_stands { ", standing" } else { "" }
             );
-            (Some(saved.time_stands), true)
+            (Some((saved.time_stands, saved.weather_clock)), true)
         }
         Err(e) => {
             log_error!("save: {}: {e}; the world starts as it is made or recorded", path.display());
             match sw_server::save::put_aside(path) {
                 Ok(aside) => {
-                    log_warn!("save: the file was moved to {}, and a new one is written from now on", aside.display());
+                    log_error!("save: the file was moved to {}, and a new one is written from now on", aside.display());
+                    // What the addons kept is that world's.
+                    let addons = path.with_file_name("addons.bin");
+                    match sw_server::save::put_aside(&addons) {
+                        Ok(aside) => log_error!("save: with it, what the addons kept of that world was moved to {}", aside.display()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => log_error!("save: {} is of that world, and could not be moved aside: {e}", addons.display()),
+                    }
                     (None, true)
                 }
                 Err(e) => {
@@ -897,6 +922,28 @@ fn serve() -> ExitCode {
     };
     // The save: under saves/<save_name>/ of the server directory.
     let save_dir = (!cfg.save_name.is_empty()).then(|| args.server_dir.join("saves").join(&cfg.save_name));
+    // One server at a time uses it, from here to the end of the process.
+    // One that is only just stopping is waited for.
+    let mut _lock = None;
+    if let Some(dir) = &save_dir {
+        match sw_server::save::FolderLock::take(dir, Duration::from_secs(10)) {
+            Ok(Some((lock, trouble))) => {
+                if let Some(e) = trouble {
+                    log_warn!("save: {} cannot be locked ({e}): that no other server uses it is not checked", dir.display());
+                }
+                _lock = Some(lock);
+            }
+            Ok(None) => {
+                log_error!(
+                    "save: {} is in use by another server that is running: two of them would write over each other's world. Stop that one, or give this one another save_name in its configuration",
+                    dir.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            // Said again where it is written to.
+            Err(e) => log_warn!("save: {}: {e}: that no other server uses it is not checked", dir.display()),
+        }
+    }
     // The parts of mods: the server's own, then those that vehicles of the
     // save brought, whose folder is kept up from then on.
     let packs_dir = save_dir.as_ref().filter(|_| args.persist && cfg.component_mods).map(|dir| dir.join("components"));
@@ -923,7 +970,7 @@ fn serve() -> ExitCode {
         }
     }
     let mut persist = None;
-    let mut time_stands = None;
+    let mut kept_clock = None;
     let mut kept_rods = Vec::new();
     let mut kept_ropes = None;
     let mut addon_saved = None;
@@ -1029,19 +1076,19 @@ fn serve() -> ExitCode {
             let config_menu = world.recorded(135).map(<[u8]>::to_vec);
             if let Some(dir) = save_dir.as_ref().filter(|_| args.persist) {
                 let path = dir.join("world.bin");
-                let (stands, writable) = match std::fs::create_dir_all(dir) {
+                let (clock, writable) = match std::fs::create_dir_all(dir) {
                     Ok(()) => restore_world(&mut world, &path, catalog.as_mut(), config_menu.as_deref(), &mut kept_rods, &mut kept_ropes, &mut addon_world),
                     Err(e) => {
                         log_error!("save: {}: {e}; the world is not kept in this run", dir.display());
                         (None, false)
                     }
                 };
-                time_stands = stands;
-                if stands.is_some() {
+                kept_clock = clock;
+                if clock.is_some() {
                     addon_saved = Some(read_addon_savedata(&path));
                 }
                 if writable {
-                    persist = Some(Persist { saver: sw_server::save::Saver::new(path), other: None, map: map.clone(), config_menu, leave_out: Vec::new() });
+                    persist = Some(Persist { saver: sw_server::save::Saver::new(path), other: None, map: map.clone(), config_menu, leave_out: Vec::new(), players: false });
                 }
             }
             // A recording's vehicles become this server's, unless the save
@@ -1107,21 +1154,22 @@ fn serve() -> ExitCode {
     };
     // The players' characters are kept between runs, as the original keeps
     // them in its save: under saves/<save_name>/ of the server directory.
-    let mut players_file = save_dir.filter(|_| world.is_some());
+    let mut players_file = None;
     let mut kept_characters = Vec::new();
-    if let Some(dir) = players_file.take() {
+    if let Some(dir) = save_dir.filter(|_| world.is_some()) {
         let path = dir.join("players.bin");
-        match std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| sw_server::save::load(&path)) {
-            Ok((characters, unreadable)) => {
-                if unreadable > 0 {
-                    log_warn!("save: {unreadable} entry(ies) of {} could not be read and are left out", path.display());
-                }
-                kept_characters = characters;
-                players_file = Some(path);
-            }
-            // Not written to either, so that the file stays as it is.
-            Err(e) => log_error!("save: {}: {e}; players' characters are not kept in this run", path.display()),
+        let opened = sw_server::save::open_players(&path);
+        for note in &opened.notes {
+            log_error!("save: {note}");
         }
+        kept_characters = opened.entries;
+        if kept_clock.is_none() {
+            sw_server::save::without_seats(&mut kept_characters);
+        }
+        players_file = Some(path).filter(|_| opened.writable);
+    }
+    if let Some(p) = persist.as_mut() {
+        p.players = players_file.is_some();
     }
     if args.world.is_some() {
         log_warn!(
@@ -1176,8 +1224,11 @@ fn serve() -> ExitCode {
             server.set_world(world);
             server.spawn_everyone_at_spawn(args.spawn_at.is_some());
             server.set_game(Some(rom.as_path()).filter(|r| r.join("data").join("tiles").is_dir()));
-            if let Some(stands) = time_stands {
+            if let Some((stands, weather_clock)) = kept_clock {
                 server.set_time_stands(stands);
+                if let Some(elapsed) = weather_clock {
+                    server.set_weather_clock(elapsed);
+                }
             }
             server.keep_ropes(kept_ropes);
             if !args.no_physics {
@@ -1245,8 +1296,11 @@ fn serve() -> ExitCode {
             server.set_world(world);
             server.spawn_everyone_at_spawn(args.spawn_at.is_some());
             server.set_game(Some(rom.as_path()).filter(|r| r.join("data").join("tiles").is_dir()));
-            if let Some(stands) = time_stands {
+            if let Some((stands, weather_clock)) = kept_clock {
                 server.set_time_stands(stands);
+                if let Some(elapsed) = weather_clock {
+                    server.set_weather_clock(elapsed);
+                }
             }
             server.keep_ropes(kept_ropes);
             if !args.no_physics {

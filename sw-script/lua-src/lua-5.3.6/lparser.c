@@ -26,6 +26,7 @@
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
+#include "swwatch.h"
 
 
 
@@ -271,7 +272,9 @@ static void singlevaraux (FuncState *fs, TString *n, expdesc *var, int base) {
   if (fs == NULL)  /* no more levels? */
     init_exp(var, VVOID, 0);  /* default is global */
   else {
-    int v = searchvar(fs, n);  /* look up locals at current level */
+    int v;
+    sw_parsed(fs->ls, fs->nactvar + fs->nups);
+    v = searchvar(fs, n);  /* look up locals at current level */
     if (v >= 0) {  /* found? */
       init_exp(var, VLOCAL, v);  /* variable is local */
       if (!base)
@@ -353,6 +356,7 @@ static void closegoto (LexState *ls, int g, Labeldesc *label) {
   }
   luaK_patchlist(fs, gt->pc, label->pc);
   /* remove goto from pending list */
+  sw_parsed(ls, gl->n - g);
   for (i = g; i < gl->n - 1; i++)
     gl->arr[i] = gl->arr[i + 1];
   gl->n--;
@@ -368,6 +372,7 @@ static int findlabel (LexState *ls, int g) {
   Dyndata *dyd = ls->dyd;
   Labeldesc *gt = &dyd->gt.arr[g];
   /* check labels in current block for a match */
+  sw_parsed(ls, dyd->label.n - bl->firstlabel);
   for (i = bl->firstlabel; i < dyd->label.n; i++) {
     Labeldesc *lb = &dyd->label.arr[i];
     if (eqstr(lb->name, gt->name)) {  /* correct label? */

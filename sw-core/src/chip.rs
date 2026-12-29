@@ -41,7 +41,11 @@
 
 pub(crate) mod expr;
 pub mod plan;
+pub mod players;
 
+use std::sync::Arc;
+
+use sw_script::room::{Loading, Room};
 use sw_script::{Property, Script};
 
 use crate::hash::HashMap;
@@ -74,6 +78,8 @@ pub struct Purse {
     last: Option<i64>,
     /// Of one of [`Purse::parts`]: what is owed with all parts together.
     together: Together,
+    /// What it has of the time of its player's vehicles.
+    share: players::Share,
 }
 
 /// What the parts of a purse owe together: nothing of what a purse is, any
@@ -102,14 +108,27 @@ impl Purse {
         let all_ran = self.seen != 0 && self.turn == 0 && self.put_off.is_none();
         self.last = Some(std::mem::take(&mut self.spent)).filter(|_| all_ran);
         self.wide = !guarded;
-        self.owed = (self.owed - if self.wide { Purse::WIDE_PAY } else { Purse::PAY }).max(0);
+        self.owed = (self.owed - self.share.of(Purse::of(self.wide))[0]).max(0);
         self.turn = self.put_off.take().unwrap_or(0);
         self.seen = 0;
     }
 
-    /// What may be owed before the next script is put off.
-    fn burst(&self) -> i64 {
-        if self.wide { Purse::WIDE_BURST } else { Purse::BURST }
+    /// What a vehicle is paid a tick, and what may be owed before the next
+    /// script is put off.
+    fn of(wide: bool) -> [i64; 2] {
+        if wide { [Purse::WIDE_PAY, Purse::WIDE_BURST] } else { [Purse::PAY, Purse::BURST] }
+    }
+
+    /// Whether what is owed and `more` leaves room for a script.
+    fn has(&self, more: i64) -> bool {
+        let own = Purse::of(self.wide);
+        self.owes() + more < self.share.of(own)[1] && self.share.has(own[1], more)
+    }
+
+    /// What it would take of a tick, to its pay.
+    fn wants(&self) -> i64 {
+        let pay = Purse::of(self.wide)[0];
+        if self.is_behind() { pay } else { self.spent.min(pay) }
     }
 
     /// Whether every script will get its turn in this tick whatever the
@@ -117,7 +136,7 @@ impl Purse {
     /// microprocessors may run side by side, each with one of
     /// [`Purse::parts`].
     pub fn has_room(&self) -> bool {
-        self.turn == 0 && self.last.is_some_and(|last| self.owed + 2 * last < self.burst())
+        self.turn == 0 && self.last.is_some_and(|last| self.has(2 * last))
     }
 
     /// The purse for each of `count` microprocessors side by side. What one
@@ -126,7 +145,7 @@ impl Purse {
     /// those already begun on the other threads.
     pub fn parts(&self, count: usize) -> Vec<Purse> {
         let together = Together(Some(std::sync::Arc::new(self.owed.into())));
-        vec![Purse { wide: self.wide, together, ..Purse::default() }; count]
+        vec![Purse { wide: self.wide, together, share: self.share.clone(), ..Purse::default() }; count]
     }
 
     fn owes(&self) -> i64 {
@@ -148,7 +167,7 @@ impl Purse {
         if one < self.turn || self.put_off.is_some() {
             return false;
         }
-        if self.owes() >= self.burst() {
+        if !self.has(0) {
             self.put_off = Some(one);
         }
         self.put_off.is_none()
@@ -157,10 +176,19 @@ impl Purse {
     fn took(&mut self, time: std::time::Duration) {
         let time = time.as_micros() as i64;
         self.spent += time;
+        self.share.took(time);
         match &self.together.0 {
             Some(all) => _ = all.fetch_add(time, std::sync::atomic::Ordering::Relaxed),
             None => self.owed += time,
         }
+    }
+
+    /// What it takes to run something, without the waits for this thread's
+    /// turn.
+    fn timed(work: impl FnOnce()) -> std::time::Duration {
+        let (started, waited) = (std::time::Instant::now(), sw_script::turn::waited());
+        work();
+        started.elapsed().saturating_sub(sw_script::turn::waited() - waited)
     }
 
     /// Runs one script outside a microcontroller, a mod's part's: in its
@@ -168,9 +196,7 @@ impl Purse {
     pub fn run(purse: Option<&mut Purse>, script: impl FnOnce()) {
         let Some(purse) = purse else { return script() };
         if purse.lets() {
-            let (started, waited) = (std::time::Instant::now(), sw_script::turn::waited());
-            script();
-            purse.took(started.elapsed().saturating_sub(sw_script::turn::waited() - waited));
+            purse.took(Purse::timed(script));
         }
     }
 
@@ -184,6 +210,54 @@ impl Purse {
         self.put_off.is_some()
     }
 }
+
+/// The time the pictures of one vehicle may take ([`crate::logic::screens`]):
+/// [`Drawing::PAY`] a tick on average and [`Drawing::BURST`] at once, twice
+/// that for one that is touched. Always, since the original's server draws
+/// none: what this one does for them is not to hold it up. Apart from
+/// [`Purse`], so that what a vehicle shows does not slow what it does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Drawing {
+    /// What is not paid back yet, in microseconds.
+    owed: i64,
+    /// What they took in this tick, and whether one was put off.
+    spent: i64,
+    behind: bool,
+    share: players::Share,
+}
+
+impl Drawing {
+    const PAY: i64 = 4_000;
+    const BURST: i64 = 24_000;
+
+    /// A new tick of the vehicle.
+    pub(crate) fn begin(&mut self) {
+        (self.spent, self.behind) = (0, false);
+        self.owed = (self.owed - self.share.of([Drawing::PAY, Drawing::BURST])[0]).max(0);
+    }
+
+    pub(crate) fn has_room(&mut self, touched: bool) -> bool {
+        let own = [Drawing::PAY, if touched { 2 * Drawing::BURST } else { Drawing::BURST }];
+        let room = self.owed < self.share.of(own)[1] && self.share.has(own[1], 0);
+        self.behind |= !room;
+        room
+    }
+
+    /// What they would take of a tick, to its pay.
+    fn wants(&self) -> i64 {
+        if self.behind { Drawing::PAY } else { self.spent.min(Drawing::PAY) }
+    }
+
+    /// Runs one script's `onDraw`; how many microseconds it took.
+    pub(crate) fn run(&mut self, script: impl FnOnce()) -> u32 {
+        let took = Purse::timed(script).as_micros() as u32;
+        self.owed += i64::from(took);
+        self.spent += i64::from(took);
+        self.share.took(took.into());
+        took
+    }
+}
+
 pub use plan::ChipPlan;
 use plan::{GroupPlan, PartPlan, Settings, SlotPlan, Source, Value};
 pub use sw_script::Composite;
@@ -321,7 +395,7 @@ enum Stored {
 }
 
 /// One microprocessor as it runs.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub struct Chip {
     /// 0 is whole. A damaged one flickers (1) or is dark (more): its
     /// outputs are 0 then, and nothing inside moves.
@@ -361,6 +435,40 @@ pub struct Chip {
     dark: bool,
 }
 
+/// A copy is another vehicle's: its scripts begin anew ([`Script::again`]).
+impl Clone for Chip {
+    fn clone(&self) -> Chip {
+        self.again(&Default::default(), &Default::default())
+    }
+}
+
+/// The microprocessors of one vehicle. The scripts of a copy of them share
+/// what those of one vehicle may take, as they do when they are first
+/// loaded.
+#[derive(Debug, PartialEq, Default)]
+pub(crate) struct Chips(pub(crate) Vec<Chip>);
+
+impl Clone for Chips {
+    fn clone(&self) -> Chips {
+        let (room, loading) = Default::default();
+        Chips(self.0.iter().map(|chip| chip.again(&room, &loading)).collect())
+    }
+}
+
+impl std::ops::Deref for Chips {
+    type Target = Vec<Chip>;
+
+    fn deref(&self) -> &Vec<Chip> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Chips {
+    fn deref_mut(&mut self) -> &mut Vec<Chip> {
+        &mut self.0
+    }
+}
+
 /// A script block's script before it is loaded ([`Chip::new_without_scripts`]).
 #[derive(Debug, Clone)]
 pub struct ScriptLoad {
@@ -369,10 +477,10 @@ pub struct ScriptLoad {
 }
 
 impl ScriptLoad {
-    /// Loads it: runs its text once ([`Script::new`]).
-    pub fn load(&self) -> Script {
+    /// Loads it: runs its text once ([`Script::within`]).
+    pub fn load(&self, room: &Arc<Room>, loading: &Loading) -> Script {
         let _z = crate::prof::zone(crate::prof::Zone::ReadLua);
-        Script::new(&self.text, self.properties.clone())
+        Script::within(&self.text, self.properties.clone(), room, loading)
     }
 }
 
@@ -866,6 +974,31 @@ impl Chip {
         &self.scripts
     }
 
+    /// A copy whose scripts share `room` and `loading` with others.
+    fn again(&self, room: &Arc<Room>, loading: &Loading) -> Chip {
+        Chip {
+            damage: self.damage,
+            damage_counter: self.damage_counter,
+            flicker_period: self.flicker_period,
+            parts: self.parts.clone(),
+            bools: self.bools.clone(),
+            numbers: self.numbers.clone(),
+            words: self.words.clone(),
+            composites: self.composites.clone(),
+            before: self.before.clone(),
+            wires: self.wires.clone(),
+            program: self.program.clone(),
+            scripts: self.scripts.iter().map(|script| script.again(room, loading)).collect(),
+            slots: self.slots.clone(),
+            state: self.state.clone(),
+            owners: self.owners.clone(),
+            names: self.names.clone(),
+            video_switches: self.video_switches.clone(),
+            audio_switches: self.audio_switches.clone(),
+            dark: self.dark,
+        }
+    }
+
     /// Calls the `onDraw` of one of [`Chip::scripts`] ([`Script::draw`]);
     /// a microprocessor that is damaged draws nothing.
     pub fn draw(&mut self, script: u32, [width, height]: [u32; 2]) {
@@ -905,6 +1038,10 @@ impl Chip {
     /// before.
     pub fn tick(&mut self, bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite]) -> bool {
         self.tick_within(bools, numbers, composites, None)
+    }
+
+    pub(crate) fn has_scripts(&self) -> bool {
+        !self.scripts.is_empty()
     }
 
     /// [`Chip::tick`], its scripts within a vehicle's [`Purse`].
@@ -1043,6 +1180,52 @@ impl Chip {
             end += 132;
         }
         state[end..end + 4].copy_from_slice(&self.damage_counter.to_le_bytes());
+    }
+
+    /// The other way about: what is inside, the damage, the slots and the
+    /// flicker's count as a state of the same microprocessor has them.
+    pub fn read_state(&mut self, state: &[u8], bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite]) {
+        use crate::state::{composite_at, f32_at, u32_at};
+        if state.len() != self.state_len() {
+            return;
+        }
+        let mut at = 0;
+        for stored in &self.state {
+            at += match *stored {
+                Stored::Bool(place) => {
+                    self.bools[place as usize] = state[at] != 0;
+                    1
+                }
+                Stored::Number(place) => {
+                    self.numbers[place as usize] = f32_at(state, at);
+                    4
+                }
+                Stored::Word(place) => {
+                    self.words[place as usize] = u32_at(state, at);
+                    4
+                }
+                Stored::Composite(place) => {
+                    self.composites[place as usize] = composite_at(state, at);
+                    132
+                }
+            };
+        }
+        self.damage = u32_at(state, at);
+        at += 4;
+        let mine = |wires: &Wires| wires.slots.0 as usize..(wires.slots.0 + wires.slots.1 + wires.slots.2) as usize;
+        for value in &mut bools[mine(&self.wires[0])] {
+            *value = state[at + 4] != 0;
+            at += 5;
+        }
+        for value in &mut numbers[mine(&self.wires[1])] {
+            *value = f32_at(state, at + 4);
+            at += 8;
+        }
+        for value in &mut composites[mine(&self.wires[2])] {
+            *value = composite_at(state, at + 4);
+            at += 136;
+        }
+        self.damage_counter = u32_at(state, at);
     }
 }
 
@@ -1411,9 +1594,7 @@ fn work(parts: &[Part], b: &mut [bool], f: &mut [f32], u: &mut [u32], c: &mut [C
                         if !purse.lets() {
                             continue;
                         }
-                        let (started, waited) = (std::time::Instant::now(), sw_script::turn::waited());
-                        one.tick(in1, out1);
-                        purse.took(started.elapsed().saturating_sub(sw_script::turn::waited() - waited));
+                        purse.took(Purse::timed(|| one.tick(in1, out1)));
                     }
                 }
                 // The guard (`--lua-guard`, not the original's): one script

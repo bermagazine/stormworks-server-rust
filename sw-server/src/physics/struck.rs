@@ -80,7 +80,7 @@ impl Physics {
 
     /// Where the first blades of a vehicle turn.
     pub(crate) fn hub_of(&self, vehicle: u32) -> Option<[f64; 3]> {
-        let body = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let body = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let (_, _, blades) = body.parts.blade_bodies().next()?;
         Some(self.space.frame(blades)?.centre)
     }

@@ -23,6 +23,7 @@ use sw_script::playlist::Component;
 
 use super::{send_event, Peer, PeerId, PeerState, Sessions};
 use crate::config::ServerConfig;
+use crate::log::Lines;
 use sw_proto::{Event, Object, PoolItem, Transform};
 
 /// Callbacks run in one round at most; what is left waits for the next. The
@@ -92,15 +93,19 @@ fn nearest_tile_transform(
     name: &str,
     range: f32,
 ) -> Option<[f64; 3]> {
-    let cx = (at[0] * 0.001 + 0.5).floor() as i32;
-    let cz = (at[2] * 0.001 + 0.5).floor() as i32;
-    let upper = (i64::from(cx) * 1000) as f32 > 156_000.0;
+    let (cx, cz) = crate::tiles::tile_of(at);
+    let upper = crate::tiles::in_second_world(cx);
     let (min_x, max_x, min_z, max_z, y) = if upper {
         (152, 247, -48, 47, 80_000.0)
     } else {
         (-128, 127, -128, 127, 0.0)
     };
-    let radius = ((f64::from(range) / 1000.0).abs() as i64).min(i64::from(i32::MAX));
+    let radius = (range / 1000.0).abs();
+    // The cast gives -2^31, and with it a single cell far off the grid.
+    if radius.is_nan() || radius >= 2_147_483_648.0 {
+        return None;
+    }
+    let radius = radius as i64;
     let (cx, cz) = (i64::from(cx), i64::from(cz));
     let mut best: Option<(f32, i32, i32)> = None;
     for &(x, z, ref tile_name) in tiles {
@@ -262,6 +267,12 @@ impl AddonHost {
         self.state.dlc[1] = true;
     }
 
+    /// Every DLC is.
+    #[cfg(test)]
+    pub(super) fn with_every_dlc(&mut self) {
+        self.state.dlc = [true; 3];
+    }
+
     /// The orders scripts gave an object (`obj+944..+984`).
     pub(super) fn orders(&self, object: u32) -> AiRecord {
         self.state.ai.get(&object).copied().unwrap_or_default()
@@ -376,15 +387,16 @@ pub enum AccessChange {
     RemoveAuth(u64),
 }
 
+/// An amount a script gave, cut to a whole number as the original cuts it.
+fn whole(amount: f32) -> i32 {
+    sw_script::addon::cvt64(f64::from(amount)) as i32
+}
+
 /// The key of a tile's record (`sub_1405B1020`, `sub_1405B1270`): the
-/// cells of x (low half) and z (high half), each `floor(v * 0.001 + 0.5)`
-/// taken back through `floor(c * 1000 / 1000 + 0.5)`.
+/// cells of x (low half) and z (high half).
 fn tile_key(at: [f64; 3]) -> u64 {
-    let cell = |v: f64| {
-        let c = (v * 0.001 + 0.5).floor();
-        (c * 1000.0 / 1000.0 + 0.5).floor() as i32 as u32
-    };
-    u64::from(cell(at[0])) | (u64::from(cell(at[2])) << 32)
+    let (x, z) = crate::tiles::tile_of(at);
+    u64::from(x as u32) | (u64::from(z as u32) << 32)
 }
 
 /// One record of the ring at `game+496` (36 bytes, `sub_1406D1DE0`): the
@@ -1772,14 +1784,15 @@ impl Sessions {
                 items.push(PoolItem { type_id: 30, body: b });
             }
             // Event 29 `set_vehicle_hopper_level`: the amount cut to a
-            // whole number (`cvttss2si`).
+            // whole number (0x1404F7DCE, 0x1404F7DF9: 64 bits of it, the
+            // low half kept).
             VehicleSet::Hopper(amount, kind) => {
-                let event = Event::SetVehicleHopperLevel { word_10: 0xFFFF, vehicle_id: record.vehicle, body_index: body, voxel, level: amount as i32 as f32, item_kind: kind };
+                let event = Event::SetVehicleHopperLevel { word_10: 0xFFFF, vehicle_id: record.vehicle, body_index: body, voxel, level: whole(amount) as f32, item_kind: kind };
                 items.extend(event.to_item());
             }
             // Event 31 `set_vehicle_gun`: the count cut to a whole number.
             VehicleSet::Weapon(amount) => {
-                b.extend_from_slice(&(amount as i32).to_le_bytes());
+                b.extend_from_slice(&whole(amount).to_le_bytes());
                 items.push(PoolItem { type_id: 31, body: b });
             }
         }
@@ -1800,7 +1813,7 @@ impl Sessions {
             let Some((vehicle, body, index)) = self.set_target(&record) else { continue };
             let voxel = record.voxel;
             if let VehicleSet::Weapon(amount) = record.set {
-                vehicle.set_ammo(body, index as u32, amount as i32);
+                vehicle.set_ammo(body, index as u32, whole(amount));
                 continue;
             }
             let Some(logic) = vehicle.logic.as_mut() else { continue };
@@ -1832,7 +1845,7 @@ impl Sessions {
                         }
                     }
                 }
-                VehicleSet::Hopper(amount, kind) => logic.steam_mut().apply_level(body, voxel, amount as i32, kind),
+                VehicleSet::Hopper(amount, kind) => logic.steam_mut().apply_level(body, voxel, whole(amount), kind),
                 VehicleSet::Weapon(_) => {}
             }
         }
@@ -1959,11 +1972,11 @@ impl Game<'_> {
     }
 
     fn tell(&mut self, peer: Option<u16>, event: &Event) {
-        let mut log = Vec::new();
+        let mut log = Lines::default();
         for p in self.loaded(peer) {
             send_event(p, event, &mut log);
         }
-        self.s.log.extend(log);
+        self.s.log.extend(log.take());
     }
 }
 
@@ -2474,7 +2487,7 @@ impl Host for Game<'_> {
             vehicle.poses.clear();
             vehicle.streamed.saved = None;
             vehicle.streamed.unload_now = true;
-            vehicle.streamed.fresh = true;
+            (vehicle.streamed.fresh, vehicle.streamed.fresh_for) = (true, 0);
             self.s.empty_seats(vehicle_id);
         }
         let group = self.s.world.as_ref().map_or_else(Vec::new, |w| w.group_of(vehicle_id));
@@ -2721,7 +2734,7 @@ impl Host for Game<'_> {
     }
 
     fn tile(&self, at: [f64; 3]) -> Option<Tile> {
-        let cell = ((at[0] / sw_core::ground::TILE).round() as i32, (at[2] / sw_core::ground::TILE).round() as i32);
+        let cell = crate::tiles::tile_of(at);
         let index = self.s.world.as_ref()?.tile_index();
         let name = index.list[*index.at.get(&cell)?].2.clone();
         let (sea_floor, cost) = self.s.tile_facts.get(&cell).copied().unwrap_or((-6.0, 0));
@@ -3509,6 +3522,8 @@ mod tests {
             packets: 0,
             last_packet_ms: 0,
             silent: false,
+            joined_ms: 0,
+            answers: Default::default(),
             queue: Vec::new(),
             bulk: Vec::new(),
             update_at: None,
@@ -3563,6 +3578,26 @@ mod tests {
         assert_eq!(find([156_000.0, 0.0, 0.0], "data/tiles/a.xml", 1000.0), None);
         assert_eq!(find([500.0, 0.0, 0.0], "data/tiles/A.xml", 1000.0), None);
         assert_eq!(find([f64::NAN, 0.0, 0.0], "data/tiles/a.xml", 1000.0), None);
+        // A range no int holds in kilometres finds none (0x1404D6F00).
+        assert_eq!(find([0.0; 3], "data/tiles/a.xml", 2.0e12), Some([0.0; 3]));
+        for range in [f32::NAN, f32::INFINITY, -f32::INFINITY, 2.2e12] {
+            assert_eq!(find([0.0; 3], "data/tiles/a.xml", range), None, "{range}");
+        }
+    }
+
+    /// Amounts are cut by a 64-bit `cvttss2si` whose low half is taken
+    /// (0x1404F7DCE, 0x1404F7DF9), places to their tile as everywhere.
+    #[test]
+    fn what_a_script_gives_is_cut_to_whole_numbers_as_the_original_cuts_it() {
+        assert_eq!([3.9, -2.9, 3e9, f32::NAN, f32::INFINITY, -1e30].map(whole), [3, -2, -1_294_967_296, 0, 0, 0]);
+        assert_eq!(tile_key([499.0, 0.0, -501.0]), 0xFFFF_FFFF << 32);
+        assert_eq!(tile_key([f64::NAN, 0.0, 3e13]), 0x8000_0000_8000_0000);
+        let mut s = Sessions::new();
+        s.set_world(crate::world::tests::sample());
+        let (x, z, name) = s.world.as_ref().unwrap().tile_index().list[0].clone();
+        let of = |s: &mut Sessions, dx: f64| Game { s }.tile([f64::from(x) * 1000.0 + dx, 0.0, f64::from(z) * 1000.0]).map(|t| t.name);
+        assert_eq!([of(&mut s, -500.0), of(&mut s, 499.0)], [Some(name.clone()), Some(name)], "a tile begins 500 m before its middle");
+        assert_eq!(of(&mut s, f64::NAN), None);
     }
 
     fn tick(s: &mut Sessions, cfg: &ServerConfig, peer: PeerId, account: u64, msgs: &[Message]) -> Vec<Outgoing> {
@@ -5889,5 +5924,25 @@ mod tests {
         let logic = vehicle.logic.as_ref().unwrap();
         let seat = logic.seat_at(0, [0, 0, 0]).unwrap();
         assert_eq!(logic.drive().seats[seat as usize].state.input.axis_input[..4], [0.5, 0.25, -0.75, 1.0]);
+    }
+}
+
+#[cfg(test)]
+impl AddonHost {
+    /// How many things each list has, for the long run.
+    pub(super) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        let s = &self.state;
+        vec![
+            ("Addon.pending", s.pending.len()),
+            ("Addon.called", s.called.len()),
+            ("Addon.zones", s.zones.len()),
+            ("Addon.nodes", s.nodes.len()),
+            ("Addon.sets", s.sets.len()),
+            ("Addon.own_sets", s.own_sets.len()),
+            ("Addon.object_names", s.object_names.len()),
+            ("Addon.ai", s.ai.len()),
+            ("Addon.polled", s.polled.len()),
+            ("Addon.vehicle_teams", s.vehicle_teams.len()),
+        ]
     }
 }

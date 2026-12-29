@@ -15,6 +15,8 @@ mod tick_bench;
 mod original_addon_tests;
 #[cfg(test)]
 mod scene_tests;
+#[cfg(test)]
+mod restart_tests;
 pub mod component_files;
 pub mod config;
 #[cfg(test)]
@@ -52,6 +54,8 @@ pub mod server;
 pub mod sensing;
 pub mod session;
 pub mod alias;
+#[cfg(test)]
+mod soak;
 pub mod sparse;
 pub mod streamer;
 pub mod tick;

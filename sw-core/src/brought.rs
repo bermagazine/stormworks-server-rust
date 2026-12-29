@@ -4,9 +4,9 @@
 //! The original puts what a client sends at the end of its list of
 //! definitions (`sub_140653720`) and never takes it out, so the first part
 //! of a name is everybody's. Here vehicles are read on several threads, and
-//! the first is that of the request made first: requests put their parts in
-//! in their order ([`Shelf::bring`]), and a reader sees those of the
-//! requests up to its own ([`View`]).
+//! the first is that of the request begun first: requests are numbered as
+//! they are begun and put their parts in in that order ([`Shelf::bring`]),
+//! and a reader sees those of the requests up to its own ([`View`]).
 //!
 //! How much there may be is this server's own bound, for one player and for
 //! all. When it is reached, parts that no vehicle has make room, the longest
@@ -45,6 +45,10 @@ pub struct View {
 }
 
 impl View {
+    pub(crate) fn order(&self) -> u64 {
+        self.order
+    }
+
     pub fn get(&self, name: &str) -> Option<&Arc<ComponentDefinition>> {
         self.parts.get(name).filter(|p| p.order <= self.order).map(|p| &p.definition)
     }

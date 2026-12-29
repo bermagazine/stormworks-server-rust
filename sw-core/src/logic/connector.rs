@@ -912,6 +912,24 @@ impl Logic {
         }
         state[85] = u8::from(c.is_launch);
     }
+
+    /// The other way about.
+    pub(super) fn read_connector(&mut self, connector: u32, state: &[u8]) {
+        use crate::state::f32_at;
+        let c = &mut self.connectors[connector as usize];
+        for (place, at) in [(c.slots.on_off, 8), (c.slots.input_bool, 13), (c.slots.connected, 26), (c.slots.received_bool, 31)] {
+            self.bools[place as usize] = state[at] != 0;
+        }
+        self.numbers[c.slots.input_float as usize] = f32_at(state, 18);
+        self.numbers[c.slots.output_float as usize] = f32_at(state, 36);
+        crate::drive::train::read_slot(state, 40, self.drive.net.slots.get_mut(c.shaft as usize));
+        crate::drive::power::read_slot(state, 64, self.drive.power.slots.get_mut(c.electric as usize));
+        c.is_attracting = state[80] != 0;
+        if let Some(at) = super::misc::field_at(CLASS_CONNECTOR, "slider_target_pos").filter(|at| at + 4 <= state.len()) {
+            c.held = f32_at(state, at);
+        }
+        c.is_launch = state[85] != 0;
+    }
 }
 
 #[cfg(test)]

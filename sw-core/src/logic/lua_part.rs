@@ -47,7 +47,7 @@ pub struct LuaPart {
     ends: Ends,
     script: Component,
     /// What a kept state had for the script, given to it when it comes
-    /// into the world.
+    /// into the world; from then on what it last gave for one.
     kept: Option<Parsed>,
 }
 
@@ -89,11 +89,12 @@ struct Lent<'a, 'b> {
 }
 
 impl LuaPart {
-    /// `beside`: another part of the vehicle's, if it has one.
-    pub fn new(body: u32, source: std::sync::Arc<[u8]>, ends: Ends, beside: Option<&LuaPart>) -> LuaPart {
+    /// `beside`: another part of the vehicle's, if it has one; `payer`: who
+    /// answers for the memory of them all, 0 for nobody.
+    pub fn new(body: u32, source: std::sync::Arc<[u8]>, ends: Ends, beside: Option<&LuaPart>, payer: u64) -> LuaPart {
         let script = match beside {
             Some(other) => other.script.beside(source),
-            None => Component::new(source),
+            None => Component::of_player(source, payer),
         };
         LuaPart { body, ends, script, kept: None }
     }
@@ -125,9 +126,11 @@ impl LuaPart {
     /// The vehicle is let go, to come back later: its script keeps what it
     /// has for the state, leaves, and is run anew then.
     pub fn put_away(&mut self) {
-        let kept = self.script.save();
+        if self.script.is_running() {
+            let last = self.kept.take().filter(|_| !self.script.is_dead());
+            self.kept = self.script.save().or(last);
+        }
         self.leave();
-        self.kept = kept;
         self.ends.heat = ScriptHeat::default();
     }
 
@@ -187,14 +190,58 @@ impl LuaPart {
         }
     }
 
+    /// The other way about, but for what the script keeps
+    /// ([`LuaPart::read_kept`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_state(&mut self, state: &[u8], bools: &mut [bool], numbers: &mut [f32], composites: &mut [Composite], net: &mut Net, fluids: &mut Fluids, power: &mut Grid) {
+        if state.len() != 4 + self.ends.state_len() + 6 {
+            return;
+        }
+        let mut at = 4;
+        for slots in [&self.ends.inputs, &self.ends.outputs] {
+            for place in &slots[0] {
+                bools[*place as usize] = state[at + 4] != 0;
+                at += 5;
+            }
+            for place in &slots[1] {
+                numbers[*place as usize] = crate::state::f32_at(state, at + 4);
+                at += 8;
+            }
+            for place in &slots[2] {
+                composites[*place as usize] = crate::state::composite_at(state, at + 4);
+                at += 136;
+            }
+        }
+        for slot in &self.ends.shafts {
+            crate::drive::train::read_slot(state, at, net.slots.get_mut(*slot as usize));
+            at += 24;
+        }
+        for slot in &self.ends.pipes {
+            Fluids::read_slot_state(state, at, fluids.slots.get_mut(*slot as usize));
+            at += 12;
+        }
+        for slot in &self.ends.wires {
+            crate::drive::power::read_slot(state, at, power.slots.get_mut(*slot as usize));
+            at += 16;
+        }
+        for volume in &mut self.ends.contents {
+            volume.read(&state[at..at + 64]);
+            at += 64;
+        }
+    }
+
     /// What the script keeps in the part's state, as it stands at the end
     /// of it: three lists - switches, numbers, texts - of a u16 count and
     /// the names with their values (`sub_140770050`, `sub_140770540`,
     /// `sub_140770A30`); there are never more than fit into
     /// [`sw_script::component::KEPT_MOST`]. `None` when the script was
-    /// stopped for good or was never run: the lists stay as they were.
+    /// stopped for good, was never run or is not called now
+    /// ([`Component::save`]): the lists stay as they were.
     pub fn write_kept(&mut self) -> Option<Vec<u8>> {
-        let kept = if self.script.is_running() { self.script.save() } else { self.kept.clone() }?;
+        if self.script.is_running() {
+            self.kept = Some(self.script.save()?);
+        }
+        let kept = self.kept.as_ref()?;
         let text = |out: &mut Vec<u8>, text: &[u8]| {
             let text = &text[..text.len().min(sw_script::component::TEXT_MOST)];
             out.extend((text.len() as u16).to_le_bytes());
@@ -885,7 +932,7 @@ mod tests {
             end";
         let mut ends = Ends { mount: Some(Mount::new([4, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3])), ..Ends::default() };
         ends.outputs[1] = (0..6).collect();
-        let mut part = LuaPart::new(0, script.as_bytes().into(), ends, None);
+        let mut part = LuaPart::new(0, script.as_bytes().into(), ends, None, 0);
         // A quarter turn about y, falling.
         let half = std::f32::consts::FRAC_1_SQRT_2;
         let frame = BodyFrame::new([100.0, 5.0, 0.0], [0.0, half, 0.0, half], [3.0, -2.0, 0.0], [0.0; 3], 10.0);
@@ -922,7 +969,7 @@ mod tests {
     fn a_tick_makes_only_so_many_rounds() {
         let script = "function onTick() for i = 1, 5000 do component.spawnProjectile(0, 1, 0, 1, 0, 0, 0, 800) end end";
         let ends = Ends { mount: Some(Mount::new([4, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1], 0, [0.0; 3])), ..Ends::default() };
-        let mut part = LuaPart::new(0, script.as_bytes().into(), ends, None);
+        let mut part = LuaPart::new(0, script.as_bytes().into(), ends, None, 0);
         let frame = BodyFrame::new([0.0; 3], [0.0, 0.0, 0.0, 1.0], [0.0; 3], [0.0; 3], 10.0);
         let (mut net, mut fluids, mut power) = (Net::default(), Fluids::default(), Grid::default());
         for _ in 0..2 {

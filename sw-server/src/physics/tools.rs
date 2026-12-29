@@ -155,7 +155,7 @@ struct Met {
 impl Physics {
     /// A point of a body's grid (metres) in the world, as its piece is.
     fn grid_to_world(&self, vehicle_id: u32, body: u32, grid: [f64; 3]) -> Option<[f64; 3]> {
-        let at = self.bodies.iter().position(|b| b.vehicle == vehicle_id)?;
+        let at = self.places.of(vehicle_id)?;
         let b = &self.bodies[at];
         let piece = b.pieces.get(*b.piece_of.get(body as usize)?)?;
         let frame = self.space.frame(piece.id)?;
@@ -327,7 +327,7 @@ impl Physics {
         let mut nearest = f32::MAX;
         for (w, vehicle) in vehicles.iter().enumerate() {
             let Some(logic) = vehicle.logic.as_ref() else { continue };
-            let Some(at) = self.bodies.iter().position(|b| b.vehicle == vehicle.id) else { continue };
+            let Some(at) = self.places.of(vehicle.id) else { continue };
             let body = &self.bodies[at];
             let mut first: Option<(f64, Met)> = None;
             for (b, &piece) in body.piece_of.iter().enumerate() {

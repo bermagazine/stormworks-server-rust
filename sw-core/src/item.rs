@@ -156,12 +156,10 @@ pub fn used(holder: Item, carried: Item) -> Option<Item> {
             if stack <= 0 {
                 return None;
             }
+            // (One at a time in the original; a client may say it has -2^31.)
             let mut holder = holder;
-            let mut hand = carried.uses;
-            while holder.uses > 0 && hand < stack {
-                hand += 1;
-                holder.uses -= 1;
-            }
+            let room = i64::from(stack) - i64::from(carried.uses);
+            holder.uses -= room.clamp(0, i64::from(holder.uses.max(0))) as i32;
             Some(if holder.uses <= 0 { Item::EMPTY } else { holder })
         }
         _ => None,
@@ -335,5 +333,9 @@ mod tests {
         assert_eq!(used(box_of(17), box_of(10)), Some(box_of(10)));
         assert_eq!(used(box_of(5), box_of(10)), Some(Item::EMPTY));
         assert_eq!(used(box_of(5), box_of(17)), Some(box_of(5)));
+        // What no game's client has, and no billions of steps for it.
+        assert_eq!(used(box_of(i32::MAX), box_of(i32::MIN)), Some(Item::EMPTY));
+        assert_eq!(used(box_of(i32::MAX), box_of(-1)), Some(box_of(i32::MAX - 18)));
+        assert_eq!(used(box_of(-3), box_of(1)), Some(Item::EMPTY));
     }
 }

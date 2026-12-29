@@ -45,6 +45,21 @@ fn a_tiles(is_static: bool, drawn: bool) -> bool {
     is_static && !drawn
 }
 
+/// From how many vehicles on the list is gone through once for them all: a
+/// document may be cut into hundreds, and one taken out of the list moves
+/// all that come after it.
+const TOGETHER: usize = 4;
+
+/// Takes the vehicles with these ids out of a list, in the order of the
+/// ids; the others keep theirs.
+fn taken_out(from: &mut Vec<Vehicle>, ids: &[u32]) -> Vec<Vehicle> {
+    let order: HashMap<u32, usize> = ids.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+    let (mut gone, kept): (Vec<_>, Vec<_>) = std::mem::take(from).into_iter().partition(|v| order.contains_key(&v.id));
+    *from = kept;
+    gone.sort_by_key(|v| order[&v.id]);
+    gone
+}
+
 fn inventory_from_item(item: &PoolItem) -> Option<((i32, i32), TileInventory)> {
     if item.type_id != 169 {
         return None;
@@ -97,6 +112,9 @@ pub struct World {
     /// a tile in when it let it go (`crate::tiles`), rather than the
     /// recorded one.
     own_tile_states: sw_core::hash::HashSet<(i32, i32)>,
+    /// The discovered tiles of the second world, which no event of those
+    /// who join has ([`World::add_met`]).
+    moon_discovered: Vec<(i32, i32)>,
     /// What stands in the world.
     contents: Contents,
     /// New characters are marked as having had their looks chosen. See
@@ -333,6 +351,7 @@ impl World {
             tile_states,
             tile_inventory,
             own_tile_states: Default::default(),
+            moon_discovered: Vec::new(),
             contents,
             characters_generated: false,
             spawned: Vec::new(),
@@ -376,6 +395,7 @@ impl World {
             tile_states: HashMap::default(),
             tile_inventory: HashMap::default(),
             own_tile_states: Default::default(),
+            moon_discovered: Vec::new(),
             contents: Contents::default(),
             characters_generated: false,
             spawned: Vec::new(),
@@ -578,14 +598,25 @@ impl World {
         self.spawned.iter().chain(&self.unloaded)
     }
 
+    /// The same.
+    pub fn records_mut(&mut self) -> impl Iterator<Item = &mut Vehicle> {
+        self.spawned.iter_mut().chain(&mut self.unloaded)
+    }
+
     /// A vehicle the server has spawned, loaded or not.
     pub fn record(&self, vehicle_id: u32) -> Option<&Vehicle> {
-        self.records().find(|v| v.id == vehicle_id)
+        self.spawned.iter().find(|v| v.id == vehicle_id).or_else(|| self.away(vehicle_id).map(|at| &self.unloaded[at]))
     }
 
     /// The same, to change.
     pub fn record_mut(&mut self, vehicle_id: u32) -> Option<&mut Vehicle> {
-        self.spawned.iter_mut().chain(self.unloaded.iter_mut()).find(|v| v.id == vehicle_id)
+        let away = self.away(vehicle_id);
+        self.spawned.iter_mut().find(|v| v.id == vehicle_id).or(away.map(|at| &mut self.unloaded[at]))
+    }
+
+    /// Where in [`World::unloaded`] a vehicle is.
+    fn away(&self, vehicle_id: u32) -> Option<usize> {
+        self.unloaded.binary_search_by_key(&vehicle_id, |v| v.id).ok()
     }
 
     /// The vehicles the server has spawned that are not loaded, or are
@@ -608,13 +639,37 @@ impl World {
         Some(&mut self.unloaded[place])
     }
 
+    /// The same of all of these.
+    pub fn let_go_all(&mut self, ids: &[u32]) {
+        if ids.len() < TOGETHER {
+            for &id in ids {
+                self.let_go(id);
+            }
+            return;
+        }
+        let gone = taken_out(&mut self.spawned, ids);
+        self.unloaded.extend(gone);
+        self.unloaded.sort_by_key(|v| v.id);
+    }
+
     /// A vehicle loaded again: its container comes after those there are
     /// (`sub_1404562F0` appends it). `None` for one that is loaded.
     pub fn take_up(&mut self, vehicle_id: u32) -> Option<&mut Vehicle> {
-        let at = self.unloaded.iter().position(|v| v.id == vehicle_id)?;
+        let at = self.away(vehicle_id)?;
         let vehicle = self.unloaded.remove(at);
         self.spawned.push(vehicle);
         self.spawned.last_mut()
+    }
+
+    /// The same of all of these, in this order; those that were not loaded.
+    pub fn take_up_all(&mut self, ids: &[u32]) -> Vec<u32> {
+        if ids.len() < TOGETHER {
+            return ids.iter().copied().filter(|id| self.take_up(*id).is_some()).collect();
+        }
+        let taken = taken_out(&mut self.unloaded, ids);
+        let ids = taken.iter().map(|v| v.id).collect();
+        self.spawned.extend(taken);
+        ids
     }
 
     /// The recorded world's vehicles that are only what clients are told of
@@ -989,8 +1044,21 @@ impl World {
         if let Some(at) = self.spawned.iter().position(|v| v.id == vehicle_id) {
             return Some(self.spawned.remove(at));
         }
-        let at = self.unloaded.iter().position(|v| v.id == vehicle_id)?;
+        let at = self.away(vehicle_id)?;
         Some(self.unloaded.remove(at))
+    }
+
+    /// The same of all of these: those that were loaded, and the others.
+    pub fn despawn_all(&mut self, ids: &[u32]) -> [Vec<Vehicle>; 2] {
+        if ids.len() < TOGETHER {
+            let mut gone = [Vec::new(), Vec::new()];
+            for &id in ids {
+                let away = usize::from(self.away(id).is_some());
+                gone[away].extend(self.despawn_vehicle(id));
+            }
+            return gone;
+        }
+        [taken_out(&mut self.spawned, ids), taken_out(&mut self.unloaded, ids)]
     }
 
     /// Changes the tooltip kept with a vehicle record. Original host
@@ -1111,7 +1179,7 @@ impl World {
     /// The tiles discovered in the recorded world: those its map data says
     /// so of (event 72), and those it revealed (event 73).
     pub fn discovered_tiles(&self) -> Vec<(i32, i32)> {
-        let mut out = Vec::new();
+        let mut out = self.moon_discovered.clone();
         for slot in &self.slots {
             let Slot::Recorded(item) = slot else { continue };
             match (item.type_id, Event::decode_body(item.type_id, &mut Reader::new(&item.body))) {
@@ -1139,7 +1207,8 @@ impl World {
             let Some(last) = self.slots.iter().rposition(of_it) else { continue };
             self.slots.insert(last + 1, Slot::Recorded(item));
         }
-        let discovered: Vec<(i32, i32)> = discovered.iter().copied().filter(|(x, _)| !second(*x)).collect();
+        let (moon, discovered): (Vec<_>, Vec<_>) = discovered.iter().copied().partition(|(x, _)| second(*x));
+        self.moon_discovered.extend(moon);
         let sea: Vec<(usize, i32, i32)> = sea.iter().copied().filter(|(w, x, y)| *w == 0 || ((184..216).contains(x) && (-16..16).contains(y))).collect();
         if discovered.is_empty() && sea.is_empty() {
             return;

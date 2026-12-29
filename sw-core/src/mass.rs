@@ -385,10 +385,14 @@ fn each_body<T: Send>(bodies: &[BodyPlan], catalog: &mut Catalog, work: impl Fn(
 
 /// How much there may be of a vehicle, in [`ComponentDefinition::places`]
 /// of its components and the cells of its microprocessors: a bound of this
-/// server's. A player's ship of 65 738 blocks has a twentieth of it.
+/// server's. A player's ship of 65 738 blocks has a fifth of it.
 ///
 /// [`ComponentDefinition::places`]: crate::definition::ComponentDefinition::places
-const PLACES_MOST: usize = 32_000_000;
+const PLACES_MOST: usize = 8_000_000;
+/// How many bodies a document may have: another of this server's. Each that
+/// nothing joins to the others is a vehicle of its own, to be told of, loaded
+/// and simulated, for a few bytes. The largest builds have some sixty.
+const BODIES_MOST: usize = 1000;
 /// The bytes of mods' packs that go with one vehicle: a client's message of
 /// them holds no more unpacked.
 const PACKS_MOST: usize = 16 << 20;
@@ -397,6 +401,9 @@ const PACKS_MOST: usize = 16 << 20;
 /// kind in a few bytes, a hundred thousand times; everything made of it
 /// grows with the kind too.
 pub fn measure(plan: &Blueprint, catalog: &mut Catalog) -> Result<(), String> {
+    if plan.bodies.len() > BODIES_MOST {
+        return Err(format!("it has {} bodies: more than {BODIES_MOST} are not taken", plan.bodies.len()));
+    }
     let (mut places, mut packs, mut seen) = (0usize, 0usize, crate::hash::HashSet::default());
     for component in plan.bodies.iter().flat_map(|body| &body.components) {
         let Ok(kind) = catalog.get(&component.definition) else { continue };
@@ -471,20 +478,49 @@ const STEPS_MOST: usize = 1 << 28;
 /// unless `whole` says that the document is all of a spawn, a link with
 /// something at one end only is left as it is.
 pub fn cleaned(plan: &Blueprint, catalog: &mut Catalog, whole: bool) -> Result<Cleaned, String> {
-    let mut taken = Taken::first(&plan.bodies, catalog)?;
-    let mut links = plan.links.clone();
-    for body in 0..plan.bodies.len() {
-        // The same bodies give the same links.
-        if taken.across(body) || body == 0 {
-            for link in links.iter_mut().filter(|l| l.from != NOWHERE) {
-                *link = taken.mended(plan, link, whole).unwrap_or(Link { kind: link.kind, from: NOWHERE, to: NOWHERE });
-                taken.bounded()?;
+    Cleaning::of(plan, catalog)?.done(whole)
+}
+
+/// [`cleaned`] in its two steps: a spawn (`sub_1404B4E10`, `sub_140654240`)
+/// reads the whole document and takes out the lone halves of joints only,
+/// and then cuts it. The rest is done as each of the vehicles is loaded
+/// from a document of its own (`sub_140420BF0`): a component that reaches
+/// into a body of another one of them stays.
+pub struct Cleaning<'a> {
+    plan: &'a Blueprint,
+    taken: Taken<'a>,
+}
+
+impl<'a> Cleaning<'a> {
+    pub fn of(plan: &'a Blueprint, catalog: &mut Catalog) -> Result<Cleaning<'a>, String> {
+        Ok(Cleaning { plan, taken: Taken::first(&plan.bodies, catalog)? })
+    }
+
+    /// The components taken out before the document is cut.
+    pub fn before_cut(&self) -> Result<Vec<Vec<bool>>, String> {
+        let mut gone = self.taken.gone.clone();
+        self.taken.lone_halves(&self.plan.bodies, &mut gone)?;
+        Ok(gone)
+    }
+
+    /// Of a document that is one vehicle.
+    pub fn done(self, whole: bool) -> Result<Cleaned, String> {
+        let Cleaning { plan, mut taken } = self;
+        let mut links = plan.links.clone();
+        for body in 0..plan.bodies.len() {
+            // The same bodies give the same links.
+            if taken.across(body) || body == 0 {
+                for link in links.iter_mut().filter(|l| l.from != NOWHERE) {
+                    *link = taken.mended(plan, link, whole).unwrap_or(Link { kind: link.kind, from: NOWHERE, to: NOWHERE });
+                    taken.bounded()?;
+                }
             }
         }
+        let mut gone = std::mem::take(&mut taken.gone);
+        taken.lone_halves(&plan.bodies, &mut gone)?;
+        let changed = links.into_iter().enumerate().filter(|(i, link)| *link != plan.links[*i]).collect();
+        Ok(Cleaned { gone, links: changed })
     }
-    taken.lone_halves(&plan.bodies)?;
-    let changed = links.into_iter().enumerate().filter(|(i, link)| *link != plan.links[*i]).collect();
-    Ok(Cleaned { gone: taken.gone, links: changed })
 }
 
 /// The bodies as the loader has them: what each cell of each octree holds.
@@ -705,11 +741,11 @@ impl<'a> Taken<'a> {
     /// (`sub_140427830`): each "a" half looks once for what is in the cell
     /// it names; then those go that found no half, and the "b" halves none
     /// of them found.
-    fn lone_halves(&mut self, bodies: &[BodyPlan]) -> Result<(), String> {
+    fn lone_halves(&self, bodies: &[BodyPlan], gone: &mut [Vec<bool>]) -> Result<(), String> {
         use crate::joint::{is_half, FLAG_A};
         let mut halves = Vec::new();
         for (b, kinds) in self.kinds.iter().enumerate() {
-            halves.extend(kinds.iter().enumerate().filter(|(c, k)| is_half(k) && !self.gone[b][*c]).map(|(c, k)| ((b, c), k.flags & FLAG_A != 0)));
+            halves.extend(kinds.iter().enumerate().filter(|(c, k)| is_half(k) && !gone[b][*c]).map(|(c, k)| ((b, c), k.flags & FLAG_A != 0)));
         }
         if halves.is_empty() {
             return Ok(());
@@ -727,7 +763,7 @@ impl<'a> Taken<'a> {
         }
         for (&((b, c), first), paired) in halves.iter().zip(&paired) {
             if !(if first { *paired } else { found.contains(&(b, c)) }) {
-                self.gone[b][c] = true;
+                gone[b][c] = true;
             }
         }
         Ok(())
@@ -801,10 +837,9 @@ impl BodyMass {
             } else {
                 // How the component turns and mirrors its voxels, when it
                 // does nothing else to them.
-                let origin = component.place([0; 3]);
                 let axes: Vec<i32> = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
                     .iter()
-                    .flat_map(|&axis| { let p = component.place(axis); [0, 1, 2].map(|i| p[i] - origin[i]) })
+                    .flat_map(|&axis| component.turn(axis))
                     .collect();
                 let turn: [i32; 9] = axes.try_into().expect("nine");
                 for (index, voxel) in kind.voxels.iter().enumerate() {
@@ -894,9 +929,20 @@ mod tests {
             let components: String = (0..count).map(|_| "<c d=\"large\"/>").collect();
             Blueprint::parse(&format!("<vehicle><bodies><body><components>{components}</components></body></bodies></vehicle>")).unwrap()
         };
-        assert_eq!(measure(&plan(2000), &mut catalog), Ok(()));
-        assert!(measure(&plan(100_000), &mut catalog).unwrap_err().contains("more than 32000000 cells"));
+        assert_eq!(measure(&plan(1000), &mut catalog), Ok(()));
+        assert!(measure(&plan(100_000), &mut catalog).unwrap_err().contains("more than 8000000 cells"));
         assert!(dropped(&plan(3000), &mut catalog).unwrap_err().contains("voxels"));
+    }
+
+    /// So is one of more loose bodies than anybody builds.
+    #[test]
+    fn a_vehicle_of_thousands_of_bodies_is_refused() {
+        let plan = |count: usize| {
+            let bodies: String = (0..count).map(|n| format!("<body unique_id=\"{n}\"><components><c/></components></body>")).collect();
+            Blueprint::parse(&format!("<vehicle><bodies>{bodies}</bodies></vehicle>")).unwrap()
+        };
+        assert_eq!(measure(&plan(1000), &mut Catalog::empty()), Ok(()));
+        assert!(measure(&plan(1001), &mut Catalog::empty()).unwrap_err().contains("1001 bodies"));
     }
 
     fn catalog() -> Catalog {
@@ -1267,6 +1313,11 @@ mod tests {
         assert!(m.solid.iter().all(|s| shape::plane(s).is_none() && shape::unpack(s.shape) == (1, shape::NO_ORIENTATION)));
         assert!(m.solid.iter().all(|s| shape::turn_of(s.shape) == Some(0)));
         assert_eq!(m.turns, [shape::compose(&stretched, &own)]);
+        // A document may state any numbers.
+        for wild in [i32::MIN, i32::MAX, 1 << 30] {
+            let m = BodyMass::of(&body(vec![part("02_wedge", 1, [3, 1, 2], [wild; 9])]), &mut catalog).unwrap();
+            assert_eq!((m.solid.len(), m.turns.len()), (1, 1));
+        }
         // A cube stays 0.
         let m = BodyMass::of(&body(vec![part("01_block", 0, [0; 3], turn)]), &mut catalog).unwrap();
         assert_eq!(m.solid[0].shape, 0);

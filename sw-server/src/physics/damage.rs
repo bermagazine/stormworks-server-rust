@@ -245,7 +245,7 @@ impl Physics {
     /// the physics needs nothing more for them.
     pub(crate) fn collisions(&mut self, vehicle_damage: bool) -> Vec<Collision> {
         let ages = &mut self.ages;
-        ages.retain(|id, _| self.bodies.iter().any(|b| b.vehicle == *id));
+        ages.retain(|id, _| self.places.of(*id).is_some());
         for b in &self.bodies {
             let age = ages.entry(b.vehicle).or_insert(0);
             *age = age.saturating_add(1);
@@ -260,7 +260,7 @@ impl Physics {
         let mut guard = STUCK.lock().unwrap_or_else(|e| e.into_inner());
         let stuck = guard.get_or_insert_with(Default::default);
         for (pair, c) in self.space.hard_contacts().into_iter().enumerate() {
-            let pieces = c.bodies.map(|id| id.and_then(|id| self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)));
+            let pieces = c.bodies.map(|id| id.and_then(|id| Some(self.rigid[self.places.piece(id)?])));
             if let [Some((a, pa)), Some((b, pb))] = pieces {
                 if a == b && self.bodies[a].links.iter().any(|l| *l == [pa, pb] || *l == [pb, pa]) {
                     continue;
@@ -413,7 +413,7 @@ impl Physics {
     /// A world point in the frame of the blades' body `key` names
     /// ([`BodyId::key`]), as event 52 of kind 1 wants it.
     pub(crate) fn blade_local(&self, vehicles: &[Vehicle], vehicle: u32, key: u64, point: [f64; 3]) -> Option<[f32; 3]> {
-        let owner = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let owner = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         let (is_rotor, index, id) = owner.parts.blade_bodies().find(|(_, _, id)| id.key() == key)?;
         blades_of(vehicles.iter().find(|v| v.id == vehicle)?, is_rotor, index)?;
         let f = self.space.frame(id)?;
@@ -446,7 +446,7 @@ impl Physics {
     /// The vehicle a body of the world is a piece of, and where a point of
     /// it is in the vehicle's grid.
     fn vehicle_hit(&self, id: sw_core::space::BodyId, point: [f64; 3]) -> Option<VehicleHit> {
-        let (at, piece) = self.rigid.iter().copied().find(|&(at, piece)| self.bodies[at].pieces[piece].id == id)?;
+        let (at, piece) = self.rigid[self.places.piece(id)?];
         let body = &self.bodies[at];
         let p = &body.pieces[piece];
         let f = self.space.frame(p.id)?;
@@ -562,4 +562,9 @@ mod tests {
         assert!((back[0] - 1.0).abs() < 1e-6 && back[1].abs() < 1e-6 && back[2].abs() < 1e-6, "{back:?}");
         assert_eq!(unturn([0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn stuck_len() -> usize {
+    STUCK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.len())
 }

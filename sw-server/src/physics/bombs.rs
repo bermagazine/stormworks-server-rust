@@ -125,11 +125,11 @@ impl Physics {
     fn door_leaf(&self, vehicles: &[Vehicle], vehicle: u32, body: u32, voxel: [i32; 3]) -> Option<BodyId> {
         let logic = vehicles.iter().find(|v| v.id == vehicle)?.logic.as_ref()?;
         let door = logic.moving().door_at(body, voxel)?;
-        self.bodies.iter().find(|b| b.vehicle == vehicle)?.parts.door_leaf(door)
+        self.places.of(vehicle).map(|at| &self.bodies[at])?.parts.door_leaf(door)
     }
 
     fn piece_of_body(&self, vehicle: u32, body: u32) -> Option<BodyId> {
-        let b = self.bodies.iter().find(|b| b.vehicle == vehicle)?;
+        let b = self.places.of(vehicle).map(|at| &self.bodies[at])?;
         b.pieces.get(*b.piece_of.get(body as usize)?).map(|p| p.id)
     }
 

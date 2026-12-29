@@ -207,7 +207,7 @@ fn folded(cell: Cell) -> Cell {
 /// A cell as one number. Every cell that is looked up lies within 512 of
 /// the origin, which [`Inputs::within_reach`] sees to.
 fn key(cell: Cell) -> u32 {
-    ((cell[0] + 512) as u32 & 1023) | ((cell[1] + 512) as u32 & 1023) << 10 | ((cell[2] + 512) as u32 & 1023) << 20
+    (cell[0].wrapping_add(512) as u32 & 1023) | (cell[1].wrapping_add(512) as u32 & 1023) << 10 | (cell[2].wrapping_add(512) as u32 & 1023) << 20
 }
 
 fn turn(m: &[i32; 9], v: Cell) -> Cell {

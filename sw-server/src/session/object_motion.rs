@@ -50,7 +50,7 @@ impl Sessions {
             for &(i, peer, view) in &views {
                 let age = tick.wrapping_sub(self.motion_told.get(&(id, peer)).copied().unwrap_or(0));
                 let far = view.map_or(0.0, |v| [0, 1, 2].map(|k| (v[k] - position[k]).powi(2)).iter().sum::<f64>().sqrt()) - size;
-                if age <= LEAST_AGE || far >= NEAR && i64::from(age) <= (far / 10.0) as i64 + 5 {
+                if age <= LEAST_AGE || far >= NEAR && age <= sw_script::addon::cvt64(far / 10.0).wrapping_add(5) {
                     continue;
                 }
                 self.motion_told.insert((id, peer), tick);

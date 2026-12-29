@@ -143,6 +143,18 @@ pub(crate) fn placeable(at: [f64; 3]) -> bool {
     at.iter().all(|v| v.abs() < 1e9)
 }
 
+/// Whether something may be let go at this speed: no number, or one that has
+/// it at the end of all numbers in a while, is refused (the fastest things
+/// in the game do some 10 km/s).
+pub(crate) fn throwable(velocity: [f32; 3]) -> bool {
+    velocity.iter().all(|v| v.abs() < 1e6)
+}
+
+/// Whether a matrix a client states is one a body can have.
+pub(crate) fn placeable_as(m: &[f64; 16]) -> bool {
+    m[..12].iter().all(|v| v.abs() < 10.0) && placeable([m[12], m[13], m[14]])
+}
+
 /// The scale an object's movable is made at: 1 for a dropped item, the
 /// flares, the chaff and the glowstick, the object's `movable_scale` for
 /// the others.
@@ -579,5 +591,16 @@ mod tests {
             let (t, _, _) = physics.movable_state(1).unwrap();
             assert!(t[12].abs() < 0.1 && t[13].abs() < 1.0, "{t:?}");
         });
+    }
+}
+
+#[cfg(test)]
+impl Movables {
+    /// How many things each list has, for the long run.
+    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
+        vec![
+            ("Movables.smokes", self.smokes.len()),
+            ("Movables.list", self.list.iter().count()),
+        ]
     }
 }

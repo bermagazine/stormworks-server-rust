@@ -116,11 +116,13 @@ impl Sessions {
                 }
             }
         }
-        for one in group {
-            if let Some(logic) = self.world.as_mut().and_then(|w| w.spawned_mut().iter_mut().find(|v| v.id == one)).and_then(|v| v.logic.as_mut()) {
-                logic.extinguish_all();
+        for some in group.chunks(at_once(group.len())) {
+            for &one in some {
+                if let Some(logic) = self.world.as_mut().and_then(|w| w.spawned_mut().iter_mut().find(|v| v.id == one)).and_then(|v| v.logic.as_mut()) {
+                    logic.extinguish_all();
+                }
             }
-            if self.despawn_vehicle_by(one, i64::from(sender)) {
+            for one in self.despawn_vehicles(some, i64::from(sender)) {
                 self.info(format!("{label} took vehicle {one} back into workbench {bench_number} to edit it"));
             }
         }

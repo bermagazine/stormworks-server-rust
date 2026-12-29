@@ -18,6 +18,7 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "swwatch.h"
 
 
 /*
@@ -34,8 +35,9 @@
 
 
 /* stormworks-rs: as in lstrlib.c; 'i' counts the elements */
-extern void (*sw_lua_steps) (lua_State *L);
-#define sw_steps(L,i)	{ if (((i) & 0x3FF) == 0 && sw_lua_steps) sw_lua_steps(L); }
+#define sw_steps(L,i) \
+	{ if ((((i) & 0x3FF) == 0 || (L)->swfar) && sw_lua_steps) { \
+	    (L)->swfar = 0; sw_lua_steps(L); } }
 
 
 static int checkfield (lua_State *L, const char *key, int n) {
@@ -223,6 +225,7 @@ static int unpack (lua_State *L) {
   if (n >= (unsigned int)INT_MAX  || !lua_checkstack(L, (int)(++n)))
     return luaL_error(L, "too many results to unpack");
   for (; i < e; i++) {  /* push arg[i..e - 1] (to avoid overflows) */
+    sw_steps(L, i);
     lua_geti(L, 1, i);
   }
   lua_geti(L, 1, e);  /* push last element */

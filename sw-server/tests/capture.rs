@@ -70,7 +70,10 @@ fn the_recorded_world_is_rebuilt_byte_for_byte_for_the_recorded_player() {
     // recorded ones, in the handshake reply and among the world's events.
     let recorded_reply = sw_proto::decode(&replay.handshake_reply);
     let [Message::ServerHandshake(recorded_reply)] = &recorded_reply.messages[..] else { panic!("no handshake reply") };
-    let settings = sw_server::config::ServerConfig::default().game_settings(0);
+    // The season of the day it was made on is the recording's own.
+    let at = recorded_reply.settings.len() - 5;
+    let season = u32::from_le_bytes(recorded_reply.settings[at..at + 4].try_into().unwrap());
+    let settings = sw_server::config::ServerConfig::default().game_settings(season);
     assert_eq!(settings.encode().unwrap(), recorded_reply.settings, "the settings block of the handshake reply");
     world.set_settings(&settings).unwrap();
     assert_eq!(world.handshake_reply(peer_id, recorded_reply.max_players, recorded_reply.dlc_flags), *recorded_reply);

@@ -96,6 +96,7 @@ pub struct Board {
     /// (`sw_core::logic::signal::match_radios`).
     pub(crate) radios: RefCell<Vec<RadioRecord>>,
     pub(crate) heard: Vec<(RadioKey, Heard)>,
+    pub(crate) matching: signal::Matching,
     /// The players' handheld radios, for the next matching.
     pub(crate) on_foot: Vec<RadioRecord>,
     /// Who talks, and what the radios sent as they were matched.

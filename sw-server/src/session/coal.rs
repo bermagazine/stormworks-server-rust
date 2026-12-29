@@ -188,6 +188,9 @@ impl Sessions {
             return;
         }
         let velocity: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(speed[i * 4..i * 4 + 4].try_into().expect("4 bytes")));
+        if !crate::physics::throwable(velocity) {
+            return;
+        }
         let kind = u32::from_le_bytes(kind.try_into().expect("4 bytes"));
         let Some(world) = self.world.as_mut() else { return };
         let pi = std::f32::consts::PI;
